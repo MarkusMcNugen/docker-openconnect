@@ -1,5 +1,5 @@
 # Releases locked before they are 14 days old because each fixes a security
-# advisory, or is a release from the same project that the fix requires.
+# advisory, or is a release the fix requires.
 # scripts/check-crate-age.py accepts exactly the versions listed; every other
 # release in Cargo.lock still needs 14 days.
 
@@ -20,3 +20,9 @@ crate = "lettre"
 version = "0.11.24"
 advisory = "RUSTSEC-2026-0560"
 reason = "Fixes RUSTSEC-2026-0560 to 0565 in the SMTP transport email alerts use: a man-in-the-middle forging replies after STARTTLS, command injection through a bare CR or LF in a message, mail for a quoted local part going to another address, panics on a blank EHLO line or a display name with CR or LF, and a server exhausting memory with an endless reply."
+
+[[exception]]
+crate = "crypto-glue"
+version = "0.2.3"
+advisory = "RUSTSEC-2023-0071"
+reason = "rsa 0.10.0 fixes the Marvin timing attack, and crypto-glue 0.2.3 is the first release that can use it; 0.2.2 needs the rsa release with the flaw. Locked before its 14 days by the owner's choice for 2.1.0, though it comes from another project than rsa."

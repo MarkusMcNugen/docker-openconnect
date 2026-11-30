@@ -193,6 +193,34 @@ run_with_panel() {
     supervise
 }
 
+# A container started with FAILOVER_ROLE=witness is a cluster's witness and
+# nothing else: no VPN, firewall or panel, only ocpanel witness.
+run_witness_role() {
+    case ${FAILOVER_ROLE:-server} in
+        server) ;;
+        witness) exec ocpanel witness ;;
+        *) die "FAILOVER_ROLE must be server or witness (got '$FAILOVER_ROLE')" ;;
+    esac
+}
+
+# Moves a restore staged in the panel or with `ocpanel restore` into
+# /config, before anything reads it. One that cannot be applied stops the
+# start and stays staged, so the next start tries it again.
+apply_staged_restore() {
+    ocpanel restore-staged ||
+        die "the restore waiting in ${CONFIG_DIR:-/config}/panel/backup could not be applied"
+}
+
+# With failover on, joins the cluster FAILOVER_PRIMARY names once, and on a
+# replica takes the primary's shared files, before the settings are read,
+# so the server starts with the settings and certificates its primary
+# has. ocpanel checks the failover settings; the others are checked as
+# they load.
+start_failover() {
+    [[ ${FAILOVER_ENABLED:-false} == true && ${PANEL_ENABLED:-false} == true ]] || return 0
+    ocpanel failover-start || die "this server could not join its cluster"
+}
+
 main() {
     local conf
 
@@ -201,8 +229,12 @@ main() {
     fi
     (($# > 0)) && shift
 
+    apply_staged_restore
+    run_witness_role
+    start_failover
     load_panel_settings
     load_settings
+    check_oidc_build "$(ocserv --version 2>&1)"
     prepare_dirs
     handle_legacy_files
     detect_ipv6
@@ -211,6 +243,8 @@ main() {
     ensure_certificates
     ensure_client_ca
     ensure_passwd_file
+    write_ca_bundle /usr/local/share/ocserv-docker/ca-certificates.crt /run/ocserv/ca-certificates.crt
+    check_oidc_provider
 
     if [[ $POWER_USER == true || $LEGACY_CONFIG == true ]]; then
         conf=$CONFIG_DIR/ocserv.conf
@@ -232,8 +266,8 @@ main() {
         # and its helper builds the configuration again with the decisions
         # made at this start when an owner changes a setting.
         write_settings_state "$RUNTIME_DIR/panel-settings"
-        printf 'IPV6_ENABLED=%s\nRESTRICT_ENABLED=%s\n' "$IPV6_ENABLED" "$RESTRICT_ENABLED" \
-            >"$RUNTIME_DIR/start-decisions"
+        printf 'IPV6_ENABLED=%s\nRESTRICT_ENABLED=%s\nOIDC_STARTED=%s\n' "$IPV6_ENABLED" \
+            "$RESTRICT_ENABLED" "$OIDC_STARTED" >"$RUNTIME_DIR/start-decisions"
         warn_if_no_users
     fi
 
@@ -258,6 +292,9 @@ main() {
     export OCSERV_CONFIG=$conf
     apply_firewall
 
+    write_profile
+    write_radius_config
+    write_oidc_config
     run_quiet ocserv --test-config --config "$conf"
     log_summary "$conf"
     if [[ $PANEL_ENABLED == true ]]; then

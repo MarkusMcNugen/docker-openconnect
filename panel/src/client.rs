@@ -1,5 +1,5 @@
-//! How the web process reaches the helper. Handlers hold the call as a
-//! `Helper`, so tests can answer it with the real service in memory; in the
+//! How the web process reaches the helper. Handlers make the call through a
+//! `Helper`, so tests can serve it with the real service in memory; in the
 //! container it is one connection to helper.sock, shared by every request and
 //! used by one at a time.
 
@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use crate::protocol::{Request, Response};
 
-/// The helper's answer to one request, once it arrives.
+/// The helper's reply to one request, once it arrives.
 pub type Reply = Pin<Box<dyn Future<Output = Result<Response, String>> + Send>>;
 
-/// Sends one request to the helper and returns its answer.
+/// Sends one request to the helper and returns its reply.
 #[derive(Clone)]
 pub struct Helper(Arc<dyn Fn(Request) -> Reply + Send + Sync>);
 
@@ -58,7 +58,7 @@ pub fn over_socket(path: std::path::PathBuf) -> Helper {
     })
 }
 
-/// Sends one framed message and reads the framed answer.
+/// Sends one framed message and reads the framed reply.
 #[cfg(unix)]
 async fn exchange(
     stream: &mut tokio::net::UnixStream,
@@ -87,19 +87,19 @@ async fn exchange(
     stream
         .read_exact(&mut header)
         .await
-        .map_err(|error| format!("the helper's answer could not be read: {error}"))?;
+        .map_err(|error| format!("the helper's reply could not be read: {error}"))?;
     let length = u32::from_be_bytes(header);
     if length > MAX_MESSAGE {
         return Err(format!(
-            "the helper answered with {length} bytes, more than the {MAX_MESSAGE} accepted"
+            "the helper replied with {length} bytes, more than the {MAX_MESSAGE} accepted"
         ));
     }
     let size = usize::try_from(length)
-        .map_err(|error| format!("the helper's answer does not fit in memory: {error}"))?;
+        .map_err(|error| format!("the helper's reply does not fit in memory: {error}"))?;
     let mut reply = zeroize::Zeroizing::new(vec![0u8; size]);
     stream
         .read_exact(&mut reply)
         .await
-        .map_err(|error| format!("the helper's answer could not be read: {error}"))?;
+        .map_err(|error| format!("the helper's reply could not be read: {error}"))?;
     Ok(reply)
 }

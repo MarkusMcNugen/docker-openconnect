@@ -110,7 +110,7 @@ pub fn check_hash(hash: &str, password: &str) -> PasswordCheck {
         Ok(()) => PasswordCheck::Accepted,
         Err(sha_crypt::password_hash::Error::PasswordInvalid) => PasswordCheck::Wrong,
         Err(error) => PasswordCheck::Unsupported(format!(
-            "the password file holds a hash the panel cannot check: {error}"
+            "the password file contains a hash the panel cannot check: {error}"
         )),
     }
 }
@@ -131,7 +131,7 @@ fn check_md5_crypt(hash: &str, rest: &str, password: &str) -> PasswordCheck {
             }
         }
         Some(_) | None => PasswordCheck::Unsupported(
-            "the password file holds an MD5-crypt hash without a valid salt".to_owned(),
+            "the password file contains an MD5-crypt hash without a valid salt".to_owned(),
         ),
     }
 }
@@ -209,7 +209,7 @@ fn push_crypt64(text: &mut String, value: u32, count: u32) {
 
 /// Checks the password of `name` against the password file's text, as
 /// ocserv does at sign-in. A locked user's hash is checked too, so that no
-/// answer comes sooner than another.
+/// reply comes sooner than another.
 pub fn check_in(text: &str, name: &str, password: &str) -> PasswordCheck {
     let hash = text.lines().find_map(|line| {
         let mut fields = line.splitn(3, ':');
@@ -237,7 +237,7 @@ pub fn check_in(text: &str, name: &str, password: &str) -> PasswordCheck {
     }
 }
 
-/// A user or group name the password file can hold and ocpasswd takes as an
+/// A user or group name the password file can store and ocpasswd takes as an
 /// argument: 1 to 64 letters, digits, dots, underscores, at signs, plus
 /// signs and hyphens, not starting with a hyphen.
 pub fn check_name(name: &str, what: &str) -> Result<(), String> {
@@ -474,6 +474,9 @@ pub struct FakeUsers {
     pub users: Vec<VpnUser>,
     /// The names the one-time password file has a secret for.
     pub otp_names: Vec<String>,
+    /// The passwords set through the fake, by user; a user without one has
+    /// the sample password, their name followed by "-password".
+    passwords: std::collections::BTreeMap<String, String>,
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -494,6 +497,7 @@ impl FakeUsers {
                 user("riley", &["contractors"], true),
             ],
             otp_names: vec!["alex".to_owned()],
+            passwords: std::collections::BTreeMap::new(),
         }
     }
 
@@ -522,8 +526,9 @@ impl UserFile for FakeUsers {
         &mut self,
         name: &str,
         groups: &[String],
-        _password: &str,
+        password: &str,
     ) -> Result<(), String> {
+        self.passwords.insert(name.to_owned(), password.to_owned());
         match self.users.iter_mut().find(|user| user.name == name) {
             Some(user) => user.groups = groups.to_vec(),
             None => self.users.push(VpnUser {
@@ -554,6 +559,7 @@ impl UserFile for FakeUsers {
     fn remove(&mut self, name: &str) -> Result<(), String> {
         self.find(name)?;
         self.users.retain(|user| user.name != name);
+        self.passwords.remove(name);
         Ok(())
     }
 
@@ -570,12 +576,17 @@ impl UserFile for FakeUsers {
         Ok(had)
     }
 
-    /// Every sample user's password is their name followed by "-password".
+    /// A user's password is the one set through the fake, or else their
+    /// name followed by "-password".
     fn check_password(&mut self, name: &str, password: &str) -> Result<PasswordCheck, String> {
+        let expected = match self.passwords.get(name) {
+            Some(set) => set.clone(),
+            None => format!("{name}-password"),
+        };
         Ok(match self.users.iter().find(|user| user.name == name) {
             None => PasswordCheck::Unknown,
             Some(user) if user.locked => PasswordCheck::Locked,
-            Some(_) if password == format!("{name}-password") => PasswordCheck::Accepted,
+            Some(_) if password == expected => PasswordCheck::Accepted,
             Some(_) => PasswordCheck::Wrong,
         })
     }

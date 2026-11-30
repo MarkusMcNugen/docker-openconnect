@@ -1,0 +1,86 @@
+--- a/src/ipc.proto
++++ b/src/ipc.proto
+@@ -401,6 +401,8 @@
+ 	optional string device_platform = 13;
+ 	optional string device_type = 14;
+ 	required int64 session_start_time = 15;
++	/* the sign-in method, for the connect script's AUTH_METHOD */
++	optional string auth_method = 16;
+ }
+
+ /* internal struct */
+--- a/src/main-sec-mod-cmd.c
++++ b/src/main-sec-mod-cmd.c
+@@ -575,6 +575,11 @@
+ 			sizeof(proc->device_platform));
+ 	}
+
++	if (msg->auth_method != NULL) {
++		strlcpy(proc->auth_method, msg->auth_method,
++			sizeof(proc->auth_method));
++	}
++
+ 	/* override the group name in order to load the correct configuration in
+ 	 * case his group is specified in the certificate */
+ 	if (msg->groupname)
+--- a/src/main-user.c
++++ b/src/main-user.c
+@@ -415,6 +415,7 @@
+ 		setenv("USER_AGENT", proc->user_agent, 1);
+ 		setenv("DEVICE_TYPE", proc->device_type, 1);
+ 		setenv("DEVICE_PLATFORM", proc->device_platform, 1);
++		setenv("AUTH_METHOD", proc->auth_method, 1);
+
+ 		if (type == SCRIPT_CONNECT) {
+ 			setenv("REASON", "connect", 1);
+--- a/src/main.h
++++ b/src/main.h
+@@ -154,6 +154,8 @@
+ 	char user_agent[MAX_AGENT_NAME];
+ 	char device_type[MAX_DEVICE_TYPE];
+ 	char device_platform[MAX_DEVICE_PLATFORM];
++	/* how the session signed in, from sec-mod, for the connect script */
++	char auth_method[32];
+ 	char tls_ciphersuite[MAX_CIPHERSUITE_NAME];
+ 	char dtls_ciphersuite[MAX_CIPHERSUITE_NAME];
+ 	char cstp_compr[8];
+--- a/src/sec-mod-auth.c
++++ b/src/sec-mod-auth.c
+@@ -492,6 +492,29 @@
+ 	return ret;
+ }
+
++/* The sign-in method of a session, from the type of the auth method that
++ * signed it in, for the connect script's AUTH_METHOD: oidc or gssapi, else
++ * the password module, after "certificate+" when a certificate was required
++ * too, or certificate alone. */
++static const char *auth_method_name(unsigned int type)
++{
++	unsigned int cert = type & AUTH_TYPE_CERTIFICATE;
++
++	if (type & AUTH_TYPE_OIDC)
++		return "oidc";
++	if (type & AUTH_TYPE_GSSAPI)
++		return "gssapi";
++	if ((type & AUTH_TYPE_RADIUS) == AUTH_TYPE_RADIUS)
++		return cert ? "certificate+radius" : "radius";
++	if ((type & AUTH_TYPE_PAM) == AUTH_TYPE_PAM)
++		return cert ? "certificate+pam" : "pam";
++	if ((type & AUTH_TYPE_PLAIN) == AUTH_TYPE_PLAIN)
++		return cert ? "certificate+plain" : "plain";
++	if (cert)
++		return "certificate";
++	return "unknown";
++}
++
+ int handle_secm_session_open_cmd(sec_mod_st *sec, int fd,
+ 				 const SecmSessionOpenMsg *req)
+ {
+@@ -564,6 +587,7 @@
+ 	rep.ip = e->acct_info.remote_ip;
+ 	rep.tls_auth_ok = e->tls_auth_ok;
+ 	rep.vhost = e->vhost->name;
++	rep.auth_method = (char *)auth_method_name(e->auth_type);
+
+ 	/* Fixme: possibly we should allow for completely random seeds */
+ 	if (e->vhost->config->predictable_ips != 0) {

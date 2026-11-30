@@ -11,9 +11,9 @@ Add a VPN user for the site's router, as in [Manage users](../manage-users/), an
 
 ### In the admin panel
 
-On **VPN users**, open the site's user by its name. Under **More settings**, list the networks in **Site-to-site networks behind this user**, one per line, and save. ocserv routes them through the user's session from its next connection.
+On **VPN users**, open the site's user by its name. On the **Addresses and routes** tab, list the networks in **Site-to-site networks behind this user**, one per line, and save. ocserv routes them through the user's session from its next connection.
 
-![The last row of More settings on a user's settings page, with two networks in Site-to-site networks behind this user, above the Save settings button](/images/panel/site-networks.png)
+![The Addresses and routes tab of the site user branch-office's settings, with two networks in Site-to-site networks behind this user](/images/panel/site-networks.png)
 
 ### From the command line
 
@@ -94,9 +94,14 @@ List the site's user under `egress` in `/config/panel/site-rules.json`, as `bran
 
 With `NAT` on, the default, the site's traffic leaves with the server's address, as clients' traffic does. With `NAT` off it keeps the site's addresses, so your network must route them back to the container.
 
+## In split-tunnel mode
+
+In split-tunnel mode a client sends only the networks it routes into the tunnel, so the rules give routes as well. ocserv adds up the routes in a session's group file and user file, and uses the server's only when neither sets any. A rule that lets a group reach a site puts the site's networks into the group's settings file when that sets routes of its own, and otherwise into each member's file. A rule from every VPN client adds them to the server's routes and to every file that sets routes of its own. A rule from a site's network gives its router routes to where it may go, and a rule to a group that has its own address pool gives a route to that pool. No router is given a route to a network it publishes itself.
+
+The routes go at the end of each file, under a comment saying the panel rewrites them. They follow every change to a rule, to a user's or group's settings and to a user's groups, and again at each start, so with the panel off the rules written by hand take effect at the next start. A file that sets routes of its own keeps them and gains the site's, and so does a user whose first group's file sets routes. A user's file that otherwise sets none also gets the server's routes, since a route written into it would stand instead of them. Clients take new routes at their next connection.
+
 ## When the rules cannot work
 
 - The firewall checks that every packet from a tunnel comes from an address that tunnel owns, so a client cannot send as another client or as a site. On a kernel that cannot make this check, the container warns at start and no rule opens anything; the Sites page says so too.
 - With legacy iptables, rules can name networks but not groups.
 - `CLIENT_TO_CLIENT: "true"` lets every tunnel reach every other and every site, whatever the rules say.
-- In split mode a client sends only its routed networks through the tunnel. Add a site's networks to the routes of the users and groups that should reach it, and other sites' networks to its router's routes, as in [Tunnel only some networks](../tunnel-only-some-networks/#give-one-group-other-networks).

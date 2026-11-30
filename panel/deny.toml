@@ -12,14 +12,18 @@ targets = [
 [advisories]
 version = 2
 yanked = "deny"
+# An unmaintained crate anywhere in the tree fails the check. Stated rather
+# than left to cargo-deny's default, which differs between versions.
+unmaintained = "all"
 ignore = [
-    # Marvin: a timing attack that recovers an RSA private key from decryption
-    # or signing. `rsa` arrives through `webauthn-rs` and `crypto-glue` for
-    # passkeys that hold RSA keys; the panel only verifies their signatures,
-    # with the public key. `rsa` 0.10.0 fixes it, and `crypto-glue` 0.2.3 is
-    # the first release that allows it; this entry goes when that release is
-    # locked.
-    { id = "RUSTSEC-2023-0071", reason = "the panel only verifies RSA signatures with public keys and never decrypts or signs with an RSA private key" },
+    # basic-toml runs only while compiling, inside i18n-config, which the
+    # localization macros of `age` 0.11 use, and is not part of the panel
+    # binary. The entry goes when `age` stops using it.
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml only reads the localization config of age's macros while they compile, and is not in the panel binary" },
+    # curve25519-dalek comes through `age` 0.11's x25519-dalek 2.0.1, which
+    # requires curve25519-dalek ^4, and no fixed 4.x release exists. The entry
+    # goes when x25519-dalek depends on a fixed curve25519-dalek.
+    { id = "RUSTSEC-2026-0620", reason = "only curve25519-dalek's AVX-512 backend is affected, which 4.1.3 selects only in nightly builds, and the panel builds on stable Rust; age uses x25519-dalek's x-only multiplication, which the advisory names as unaffected" },
 ]
 
 [licenses]

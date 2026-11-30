@@ -5,20 +5,20 @@
 <section class="card" aria-labelledby="key-title">
 <div class="card-h"><h2 class="card-t" id="key-title">Key file</h2><span class="pill pill-warn">Shown only now</span></div>
 <div class="card-b stack">
-<p>The key file holds {{ user }}'s new key and its certificate. The panel keeps neither the key nor the passphrase, so download the file now and give it to {{ user }} with the passphrase by another way, such as the file by email and the passphrase in person.</p>
+<p>The key file contains {{ user }}'s new key and certificate. The panel keeps neither the key nor the passphrase, so download the file now. Send the file and the passphrase separately, such as the file by email and the passphrase in person.</p>
 <dl class="kv">
-<dt>Passphrase</dt><dd><span class="copy-row"><span class="mono" id="key-passphrase">{{ key.passphrase }}</span><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="key-passphrase" aria-label="Copy the passphrase" title="Copy the passphrase" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ copy_icon }}"></path></svg></button></span></dd>
+<dt>Passphrase</dt><dd><span class="copy-row"><span class="mono" id="key-passphrase">{{ key.passphrase }}</span><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="key-passphrase" aria-label="Copy the passphrase" data-tip="Copy the passphrase" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ copy_icon }}"></path></svg></button></span></dd>
 <dt>Encryption</dt><dd>{{ key.encryption }}</dd>
 </dl>
-<div><a class="btn btn-primary" href="data:application/x-pkcs12;base64,{{ key.p12_base64 }}" download="{{ user }}.p12">Download {{ user }}.p12</a></div>
+<div><a class="btn btn-primary btn-icon" href="data:application/x-pkcs12;base64,{{ key.p12_base64 }}" download="{{ user }}.p12" aria-label="Download {{ user }}.p12" data-tip="Download {{ user }}.p12"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::DOWNLOAD_SIMPLE }}"></path></svg></a></div>
 </div>
 </section>
 {% else %}
 <section class="card" aria-labelledby="certificate-title">
 <div class="card-h"><h2 class="card-t" id="certificate-title">Certificate</h2></div>
 <div class="card-b stack">
-<p>Give {{ user }} this certificate to use with the key their signing request came from.</p>
-<div><a class="btn btn-primary" href="data:application/x-pem-file;base64,{{ certificate_base64 }}" download="{{ user }}-cert.pem">Download {{ user }}-cert.pem</a></div>
+<p>Give {{ user }} this certificate. It works with the key from their signing request.</p>
+<div><a class="btn btn-primary btn-icon" href="data:application/x-pem-file;base64,{{ certificate_base64 }}" download="{{ user }}-cert.pem" aria-label="Download {{ user }}-cert.pem" data-tip="Download {{ user }}-cert.pem"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::DOWNLOAD_SIMPLE }}"></path></svg></a></div>
 </div>
 </section>
 {% endif %}
@@ -28,13 +28,13 @@
 {% if key_file.is_some() %}
 <p>OpenConnect asks for the passphrase:</p>
 <pre class="code">openconnect --certificate {{ user }}.p12 --servercert {{ pin }} {{ url }}</pre>
-<p>Cisco Secure Client and AnyConnect use the certificate once {{ user }}.p12 is imported into the user's certificate store; on Windows, macOS, iOS and Android, opening the file imports it.</p>
+<p>Cisco Secure Client and AnyConnect use the certificate after {{ user }}.p12 is imported into the device's certificate store. On Windows, macOS, iOS and Android, opening the file imports it.</p>
 {% else %}
 <pre class="code">openconnect --certificate {{ user }}-cert.pem --sslkey {{ user }}-key.pem --servercert {{ pin }} {{ url }}</pre>
-<p>Here {{ user }}-key.pem is the key the signing request came from.</p>
+<p>{{ user }}-key.pem is the key from the signing request.</p>
 {% endif %}
-<p>Certificates sign in only when Sign-in on the Settings page allows them.</p>
+<p>Certificates work only when Sign-in on the Settings page allows them.</p>
 </div>
 </section>
-<p><a class="btn" href="/certificates">Back to Certificates</a></p>
+<p><a class="btn btn-icon" href="/certificates" aria-label="Back to Certificates" data-tip="Back to Certificates"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROW_LEFT }}"></path></svg></a></p>
 {% endblock %}

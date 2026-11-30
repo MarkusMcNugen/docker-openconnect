@@ -1,7 +1,7 @@
 //! The stylesheet, script, fonts and images the pages use, built into the
 //! program. Each is served at /assets/<name> and linked with its content hash
 //! in the query, so browsers may cache it for a year: a new build changes the
-//! link. The stylesheet links the fonts by names that carry their version.
+//! link. The stylesheet links the fonts by names that include their version.
 
 use sha2::{Digest, Sha256};
 
@@ -114,7 +114,7 @@ impl Assets {
     }
 
     /// The link to an embedded file, with its hash; a name that is not
-    /// embedded links to itself, and the request for it is answered 404.
+    /// embedded links to itself, and the request for it gets 404.
     pub fn url(&self, name: &str) -> String {
         match self.get(name) {
             Some(asset) => format!("/assets/{}?v={}", asset.name, asset.hash),
@@ -138,7 +138,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn links_carry_the_content_hash() {
+    fn links_include_the_content_hash() {
         let assets = Assets::new();
         let link = assets.url("app.css");
         let hash = &assets.get("app.css").unwrap().hash;

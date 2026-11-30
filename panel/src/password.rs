@@ -1,8 +1,7 @@
 //! Argon2id password hashes in PHC string form.
 
-use argon2::password_hash::{
-    Error as HashError, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
-};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{Error as HashError, PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
 
 use crate::secret;
@@ -14,7 +13,7 @@ const SALT_BYTES: usize = 16;
 pub struct Hasher {
     argon2: Argon2<'static>,
     /// A hash of a random password, checked instead of a real one when the
-    /// named admin does not exist, so that the answer takes as long as a real
+    /// named admin does not exist, so that the reply takes as long as a real
     /// check and its timing does not tell which names exist.
     decoy: String,
 }
@@ -53,7 +52,7 @@ impl Hasher {
         }
         match self.argon2.verify_password(password.as_bytes(), &parsed) {
             Ok(()) => Ok(true),
-            Err(HashError::Password) => Ok(false),
+            Err(HashError::PasswordInvalid) => Ok(false),
             Err(error) => Err(format!("a password could not be checked: {error}")),
         }
     }
@@ -66,10 +65,8 @@ impl Hasher {
 }
 
 fn hash_with(argon2: &Argon2<'static>, password: &str) -> Result<String, String> {
-    let salt = SaltString::encode_b64(&secret::random_bytes::<SALT_BYTES>()?)
-        .map_err(|error| format!("a salt could not be encoded: {error}"))?;
-    argon2
-        .hash_password(password.as_bytes(), &salt)
+    let salt = secret::random_bytes::<SALT_BYTES>()?;
+    PasswordHasher::<PasswordHash>::hash_password_with_salt(argon2, password.as_bytes(), &salt)
         .map(|hash| hash.to_string())
         .map_err(|error| format!("a password could not be hashed: {error}"))
 }
@@ -118,6 +115,18 @@ mod tests {
             .unwrap()
             .replacen("argon2id", "argon2i", 1);
         assert!(hasher().verify("anything", &weaker).is_err());
+    }
+
+    /// The Argon2 reference implementation's test vector for "password"
+    /// with salt "somesalt" at m=256, t=2, p=1 verifies, and a wrong
+    /// password does not: stored hashes are read in the standard PHC form,
+    /// not only in the form this crate writes.
+    #[test]
+    fn a_reference_argon2id_hash_verifies() {
+        const REFERENCE: &str =
+            "$argon2id$v=19$m=256,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4";
+        assert!(hasher().verify("password", REFERENCE).unwrap());
+        assert!(!hasher().verify("passwore", REFERENCE).unwrap());
     }
 
     #[test]

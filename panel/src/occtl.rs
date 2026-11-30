@@ -27,6 +27,37 @@ pub enum Status {
     },
 }
 
+/// What `occtl show status` reports of its current statistics period, which
+/// ocserv begins again at every stats-reset-time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Period {
+    /// When the period began, in Unix seconds; none before the first reset.
+    pub since: Option<u64>,
+    /// Sessions closed in the period, and of those the ones that timed out,
+    /// sat idle too long, or ended with an error.
+    pub sessions: u64,
+    pub timed_out: u64,
+    pub idle_timed_out: u64,
+    pub errored: u64,
+    pub auth_failures: u64,
+    /// Seconds a sign-in took, on average and at most.
+    pub auth_average: u64,
+    pub auth_longest: u64,
+    /// Seconds a session lasted, on average and at most, which ocserv keeps
+    /// in whole minutes.
+    pub session_average: u64,
+    pub session_longest: u64,
+    /// The smallest and largest MTU the sessions settled on; none before a
+    /// session settled on one.
+    pub mtu_smallest: Option<u64>,
+    pub mtu_largest: Option<u64>,
+    /// Bytes received from the clients and sent to them, which ocserv keeps
+    /// in thousands.
+    pub received: u64,
+    pub sent: u64,
+}
+
 /// One connected VPN session, as `occtl show users` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +81,10 @@ pub struct Session {
     pub sent: Option<u64>,
     /// Whether the session carries its traffic over UDP (DTLS) as well as TCP.
     pub udp: bool,
+    /// How the session signed in, which occtl does not report: the helper
+    /// takes it from the session's connect event, as AUTH_METHOD named it.
+    #[serde(default)]
+    pub method: Option<String>,
 }
 
 /// An address ocserv has banned, as `occtl show ip bans` reports it.
@@ -97,6 +132,36 @@ pub fn parse_status(json: &str) -> Result<Status, String> {
     }
 }
 
+/// Reads the statistics period from `occtl --json show status`; none while
+/// occtl cannot reach the server. Only the metrics read it, so a figure a
+/// later ocserv renames fails a scrape and leaves the dashboard alone.
+#[cfg(any(unix, test))]
+pub fn parse_period(json: &str) -> Result<Option<Period>, String> {
+    let value: Value = serde_json::from_str(json)
+        .map_err(|error| format!("occtl's status is not JSON: {error}"))?;
+    let fields = object(&value, "status")?;
+    match required_text(fields, "Status")?.as_str() {
+        "online" => Ok(Some(Period {
+            since: number(fields, "raw_last_stats_reset")?,
+            sessions: required_number(fields, "Sessions handled")?,
+            timed_out: required_number(fields, "Timed out sessions")?,
+            idle_timed_out: required_number(fields, "Timed out (idle) sessions")?,
+            errored: required_number(fields, "Closed due to error sessions")?,
+            auth_failures: required_number(fields, "Authentication failures")?,
+            auth_average: required_number(fields, "raw_avg_auth_time")?,
+            auth_longest: required_number(fields, "raw_max_auth_time")?,
+            session_average: required_number(fields, "raw_avg_session_time")?,
+            session_longest: required_number(fields, "raw_max_session_time")?,
+            mtu_smallest: number(fields, "Min MTU")?,
+            mtu_largest: number(fields, "Max MTU")?,
+            received: required_number(fields, "raw_rx")?,
+            sent: required_number(fields, "raw_tx")?,
+        })),
+        "offline" => Ok(None),
+        other => Err(format!("occtl reports an unknown server state '{other}'")),
+    }
+}
+
 /// Reads `occtl --json show users`.
 #[cfg(any(unix, test))]
 pub fn parse_sessions(json: &str) -> Result<Vec<Session>, String> {
@@ -118,6 +183,7 @@ pub fn parse_sessions(json: &str) -> Result<Vec<Session>, String> {
                 received: number(fields, "RX")?,
                 sent: number(fields, "TX")?,
                 udp: text(fields, "DTLS cipher")?.is_some(),
+                method: None,
             })
         })
         .collect()
@@ -245,9 +311,11 @@ fn required_number(fields: &Map<String, Value>, key: &str) -> Result<u64, String
     number(fields, key)?.ok_or_else(|| format!("occtl printed no \"{key}\""))
 }
 
-/// What the panel asks of the VPN server.
+/// What the panel requests from the VPN server.
 pub trait Control: Send {
     fn status(&mut self) -> Result<Status, String>;
+    /// The current statistics period; none while the server is offline.
+    fn period(&mut self) -> Result<Option<Period>, String>;
     fn sessions(&mut self) -> Result<Vec<Session>, String>;
     /// Ends the session with `id` and invalidates its cookie, so the client
     /// must sign in again; false when no session has that ID.
@@ -266,7 +334,7 @@ pub trait Control: Send {
     fn reload(&mut self) -> Result<(), String>;
 }
 
-/// A VPN server that answers from memory, for the tests and the
+/// A VPN server that replies from memory, for the tests and the
 /// development server.
 #[cfg(any(test, debug_assertions))]
 pub struct Fake {
@@ -296,6 +364,7 @@ impl Fake {
             received: Some(0),
             sent: Some(0),
             udp: false,
+            method: None,
         };
         let mut alex = session(245, "alex", None, "203.0.113.20", "192.168.255.2");
         alex.user_agent = Some("Open AnyConnect VPN Agent v9.12".to_owned());
@@ -353,6 +422,25 @@ impl Control for Fake {
         })
     }
 
+    fn period(&mut self) -> Result<Option<Period>, String> {
+        Ok(Some(Period {
+            since: Some(self.up_since),
+            sessions: 12,
+            timed_out: 2,
+            idle_timed_out: 3,
+            errored: 0,
+            auth_failures: 1,
+            auth_average: 4,
+            auth_longest: 19,
+            session_average: 2_700,
+            session_longest: 14_400,
+            mtu_smallest: Some(1_280),
+            mtu_largest: Some(1_434),
+            received: 820_114_000,
+            sent: 9_411_027_000,
+        }))
+    }
+
     fn sessions(&mut self) -> Result<Vec<Session>, String> {
         Ok(self.sessions.clone())
     }
@@ -404,8 +492,8 @@ pub use runner::Occtl;
 #[cfg(unix)]
 mod runner {
     use super::{
-        Ban, BanPoints, Control, Session, Status, parse_ban_points, parse_bans, parse_sessions,
-        parse_status,
+        Ban, BanPoints, Control, Period, Session, Status, parse_ban_points, parse_bans,
+        parse_period, parse_sessions, parse_status,
     };
     use crate::command::{self, Ran};
 
@@ -432,6 +520,11 @@ mod runner {
         fn status(&mut self) -> Result<Status, String> {
             let ran = occtl(&["--json", "show", "status"])?;
             parse_status(&ran.stdout).map_err(|error| ran.failed(&error))
+        }
+
+        fn period(&mut self) -> Result<Option<Period>, String> {
+            let ran = occtl(&["--json", "show", "status"])?;
+            parse_period(&ran.stdout).map_err(|error| ran.failed(&error))
         }
 
         fn sessions(&mut self) -> Result<Vec<Session>, String> {
@@ -575,6 +668,7 @@ mod tests {
                 received: Some(421_337),
                 sent: Some(9_002_313),
                 udp: true,
+                method: None,
             }
         );
         let sam = &sessions[1];
@@ -649,6 +743,82 @@ mod tests {
         let json = r#"{"Status": "online", "raw_up_since": 1, "Active sessions": 2}"#;
         assert!(parse_status(json).is_err());
         assert!(parse_status(r#"{"Status": "starting"}"#).is_err());
+    }
+
+    /// The status as handle_status_cmd prints it with --json, from the
+    /// general figures through the current statistics period.
+    const PERIOD: &str = r#"{
+    "Status":  "online",
+    "raw_up_since":  1795668600,
+    "uptime":  912,
+    "Active sessions":  2,
+    "Total sessions":  7,
+    "Total authentication failures":  3,
+    "IPs in ban list":  1,
+    "Last stats reset":  "2026-11-26 04:50",
+    "_Last stats reset":  "15m:12s",
+    "raw_last_stats_reset":  1795668600,
+    "Sessions handled":  7,
+    "Timed out sessions":  1,
+    "Timed out (idle) sessions":  2,
+    "Closed due to error sessions":  0,
+    "Authentication failures":  3,
+    "Average auth time":  "    2s",
+    "raw_avg_auth_time":  2,
+    "Max auth time":  "   11s",
+    "raw_max_auth_time":  11,
+    "Average session time":  " 5m:00s",
+    "raw_avg_session_time":  300,
+    "Max session time":  "30m:00s",
+    "raw_max_session_time":  1800,
+    "Min MTU":  1280,
+    "Max MTU":  1434,
+    "RX":  "1.2 MB",
+    "raw_rx":  1200000,
+    "TX":  "9.0 MB",
+    "raw_tx":  9000000
+  }
+"#;
+
+    #[test]
+    fn the_statistics_period_of_a_running_server() {
+        let period = Period {
+            since: Some(1_795_668_600),
+            sessions: 7,
+            timed_out: 1,
+            idle_timed_out: 2,
+            errored: 0,
+            auth_failures: 3,
+            auth_average: 2,
+            auth_longest: 11,
+            session_average: 300,
+            session_longest: 1800,
+            mtu_smallest: Some(1280),
+            mtu_largest: Some(1434),
+            received: 1_200_000,
+            sent: 9_000_000,
+        };
+        assert_eq!(parse_period(PERIOD).unwrap(), Some(period.clone()));
+        let without = |keys: &[&str]| -> String {
+            PERIOD
+                .lines()
+                .filter(|line| !keys.iter().any(|key| line.contains(key)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let fresh = without(&["raw_last_stats_reset", "Min MTU", "Max MTU"]);
+        assert_eq!(
+            parse_period(&fresh).unwrap(),
+            Some(Period {
+                since: None,
+                mtu_smallest: None,
+                mtu_largest: None,
+                ..period
+            })
+        );
+        assert!(parse_period(&without(&["Sessions handled"])).is_err());
+        assert_eq!(parse_period(r#"{"Status": "offline"}"#).unwrap(), None);
+        assert!(parse_period(r#"{"Status": "error"}"#).is_err());
     }
 
     /// Bans as handle_list_banned_cmd prints them: "Since" is the ban's end

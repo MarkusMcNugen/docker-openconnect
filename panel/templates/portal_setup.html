@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block body %}
+<main class="signin">
+<section class="card signin-card" aria-labelledby="signin-title">
+<div class="signin-head">
+<img class="logo-lg" src="{{ page.logo }}" alt="">
+<h1 id="signin-title">{{ heading }}</h1>
+<p>{{ intro }}</p>
+</div>
+{% if let Some(error) = error %}
+<div class="callout callout-bad" role="alert"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning }}"></path></svg><span>{{ error }}</span></div>
+{% endif %}
+{% if let Some(token) = token %}
+<form class="stack" method="post" action="/setup">
+<input type="hidden" name="token" value="{{ token }}">
+<button class="btn btn-primary btn-block" type="submit" aria-label="Continue" data-tip="Continue"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CARET_RIGHT }}"></path></svg></button>
+</form>
+{% else if let Some(csrf) = csrf %}
+<form class="stack" method="post" action="/setup/password">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="field"><label class="label" for="new">Password</label><input class="input" id="new" name="new" type="password" autocomplete="new-password" minlength="{{ min_length }}" required><span class="hint">At least {{ min_length }} characters.</span></div>
+<div class="field"><label class="label" for="repeat">Password again</label><input class="input" id="repeat" name="repeat" type="password" autocomplete="new-password" minlength="{{ min_length }}" required></div>
+<button class="btn btn-primary btn-block" type="submit" aria-label="Save the password" data-tip="Save the password"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::FLOPPY_DISK }}"></path></svg></button>
+</form>
+{% endif %}
+{% if !foot.is_empty() %}<p class="signin-foot">{{ foot }}</p>{% endif %}
+</section>
+</main>
+{% endblock %}

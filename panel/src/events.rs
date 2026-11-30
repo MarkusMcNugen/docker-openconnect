@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::files;
+use crate::location::Device;
 
 /// The variable that names the spool directory.
 pub const SPOOL_VARIABLE: &str = "PANEL_EVENTS_DIR";
@@ -49,6 +50,14 @@ pub enum What {
         vpn_ipv6: Option<String>,
         /// The client's user agent.
         client: Option<String>,
+        /// How the session signed in, as the session script's AUTH_METHOD
+        /// gives it: plain, radius, oidc or certificate, or certificate+
+        /// and the password module that was required with it.
+        method: Option<String>,
+        /// What the client reported about its device; none when it reported
+        /// nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<Device>,
     },
     /// A VPN session ended.
     Disconnected {
@@ -116,6 +125,8 @@ impl What {
                 vpn_ipv4: text("IP_REMOTE").filter(|address| !address.contains(':')),
                 vpn_ipv6: text("IPV6_REMOTE"),
                 client: text("USER_AGENT"),
+                method: text("AUTH_METHOD"),
+                device: Some(Device::from_script(text)).filter(|device| !device.is_empty()),
             })),
             Some("disconnect") => Ok(Some(What::Disconnected {
                 user: user()?,
@@ -407,7 +418,10 @@ mod tests {
             ("ID", "245"),
             ("IP_REAL", "203.0.113.20"),
             ("IP_REMOTE", "192.168.255.2"),
+            ("REMOTE_HOSTNAME", "alex-laptop"),
+            ("DEVICE_PLATFORM", "linux-64"),
             ("USER_AGENT", "Open AnyConnect VPN Agent v9.12"),
+            ("AUTH_METHOD", "certificate+radius"),
         ]))
         .unwrap();
         assert_eq!(
@@ -420,12 +434,29 @@ mod tests {
                 vpn_ipv4: Some("192.168.255.2".to_owned()),
                 vpn_ipv6: None,
                 client: Some("Open AnyConnect VPN Agent v9.12".to_owned()),
+                method: Some("certificate+radius".to_owned()),
+                device: Some(Device {
+                    name: Some("alex-laptop".to_owned()),
+                    kind: None,
+                    platform: Some("linux-64".to_owned()),
+                    agent: Some("Open AnyConnect VPN Agent v9.12".to_owned()),
+                }),
             })
         );
+        let earlier = br#"{"time":5,"what":{"kind":"connected","user":"sam","group":null,
+            "session":null,"from":null,"vpn_ipv4":null,"vpn_ipv6":null,"client":null,
+            "method":null}}"#;
+        assert!(matches!(
+            serde_json::from_slice::<Event>(earlier),
+            Ok(Event {
+                what: What::Connected { device: None, .. },
+                ..
+            })
+        ));
     }
 
     #[test]
-    fn a_disconnect_carries_its_statistics() {
+    fn a_disconnect_includes_its_statistics() {
         let what = What::from_script(script(&[
             ("REASON", "disconnect"),
             ("USERNAME", "sam"),

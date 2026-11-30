@@ -3,8 +3,13 @@
 //! when a user connects. The panel manages a fixed IPv4 address (users
 //! only), routes, DNS servers, download and upload limits, and whether a
 //! user is held to their routes; every other line of a file is kept as it
-//! stands. A user's own file wins over their group's, which wins over the
-//! server's configuration.
+//! stands. ocserv reads a user's group file and then the user's own:
+//! routes, DNS servers and the other lists (NetBIOS name servers, domains
+//! resolved through the VPN, networks kept out of the tunnel and published
+//! networks) add up across the two, and every other value the user's file
+//! sets overrides the group's. The server's configuration gives what
+//! neither file sets: its routes, DNS servers and other lists only when
+//! neither file sets any.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -27,6 +32,17 @@ const BYTES_PER_MEGABIT: f64 = 125_000.0;
 /// whole kilobytes, so anything below 1000 would mean no limit at all.
 const MIN_LIMIT: u64 = 1_250;
 
+/// The comment that opens, at the end of a user's or group's file, the
+/// routes the panel derives from the site rules. The lines after it are the
+/// panel's to rewrite and are not the file's own settings.
+const SITE_ROUTES_MARK: &str =
+    "# Routes the admin panel derives from the site rules; it rewrites the lines below.";
+
+/// The same comment in a file the panel made for those routes, which goes
+/// again with them.
+const SITE_ROUTES_MADE_MARK: &str = "# Routes the admin panel derives from the site rules, in a file it made \
+     for them; it rewrites the lines below.";
+
 /// The options the panel manages; other lines of a file are kept.
 const MANAGED: [&str; 6] = [
     "explicit-ipv4",
@@ -37,8 +53,14 @@ const MANAGED: [&str; 6] = [
     "restrict-user-to-routes",
 ];
 
-/// Whose settings a file holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The further options that ocserv adds up across a user's group file and
+/// their own, as it does routes and DNS servers: every list option of a
+/// settings file. The server's value applies only when neither file sets
+/// the option.
+pub const ADDED_UP: &[&str] = &["split-dns", "no-route", "nbns", "iroute"];
+
+/// Whose settings a file contains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Owner {
     User,
@@ -50,6 +72,62 @@ impl Owner {
         match self {
             Owner::User => "user",
             Owner::Group => "group",
+        }
+    }
+}
+
+/// The sections a settings page shows the options in, each a tab of its own
+/// with its own form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Section {
+    /// Fixed addresses, routes, networks kept out of the tunnel, the
+    /// restriction to the routes, ports, a group's address pool and a user's
+    /// site-to-site networks.
+    Addresses,
+    /// DNS servers, domains resolved through the VPN, sending every query
+    /// through the tunnel, and a NetBIOS name server.
+    Dns,
+    /// Download and upload limits, packet priority, MTU and TCP only.
+    Speed,
+    /// How many sessions, how long they last idle and in all, keepalive, dead
+    /// peer detection, traffic reports and keeping a session on one address.
+    Sessions,
+}
+
+impl Section {
+    /// Every section, in the order the tabs show them.
+    pub const ALL: [Section; 4] = [
+        Section::Addresses,
+        Section::Dns,
+        Section::Speed,
+        Section::Sessions,
+    ];
+
+    /// The section's name in its tab's address.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Section::Addresses => "addresses",
+            Section::Dns => "dns",
+            Section::Speed => "speed",
+            Section::Sessions => "sessions",
+        }
+    }
+
+    /// The section a tab's address names, if it names one.
+    pub fn from_slug(slug: &str) -> Option<Section> {
+        Section::ALL
+            .into_iter()
+            .find(|section| section.slug() == slug)
+    }
+
+    /// The section's title, as its tab names it.
+    pub fn title(self) -> &'static str {
+        match self {
+            Section::Addresses => "Addresses and routes",
+            Section::Dns => "DNS",
+            Section::Speed => "Speed and traffic",
+            Section::Sessions => "Sessions",
         }
     }
 }
@@ -76,6 +154,44 @@ pub struct Overrides {
 }
 
 impl Overrides {
+    /// The settings as a settings form shows them: an unset value is an
+    /// empty field, a switch on or off, and a list one value per line.
+    pub fn form(&self) -> Form {
+        let limit = |limit: Option<u64>| match limit {
+            Some(bytes) => megabits(bytes),
+            None => String::new(),
+        };
+        Form {
+            fixed_ipv4: match &self.fixed_ipv4 {
+                Some(address) => address.clone(),
+                None => String::new(),
+            },
+            routes: self.routes.join("\n"),
+            dns: self.dns.join("\n"),
+            download: limit(self.download),
+            upload: limit(self.upload),
+            restrict: match self.restrict {
+                Some(true) => "yes".to_owned(),
+                Some(false) => "no".to_owned(),
+                None => "inherit".to_owned(),
+            },
+            extra: self
+                .extra
+                .iter()
+                .map(|(option, values)| {
+                    let switch = extras::extra_of(option)
+                        .is_some_and(|extra| extra.kind == extras::Kind::Switch);
+                    let text = match (switch, values.as_slice()) {
+                        (true, [value]) if value == "true" => "on".to_owned(),
+                        (true, [value]) if value == "false" => "off".to_owned(),
+                        (true | false, values) => values.join("\n"),
+                    };
+                    (option.clone(), text)
+                })
+                .collect(),
+        }
+    }
+
     /// The managed settings in an ocserv configuration's lines.
     pub fn from_config(config: &ServerConfig) -> Result<Overrides, String> {
         let limit = |name: &str| -> Result<Option<u64>, String> {
@@ -116,8 +232,10 @@ impl Overrides {
         })
     }
 
-    /// The settings in effect when `self` is laid over `below`: each value
-    /// set here wins, and the rest come from below.
+    /// The settings in effect when one settings file, `self`, is laid over
+    /// the server's settings, `below`: each value or list the file sets
+    /// is used, and the rest come from the server. It does not lay a user's
+    /// file over their group's, whose lists add up instead.
     pub fn over(&self, below: &Overrides) -> Overrides {
         Overrides {
             fixed_ipv4: self.fixed_ipv4.clone().or_else(|| below.fixed_ipv4.clone()),
@@ -181,7 +299,52 @@ pub struct Form {
     pub extra: BTreeMap<String, String>,
 }
 
-/// Checks a form for `owner`. `context` holds the server's pools, inside
+impl Form {
+    /// What saving `section`'s tab makes of the saved settings, `self` as a
+    /// form: that tab's fields taken from `posted`, every other field kept.
+    /// A further option posted that the tab does not show is refused.
+    pub fn with_section(mut self, section: Section, posted: &Form) -> Result<Form, String> {
+        if let Some(option) = posted
+            .extra
+            .keys()
+            .find(|option| extras::extra_of(option).is_none_or(|extra| extra.section != section))
+        {
+            return Err(format!(
+                "'{option}' is not one of the {} settings",
+                section.title()
+            ));
+        }
+        match section {
+            Section::Addresses => {
+                self.fixed_ipv4 = posted.fixed_ipv4.clone();
+                self.routes = posted.routes.clone();
+                self.restrict = posted.restrict.clone();
+            }
+            Section::Dns => self.dns = posted.dns.clone(),
+            Section::Speed => {
+                self.download = posted.download.clone();
+                self.upload = posted.upload.clone();
+            }
+            Section::Sessions => {}
+        }
+        for extra in extras::EXTRAS
+            .iter()
+            .filter(|extra| extra.section == section)
+        {
+            match posted.extra.get(extra.option) {
+                Some(value) => {
+                    self.extra.insert(extra.option.to_owned(), value.clone());
+                }
+                None => {
+                    self.extra.remove(extra.option);
+                }
+            }
+        }
+        Ok(self)
+    }
+}
+
+/// Checks a form for `owner`. `context` has the server's pools, inside
 /// whose IPv4 pool a fixed address must lie, and the other groups' pools;
 /// `taken` the fixed addresses other users already have.
 pub fn check(
@@ -239,7 +402,8 @@ pub fn check(
     }
     if routes.len() > 1 && routes.iter().any(|route| route == "default") {
         return Err(
-            "\"default\" sends every network through the tunnel, so it takes no other routes"
+            "\"default\" sends all traffic through the tunnel, so it cannot be combined with \
+             other routes"
                 .to_owned(),
         );
     }
@@ -296,7 +460,7 @@ pub fn limit(text: &str, what: &str) -> Result<Option<u64>, String> {
     let bytes = (megabits * BYTES_PER_MEGABIT).round();
     if bytes < MIN_LIMIT as f64 {
         return Err(format!(
-            "the {what} must be at least 0.01 Mbps, the least ocserv can enforce"
+            "the {what} must be at least 0.01 Mbps, the least the VPN server can enforce"
         ));
     }
     // The bounds above keep the value positive and well inside u64.
@@ -323,8 +487,8 @@ pub fn describe(settings: &Overrides) -> String {
         parts.push(format!("upload limit {}", rate(limit)));
     }
     match settings.restrict {
-        Some(true) => parts.push("held to its routes".to_owned()),
-        Some(false) => parts.push("not held to its routes".to_owned()),
+        Some(true) => parts.push("restricted to its routes".to_owned()),
+        Some(false) => parts.push("not restricted to its routes".to_owned()),
         None => {}
     }
     parts.extend(extras::describe(&settings.extra));
@@ -388,7 +552,7 @@ pub fn route_network(value: &str) -> Result<Network, String> {
 }
 
 /// A user or group name that is a file name in its directory: a name the
-/// password file can hold, other than `.` and `..`.
+/// password file can store, other than `.` and `..`.
 pub fn check_owner_name(name: &str, owner: Owner) -> Result<(), String> {
     vpnusers::check_name(name, &format!("{} name", owner.noun()))?;
     if name == "." || name == ".." {
@@ -429,11 +593,87 @@ impl Directories {
         check_owner_name(name, owner)?;
         let path = dir.join(name);
         match fs::read_to_string(&path) {
-            Ok(text) => Overrides::from_config(&ServerConfig::parse(&text))
-                .map(Some)
-                .map_err(|error| format!("{}: {error}", path.display())),
+            Ok(text) => {
+                let (own, made) = split_site_routes(&text);
+                if made == Some(true) && own.trim().is_empty() {
+                    return Ok(None);
+                }
+                Overrides::from_config(&ServerConfig::parse(own))
+                    .map(Some)
+                    .map_err(|error| format!("{}: {error}", path.display()))
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(format!("{}: {error}", path.display())),
+        }
+    }
+
+    /// The routes the panel wrote into `name`'s file from the site rules.
+    pub fn site_routes(&self, owner: Owner, name: &str) -> Result<Vec<String>, String> {
+        let Some(dir) = self.of_owner(owner) else {
+            return Ok(Vec::new());
+        };
+        check_owner_name(name, owner)?;
+        let path = dir.join(name);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        let (own, _made) = split_site_routes(&text);
+        Ok(ServerConfig::parse(&text[own.len()..])
+            .values("route")
+            .into_iter()
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Writes `routes` as the site rules' routes at the end of `name`'s
+    /// file, keeping its own lines, or takes them out when `routes` is
+    /// empty, and a file made for them with them. Whether the file changed.
+    pub fn write_site_routes(
+        &self,
+        owner: Owner,
+        name: &str,
+        routes: &[String],
+    ) -> Result<bool, String> {
+        let dir = self.of_owner(owner).ok_or_else(|| unread(owner))?;
+        check_owner_name(name, owner)?;
+        let path = dir.join(name);
+        let existing = match fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        let (own, made) = match &existing {
+            Some(text) => split_site_routes(text),
+            None => ("", Some(true)),
+        };
+        let made = made == Some(true) && own.trim().is_empty();
+        let next = if routes.is_empty() {
+            (!made).then(|| own.to_owned())
+        } else {
+            let mut text = own.to_owned();
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(if made {
+                SITE_ROUTES_MADE_MARK
+            } else {
+                SITE_ROUTES_MARK
+            });
+            text.push('\n');
+            for route in routes {
+                text.push_str(&format!("route = {route}\n"));
+            }
+            Some(text)
+        };
+        match (next, existing) {
+            (None, None) => Ok(false),
+            (None, Some(_)) => fs::remove_file(&path)
+                .map(|()| true)
+                .map_err(|error| format!("{}: {error}", path.display())),
+            (Some(text), Some(existing)) if text == existing => Ok(false),
+            (Some(text), _) => files::write_private(&path, text.as_bytes()).map(|()| true),
         }
     }
 
@@ -448,7 +688,9 @@ impl Directories {
             Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
             Err(error) => return Err(format!("{}: {error}", path.display())),
         };
-        let mut lines: Vec<String> = existing
+        let (own, made) = split_site_routes(&existing);
+        let block = &existing[own.len()..];
+        let mut lines: Vec<String> = own
             .lines()
             .filter(|line| !is_managed(line))
             .map(str::to_owned)
@@ -456,6 +698,13 @@ impl Directories {
         lines.extend(overrides.lines()?);
         let mut text = lines.join("\n");
         text.push('\n');
+        match made {
+            Some(true) => {
+                text.push_str(&block.replacen(SITE_ROUTES_MADE_MARK, SITE_ROUTES_MARK, 1))
+            }
+            Some(false) => text.push_str(block),
+            None => {}
+        }
         files::write_private(&path, text.as_bytes())
     }
 
@@ -575,6 +824,24 @@ fn unread(owner: Owner) -> String {
         owner.noun(),
         owner.noun()
     )
+}
+
+/// A file's text split where the site rules' routes start: the file's own
+/// lines, and, when it has those routes, whether the panel made the file
+/// for them.
+fn split_site_routes(text: &str) -> (&str, Option<bool>) {
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\n', '\r']);
+        if bare == SITE_ROUTES_MARK {
+            return (&text[..start], Some(false));
+        }
+        if bare == SITE_ROUTES_MADE_MARK {
+            return (&text[..start], Some(true));
+        }
+        start += line.len();
+    }
+    (text, None)
 }
 
 /// Whether a line of a per-user or per-group file sets an option the panel
@@ -705,27 +972,91 @@ mod tests {
     }
 
     #[test]
-    fn a_user_file_wins_over_the_group_and_the_server() {
+    fn a_files_settings_override_the_servers_and_the_rest_come_from_it() {
         let server = Overrides {
             dns: vec!["9.9.9.9".to_owned()],
             routes: vec!["default".to_owned()],
+            extra: BTreeMap::from([("split-dns".to_owned(), vec!["server.example".to_owned()])]),
             ..Overrides::default()
         };
         let group = Overrides {
             routes: vec!["10.20.0.0/16".to_owned()],
             download: Some(1_000_000),
+            extra: BTreeMap::from([("no-route".to_owned(), vec!["10.20.9.0/24".to_owned()])]),
             ..Overrides::default()
         };
-        let user = Overrides {
-            download: Some(2_000_000),
-            restrict: Some(false),
-            ..Overrides::default()
-        };
-        let effective = user.over(&group.over(&server));
+        let effective = group.over(&server);
         assert_eq!(effective.routes, ["10.20.0.0/16"]);
         assert_eq!(effective.dns, ["9.9.9.9"]);
-        assert_eq!(effective.download, Some(2_000_000));
-        assert_eq!(effective.restrict, Some(false));
+        assert_eq!(effective.download, Some(1_000_000));
+        assert_eq!(effective.restrict, None);
+        assert_eq!(effective.extra["no-route"], ["10.20.9.0/24"]);
+        assert_eq!(effective.extra["split-dns"], ["server.example"]);
+    }
+
+    #[test]
+    fn every_list_the_settings_pages_take_adds_up_across_group_and_user() {
+        for extra in extras::EXTRAS {
+            let list = matches!(
+                extra.kind,
+                extras::Kind::Domains | extras::Kind::Networks | extras::Kind::Published
+            );
+            assert!(
+                !list || ADDED_UP.contains(&extra.option),
+                "{} is a list",
+                extra.option
+            );
+        }
+        for option in ADDED_UP {
+            assert!(extras::extra_of(option).is_some(), "{option}");
+        }
+    }
+
+    #[test]
+    fn site_routes_sit_after_a_files_own_lines_and_a_file_made_for_them_goes_with_them() {
+        let dir = TestDir::new();
+        let groups = dir.path().join("config-per-group");
+        let users = dir.path().join("config-per-user");
+        fs::create_dir_all(&groups).unwrap();
+        fs::create_dir_all(&users).unwrap();
+        let directories = Directories {
+            users: Some(users.clone()),
+            groups: Some(groups.clone()),
+        };
+        let write = |owner: Owner, name: &str, routes: &[&str]| {
+            let routes: Vec<String> = routes.iter().map(|route| (*route).to_owned()).collect();
+            directories.write_site_routes(owner, name, &routes).unwrap()
+        };
+        let held = |owner: Owner, name: &str| directories.site_routes(owner, name).unwrap();
+        let both = ["10.99.0.0/16", "10.88.0.0/24"];
+        assert!(write(Owner::Group, "staff", &both));
+        assert_eq!(directories.read(Owner::Group, "staff").unwrap(), None);
+        assert_eq!(held(Owner::Group, "staff"), both);
+        assert!(!write(Owner::Group, "staff", &both));
+        assert!(write(Owner::Group, "staff", &[]));
+        assert!(!groups.join("staff").exists());
+
+        fs::write(users.join("alex"), "route = 10.1.0.0/16\n").unwrap();
+        assert!(write(Owner::User, "alex", &["10.88.0.0/24"]));
+        let mut own = directories.read(Owner::User, "alex").unwrap().unwrap();
+        assert_eq!(own.routes, ["10.1.0.0/16"]);
+        own.dns = vec!["10.1.0.53".to_owned()];
+        directories.write(Owner::User, "alex", &own).unwrap();
+        assert_eq!(held(Owner::User, "alex"), ["10.88.0.0/24"]);
+        assert_eq!(directories.read(Owner::User, "alex").unwrap(), Some(own));
+        assert!(write(Owner::User, "alex", &[]));
+        let alex = fs::read_to_string(users.join("alex")).unwrap();
+        assert_eq!(alex, "route = 10.1.0.0/16\ndns = 10.1.0.53\n");
+
+        assert!(write(Owner::Group, "lab", &["10.88.0.0/24"]));
+        let lab = Overrides {
+            dns: vec!["10.2.0.53".to_owned()],
+            ..Overrides::default()
+        };
+        directories.write(Owner::Group, "lab", &lab).unwrap();
+        assert!(write(Owner::Group, "lab", &[]));
+        let lab = fs::read_to_string(groups.join("lab")).unwrap();
+        assert_eq!(lab, "dns = 10.2.0.53\n");
     }
 
     #[test]
@@ -834,5 +1165,67 @@ mod tests {
         fs::write(users.join("branch"), "iroute = 10.10.0.0/nonsense\n").unwrap();
         let error = directories.publishers().unwrap_err();
         assert!(error.contains("user branch"), "{error}");
+    }
+
+    #[test]
+    fn a_tab_saves_its_own_fields_and_keeps_the_others() {
+        let saved = Overrides {
+            fixed_ipv4: Some("192.168.255.40".to_owned()),
+            routes: vec!["10.1.0.0/16".to_owned()],
+            dns: vec!["10.1.0.53".to_owned()],
+            download: Some(1_250_000),
+            upload: None,
+            restrict: Some(true),
+            extra: BTreeMap::from([
+                ("split-dns".to_owned(), vec!["corp.example".to_owned()]),
+                ("idle-timeout".to_owned(), vec!["600".to_owned()]),
+                ("no-udp".to_owned(), vec!["true".to_owned()]),
+            ]),
+        };
+        let posted = Form {
+            dns: "10.2.0.53".to_owned(),
+            routes: "ignored, since routes are not on the DNS tab".to_owned(),
+            extra: BTreeMap::from([("tunnel-all-dns".to_owned(), "on".to_owned())]),
+            ..Form::default()
+        };
+        let merged = saved.form().with_section(Section::Dns, &posted).unwrap();
+        assert_eq!(merged.dns, "10.2.0.53");
+        assert_eq!(
+            (merged.routes.as_str(), merged.restrict.as_str()),
+            ("10.1.0.0/16", "yes")
+        );
+        assert_eq!(merged.fixed_ipv4, "192.168.255.40");
+        assert_eq!(merged.download, "10");
+        assert_eq!(
+            merged.extra.get("split-dns"),
+            None,
+            "a cleared field is unset"
+        );
+        assert_eq!(merged.extra["tunnel-all-dns"], "on");
+        assert_eq!(merged.extra["idle-timeout"], "600");
+        assert_eq!(merged.extra["no-udp"], "on");
+        let elsewhere = Form {
+            extra: BTreeMap::from([("idle-timeout".to_owned(), "60".to_owned())]),
+            ..Form::default()
+        };
+        let refused = saved
+            .form()
+            .with_section(Section::Dns, &elsewhere)
+            .unwrap_err();
+        assert!(refused.contains("idle-timeout"), "{refused}");
+        let unknown = Form {
+            extra: BTreeMap::from([("fixed_ipv6".to_owned(), "fd00::1".to_owned())]),
+            ..Form::default()
+        };
+        assert!(
+            Overrides::default()
+                .form()
+                .with_section(Section::Addresses, &unknown)
+                .is_err()
+        );
+        for section in Section::ALL {
+            assert_eq!(Section::from_slug(section.slug()), Some(section));
+        }
+        assert_eq!(Section::from_slug("advanced"), None);
     }
 }

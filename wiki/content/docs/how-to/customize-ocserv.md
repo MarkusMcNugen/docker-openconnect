@@ -7,9 +7,9 @@ Four ways to change ocserv beyond the named variables, from the lightest to the 
 
 ## The Settings page
 
-With the [admin panel](../use-the-admin-panel/) on, owners change the server settings the container's environment leaves unset on **Settings**: DNS, messages, connection limits and timeouts, bans, the PROXY protocol and drain time for a [load balancer](../run-several-servers-behind-a-load-balancer/), how VPN users [sign in](../sign-in-with-certificates/), and the [tunnel](../tunnel-only-some-networks/) and firewall. A setting that the environment, an `OCSERV_CONF_*` variable or `/config/ocserv-extra.conf` gives is greyed out and names where it comes from, as **Most clients at once** and **Disconnect after idle** are here:
+With the [admin panel](../use-the-admin-panel/) on, owners change the server settings the container's environment leaves unset on **Settings**. Each group of settings is a tab, shown as an icon in the bar at the top of the page; an icon's tooltip names its tab, and the tab opens headed by the same name. The tabs cover DNS, the [web proxy](../hand-clients-a-proxy-auto-config-file/), messages, connection limits and timeouts, bans, the PROXY protocol and drain time for a [load balancer](../run-several-servers-behind-a-load-balancer/), [backup servers](../give-clients-backup-servers/) for Cisco clients, how VPN users [sign in](../sign-in-with-certificates/) and the [groups offered](../offer-groups-at-sign-in/) there, the [tunnel](../tunnel-only-some-networks/) and firewall, [RADIUS and single sign-on](../sign-in-with-radius-or-oidc/), the [metrics](../read-the-metrics-with-prometheus/), [backups](../back-up-and-restore-the-server/), and how [data allowances](../set-data-allowances-and-last-days/) count. A tab chosen while the open one has changes not yet saved asks whether to save them first. A setting that the environment, an `OCSERV_CONF_*` variable or `/config/ocserv-extra.conf` gives is grayed out and names where it comes from, as **Most clients at once** and **Disconnect after idle** are here on the **Connections** tab:
 
-![The Connections section of the Settings page: limits and timeouts, two of them greyed out because the container's environment and ocserv-extra.conf set them](/images/panel/settings-connections.png)
+![The Connections tab of the Settings page: limits, timeouts and dynamic DNS, two of them grayed out because the container's environment and ocserv-extra.conf set them](/images/panel/settings-connections.png)
 
 Saving applies what ocserv can take with a reload while users stay connected; the tunnel and firewall settings and how users sign in wait for the next container start, marked as waiting until then. The panel keeps the values in `/config/panel/settings.env`, which fills what the environment leaves unset at every start. Each field's caption names its variable, so the same value can go into the environment instead.
 
@@ -33,9 +33,8 @@ Write ocserv options in ocserv's own format:
 ```text
 # /config/ocserv-extra.conf
 deny-roaming = true
-select-group = staff
-select-group = guests[Guest access]
-auto-select-group = false
+custom-header = "X-Branch: east"
+custom-header = "X-Support: help.example.com"
 
 [vhost:vpn2.example.com]
 server-cert = /config/certs/vpn2-cert.pem
@@ -50,19 +49,19 @@ Each option in the file replaces that option's values from the variables. Virtua
 
 ## Per-user and per-group settings
 
-Settings for a group win over the server's, and a user's own settings win over their group's.
+Settings for a group win over the server's. ocserv reads a user's group file and then their own: routes, DNS servers, NetBIOS name servers, split DNS domains, networks kept out of the tunnel and the networks behind a site router add up across the two, and every other setting in the user's file overrides the group's. The server's routes, DNS servers and other lists apply only when neither file sets any.
 
 ### In the admin panel
 
-On **Groups**, **Change settings** opens a group's settings, and on **VPN users** a user's name opens theirs: routes, DNS servers, bandwidth limits, whether they are held to their routes and, for a user, a fixed VPN address. **More settings** adds split DNS, networks kept out of the tunnel, timeouts, session limits, MTU, the ports a user may reach, TCP only, a group's own address pool, and the networks behind a user that is a site router. Each empty field shows the value it inherits. ocserv reads the settings when a user next connects.
+On **Groups**, **Change settings** opens a group's settings, and on **VPN users** a user's name opens theirs, in four tabs. **Addresses and routes** has routes, whether traffic is restricted to them, networks kept out of the tunnel and the ports a user may reach, with a user's fixed VPN addresses and the networks behind a user that is a site router, or a group's own address pool. **DNS** has DNS servers, split DNS, sending every query through the tunnel and a NetBIOS name server. **Speed and traffic** has the bandwidth limits, packet priority, MTU and TCP only. **Sessions** has session limits, timeouts, keepalive, dead peer detection, traffic reports and keeping a session on one address. Each tab saves its own fields and keeps the others, and each empty field shows the value it inherits. ocserv reads the settings when a user next connects.
 
-![A group's settings page after saving: routes and a DNS server of its own, with the fields it leaves empty showing the server's values](/images/panel/group-routes.png)
+![The Addresses and routes tab of a group's settings after saving: two routes of its own, and empty fields whose hints show the server's values](/images/panel/group-routes.png)
 
 A group's own address pool must be a private network that overlaps the server's pool and every other group's pool nowhere; the container translates it, and admits it to the panel and the user portal, from the next start.
 
 ### From the command line
 
-Create `/config/config-per-user/` or `/config/config-per-group/` and the container turns on ocserv's per-user or per-group settings; with the panel on, the container creates both. Each file is named after a user or group and holds options such as:
+Create `/config/config-per-user/` or `/config/config-per-group/` and the container turns on ocserv's per-user or per-group settings; with the panel on, the container creates both. Each file is named after a user or group and contains options such as:
 
 ```text
 # /config/config-per-user/alice
@@ -75,7 +74,7 @@ The options allowed there are listed in ocserv's [manual](https://ocserv.opencon
 
 ## Connection hooks
 
-`/config/hooks/connect.sh` runs after each client connects and `/config/hooks/disconnect.sh` after each disconnects, as root, with ocserv's variables in the environment: `USERNAME`, `GROUPNAME`, `IP_REAL` (the client's address), `IP_REMOTE` and `IPV6_REMOTE` (its VPN addresses), `DEVICE`, and on disconnect `STATS_BYTES_IN`, `STATS_BYTES_OUT` and `STATS_DURATION`. A connect hook that exits non-zero refuses the session. A hook without the executable bit runs with `/bin/sh`.
+`/config/hooks/connect.sh` runs after each client connects and `/config/hooks/disconnect.sh` after each disconnects, as root, with ocserv's variables in the environment: `USERNAME`, `GROUPNAME`, `IP_REAL` (the client's address), `IP_REMOTE` and `IPV6_REMOTE` (its VPN addresses), `DEVICE`, `AUTH_METHOD` (how the session signed in: `plain` for a password, `radius`, `oidc`, `certificate`, or `certificate+plain` or `certificate+radius` when a certificate and a password were both required), and on disconnect `STATS_BYTES_IN`, `STATS_BYTES_OUT` and `STATS_DURATION`. A connect hook that exits non-zero refuses the session. A hook without the executable bit runs with `/bin/sh`.
 
 ```sh
 #!/bin/sh

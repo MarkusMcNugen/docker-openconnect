@@ -21,19 +21,19 @@
 <div class="enroll-text">
 <span class="label">Or type this key</span>
 <span class="mono key-text">{{ key.grouped }}</span>
-<p class="hint">Codes have six digits and change every 30 s, as in every authenticator app.</p>
+<p class="hint">Codes have six digits and change every 30 s.</p>
 <a href="{{ key.uri }}">Open in an authenticator app on this device</a>
 </div>
 </div>
 <form class="stack" method="post" action="/key/confirm">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <div class="field"><label class="label" for="code">Code from your authenticator app</label><input class="input mono" id="code" name="code" inputmode="numeric" autocomplete="one-time-code" required></div>
-<button class="btn btn-primary btn-block" type="submit">Turn on the authenticator app</button>
+<button class="btn btn-primary btn-block" type="submit" aria-label="Turn on the authenticator app" data-tip="Turn on the authenticator app"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SHIELD_CHECK }}"></path></svg></button>
 </form>
 {% else if start %}
 <form class="stack" method="post" action="/key">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<button class="btn btn-primary btn-block" type="submit">Show the QR code</button>
+<button class="btn btn-primary btn-block" type="submit" aria-label="Show the QR code" data-tip="Show the QR code"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::QR_CODE }}"></path></svg></button>
 </form>
 {% endif %}
 {% if back %}

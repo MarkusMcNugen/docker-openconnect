@@ -19,15 +19,29 @@ The build applies every file in `patches/` to the ocserv source before compiling
 
 `ocserv-worker-sigaltstack-size.patch` sizes the signal stack each worker process sets up. ocserv allocates it with the C library's `SIGSTKSZ`, a constant that musl fixes when the program is compiled, while the signal frame the kernel needs grows with the CPU's register state. On some x86-64 hosts the kernel refuses that stack, and every worker exits with `sigaltstack: Out of memory` before the TLS handshake, so no client can connect. The patch uses at least 64 KiB, and four times the minimum the kernel reports in `AT_MINSIGSTKSZ` where that is larger. The smoke test checks the server log for the error.
 
+`ocserv-session-auth-method.patch` tells the connect and disconnect scripts how each session signed in, in `AUTH_METHOD`: `plain`, `radius`, `oidc` or `certificate`, or `certificate+` and the password method when both were required. ocserv keeps the method in its security module only, where neither the scripts nor `occtl` see it; the admin panel shows it on its Sessions, VPN users and Live events pages. The patch changes ocserv's messages between its processes, so the build installs protobuf-c's compiler to generate their code again rather than use the code the tarball ships.
+
+`ocserv-oidc-browser-login-beside.patch` lets the single sign-on browser login sit beside the password. ocserv starts every sign-in on its first method and switches only for a certificate or Kerberos, so a browser login in `enable-auth` was never offered. With the patch, a client that announces single sign-on, or returns the token of a finished browser login, without a bearer token or a certificate, is switched to the browser login; other clients keep the password.
+
+## Single sign-on
+
+The default image is built without ocserv's OIDC module. That module's cjose and libcurl link against OpenSSL, so the default image has no OpenSSL. `OIDC=true` builds the image with the module, which the `-oidc` tags publish:
+
+```bash
+docker build --build-arg OIDC=true -t openconnect:oidc .
+```
+
+The default image refuses the OIDC settings at start, naming the `-oidc` tags.
+
 ## Publishing
 
 `.github/workflows/publish.yml` builds the image for `linux/amd64`, `linux/arm64` and `linux/arm/v7` and publishes it to `markusmcnugen/openconnect` on Docker Hub and `ghcr.io/markusmcnugen/docker-openconnect`:
 
 - **On every push to main**, and when run by hand.
 - **Every day**, when ocserv has released a version that has no image yet. A new ocserv release is therefore published within a day.
-- **Every week**, whatever ocserv did, so the Alpine packages in the image carry their latest security fixes.
+- **Every week**, whatever ocserv did, so the Alpine packages in the image have their latest security fixes.
 
-Each platform's image is tested before it is tagged: amd64 and arm64 run the full smoke test on native machines, connecting real OpenConnect clients through the tunnel; arm/v7, which runs only under emulation there, gets the checks that emulation allows. The release step tags the exact images that passed.
+Each platform's image is tested before it is tagged: amd64 and arm64 run the full smoke test on native machines, connecting real OpenConnect clients through the tunnel; arm/v7, which runs only under emulation there, gets the checks that emulation allows. The image with single sign-on is built and tested for every platform beside the default one, and runs the parts of the smoke test its module reaches. The release step tags the exact images that passed.
 
 ## Tags
 
@@ -37,6 +51,7 @@ Each platform's image is tested before it is tagged: amd64 and arm64 run the ful
 | `1.6.0` (the ocserv version) | The newest build of that ocserv version. |
 | `1.6` | The newest build of that ocserv minor version. |
 | `sha-<commit>` | The build of one commit of this repository. |
+| `latest-oidc`, `1.6.0-oidc`, `1.6-oidc`, `sha-<commit>-oidc` | The same builds with single sign-on. |
 
 ## The base image
 

@@ -24,7 +24,7 @@
 <li>Install Cisco Secure Client from the <a href="https://apps.apple.com/app/cisco-secure-client/id1135064690">App Store</a> on an iPhone, iPad or Mac, or from <a href="https://play.google.com/store/apps/details?id=com.cisco.anyconnect.vpn.android.avf">Google Play</a> on Android.</li>
 <li>Add a connection to <span class="mono">{{ setup.server }}</span>.</li>
 <li>{{ setup.sign_in }}</li>
-<li>Cisco Secure Client does not check the pin. It trusts the server's certificate only when the device trusts the authority that issued it, so when this container issued the certificate itself, install that authority's certificate, ca.pem, on the device first.</li>
+<li>Cisco Secure Client does not check the pin. It trusts the server only if the device trusts the authority that issued the server's certificate. If this container issued that certificate, install the authority's certificate, ca.pem, on the device first.</li>
 </ol>
 </div>
 {% endif %}

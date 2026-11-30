@@ -59,7 +59,7 @@ docker logs -f openconnect
 docker exec openconnect occtl show status
 ```
 
-The container log carries ocserv's log, each connect and disconnect, and each refused client. [Logs](../../reference/logs/) explains the lines.
+The container log includes ocserv's log, each connect and disconnect, and each refused client. [Logs](../../reference/logs/) explains the lines.
 
 ## Lift a ban or block an address
 
@@ -93,7 +93,7 @@ Owners read **Audit log**: every sign-in, refusal and change in the panel and th
 
 ### From the command line
 
-Each entry is written to `/config/panel/audit.log` before the panel answers, and copied to the container log:
+Each entry is written to `/config/panel/audit.log` before the panel replies, and copied to the container log:
 
 ```bash
 docker exec openconnect tail -n 20 /config/panel/audit.log

@@ -1,6 +1,6 @@
 {% extends "portal_shell.html" %}
 {% block content %}
-<div class="page-h"><div><h1 class="h1">Your account</h1><p class="sub">Your password, your authenticator app and your VPN connections</p></div></div>
+<div class="page-h"><div><h1 class="h1">Your account</h1><p class="sub">Your password, authenticator app, passkeys and VPN connections</p></div></div>
 {% if let Some(notice) = notice %}
 <div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
 {% endif %}
@@ -13,8 +13,8 @@
 <div class="field"><label class="label" for="current">Current password</label><input class="input" id="current" name="current" type="password" autocomplete="current-password" required></div>
 <div class="field"><label class="label" for="new">New password</label><input class="input" id="new" name="new" type="password" autocomplete="new-password" minlength="{{ min_length }}" required><span class="hint">At least {{ min_length }} characters.</span></div>
 <div class="field"><label class="label" for="repeat">New password again</label><input class="input" id="repeat" name="repeat" type="password" autocomplete="new-password" minlength="{{ min_length }}" required></div>
-<p class="hint">Changing your password disconnects your other VPN connections and signs out your other portal sessions.</p>
-<div><button class="btn btn-primary" type="submit">Change password</button></div>
+<p class="hint">Changing it ends your other VPN connections and portal sessions.</p>
+<div><button class="btn btn-primary btn-icon" type="submit" aria-label="Change password" data-tip="Change password"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PASSWORD }}"></path></svg></button></div>
 </form>
 {% else %}
 <p class="empty">Changing your password needs a recent sign-in. Sign out and sign in again, then change it.</p>
@@ -28,20 +28,53 @@
 {% if has_key %}
 <form class="stack account-form" method="post" action="/key">
 <input type="hidden" name="csrf" value="{{ csrf }}">
-<p class="empty">To move to a new phone or app, replace your key. Enter a code from your current app first; the old key stops working once the new one is on.</p>
+<p class="empty">To use a new phone or app, replace your key. You need a code from your current app first. The old key stops working when the new one is set up.</p>
 <div class="field"><label class="label" for="old-code">Code from your current authenticator app</label><input class="input mono" id="old-code" name="old_code" inputmode="numeric" autocomplete="one-time-code" required></div>
-<div><button class="btn" type="submit">Replace the key</button></div>
+<div><button class="btn btn-icon" type="submit" aria-label="Replace the key" data-tip="Replace the key"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROWS_CLOCKWISE }}"></path></svg></button></div>
 <p class="hint">No longer have your current app? An admin can reset your authenticator.</p>
 </form>
 {% else %}
 <div class="stack">
-<p class="empty">The VPN asks for a six-digit code from an authenticator app after your password, and you have no authenticator key yet.</p>
-<form method="post" action="/key"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn btn-primary" type="submit">Set up the authenticator app</button></form>
+<p class="empty">The VPN asks for a code from an authenticator app after your password. You have no key yet.</p>
+<form method="post" action="/key"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn btn-primary btn-icon" type="submit" aria-label="Set up the authenticator app" data-tip="Set up the authenticator app"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::QR_CODE }}"></path></svg></button></form>
 </div>
 {% endif %}
 </div>
 </section>
 {% endif %}
+<section class="card" aria-labelledby="passkeys-title">
+<div class="card-h"><h2 class="card-t" id="passkeys-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ passkey_icon }}"></path></svg>Passkeys</h2>{% if passkeys_unavailable.is_none() %}<span class="pill {% if passkeys.is_empty() %}pill-mute{% else %}pill-info{% endif %}">{% if passkeys.is_empty() %}None{% else %}{{ passkeys.len() }}{% endif %}</span>{% endif %}</div>
+{% if let Some(reason) = passkeys_unavailable %}
+<p class="card-b empty">{{ reason }}</p>
+{% else %}
+<p class="card-b empty">A passkey signs you in to this portal instead of your password{% if codes %} and code{% endif %}. Your device unlocks it with its PIN, fingerprint or face. The VPN still asks for your password{% if codes %} and code{% endif %}.</p>
+{% if !passkeys.is_empty() %}
+<ul class="channel-list key-list">
+{% for key in passkeys %}
+<li class="channel-item">
+<div class="channel"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ passkey_icon }}"></path></svg><div class="channel-text"><div class="channel-kind">{{ key.name }}</div><div class="channel-status"><span class="cell-sub">Added <time datetime="{{ key.added.iso }}" data-local-time="date">{{ key.added.text }} UTC</time></span><span class="cell-sub">{% if let Some(used) = key.last_used %}Last used <time datetime="{{ used.iso }}" data-local-time="date">{{ used.text }} UTC</time>{% else %}Not used yet{% endif %}</span></div></div></div>
+{% if recent %}<div class="act-row"><form method="post" action="/account/passkeys/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="name" value="{{ key.name }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Remove the passkey {{ key.name }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button></form></div>{% endif %}
+</li>
+{% endfor %}
+</ul>
+{% endif %}
+<div class="card-b stack">
+{% if !recent %}
+<p class="empty">Adding or removing a passkey needs a recent sign-in. Sign out and sign in again first.</p>
+{% else if passkey_room %}
+<form class="rule-form" data-passkey-add hidden>
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="field field-wide"><label class="label" for="passkey-name">Name for a new passkey</label><input class="input" id="passkey-name" name="name" maxlength="{{ name_chars }}" placeholder="Phone" autocomplete="off" required></div>
+<div class="field"><button class="btn btn-primary btn-icon" type="submit" aria-label="Add a passkey" data-tip="Add a passkey"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::FINGERPRINT }}"></path></svg></button></div>
+</form>
+<div class="callout callout-bad" role="alert" data-passkey-error hidden><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning }}"></path></svg><span></span></div>
+<noscript><p class="empty">Adding a passkey needs JavaScript. It is turned off in this browser.</p></noscript>
+{% else %}
+<p class="empty">You have {{ max_passkeys }} passkeys, the most allowed. Remove one to add another.</p>
+{% endif %}
+</div>
+{% endif %}
+</section>
 <section class="card" aria-labelledby="sessions-title">
 <div class="card-h"><h2 class="card-t" id="sessions-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ plugs_icon }}"></path></svg>VPN connections</h2></div>
 {% if rows.is_empty() %}
@@ -54,10 +87,10 @@
 {% for row in rows %}
 <tr>
 <td class="wrap">{{ row.client }}{% if row.here %}<div class="cell-sub">This browser's connection</div>{% endif %}</td>
-<td>{% for address in row.vpn %}<div class="mono">{{ address }}</div>{% endfor %}</td>
-<td class="mono">{{ row.remote }}</td>
-<td class="wrap">{{ row.connected }}</td>
-<td class="actions">{% if !row.here %}<form method="post" action="/account/sessions/end"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}"><button class="btn btn-sm" type="submit">Disconnect<span class="sr-only"> session {{ row.id }}</span></button></form>{% endif %}</td>
+<td data-label="VPN address">{% for address in row.vpn %}<div class="mono">{{ address }}</div>{% endfor %}</td>
+<td class="mono" data-label="From">{{ row.remote }}</td>
+<td class="wrap" data-label="Connected for">{{ row.connected }}</td>
+<td class="actions">{% if !row.here %}<form method="post" action="/account/sessions/end"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Disconnect session {{ row.id }}" data-tip="Disconnect"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SIGN_OUT }}"></path></svg></button></form>{% endif %}</td>
 </tr>
 {% endfor %}
 </tbody>

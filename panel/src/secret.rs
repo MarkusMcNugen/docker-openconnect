@@ -27,7 +27,7 @@ pub fn token() -> Result<String, String> {
     Ok(BASE64URL_NOPAD.encode(&random_bytes::<TOKEN_BYTES>()?))
 }
 
-/// The SHA-256 digest a token is kept under, so that what the helper holds in
+/// The SHA-256 digest a token is kept under, so that what the helper keeps in
 /// memory cannot itself be presented as a token.
 pub fn digest(token: &str) -> [u8; 32] {
     let output = Sha256::digest(token.as_bytes());

@@ -183,7 +183,7 @@ impl Firewall for System {
 pub struct Fake {
     pub blocked: Arc<Mutex<Vec<String>>>,
     pub sites: Arc<Mutex<Option<Plan>>>,
-    /// The country rules each load asked for, in order.
+    /// The country rules each load requested, in order.
     pub countries: Arc<Mutex<Vec<Option<RuleInput>>>>,
     /// Whether it stands for legacy iptables rather than nftables.
     pub iptables: bool,

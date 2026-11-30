@@ -86,7 +86,8 @@ impl Blocklist {
         })
     }
 
-    #[cfg(test)]
+    /// Every block on the list, including those whose time ran out and that
+    /// the next sweep lifts.
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
     }
@@ -113,7 +114,7 @@ impl Blocklist {
     }
 
     /// The block that overlaps `network`, if one does: the firewall's sets
-    /// hold no two networks that share an address.
+    /// contain no two networks that share an address.
     pub fn overlapping(&self, network: &Network) -> Result<Option<&Block>, String> {
         let (first, last) = network.edges();
         for block in &self.blocks {
@@ -189,7 +190,7 @@ impl Blocklist {
     /// Counts a ban of `address` by ocserv at `now`. When it makes the
     /// number of bans within the window, the block that is due: the address,
     /// or for IPv6 its /64 as ocserv bans it, unless a block covers it
-    /// already or `admitted` holds an address in it.
+    /// already or `admitted` has an address in it.
     pub fn count_ban(
         &mut self,
         address: IpAddr,

@@ -47,9 +47,9 @@ Repeat it for `vpn2` with its own `hostname`, `VPN_NETWORK`, `PANEL_HOSTNAME` an
 
 ### The balancer settings in the admin panel
 
-Instead of `PROXY_PROTOCOL` and `SERVER_DRAIN_MS` in the environment, set them on each server's panel, on **Settings** under **Load balancer**. Both apply with a reload, so connected users stay connected.
+Instead of `PROXY_PROTOCOL` and `SERVER_DRAIN_MS` in the environment, set them on each server's panel, on the **Load balancer** tab of **Settings**. Both apply with a reload, so connected users stay connected.
 
-![The Load balancer section of the Settings page, with the PROXY protocol on and a drain time of 15000 ms](/images/panel/settings-load-balancer.png)
+![The Load balancer tab of the Settings page, with the PROXY protocol on and a drain time of 15000 ms](/images/panel/settings-load-balancer.png)
 
 ## 3. Put HAProxy in front
 
@@ -70,7 +70,7 @@ backend ocserv
 ```
 
 - `send-proxy-v2` passes each client's own address to ocserv, which `PROXY_PROTOCOL: "true"` expects. Without it every client would arrive from the balancer's address, and a few wrong passwords would ban the balancer and with it everyone.
-- `check` tests each server every 2 s, and `check-send-proxy` makes the checks carry the PROXY header like the traffic, since ocserv expects it on every connection.
+- `check` tests each server every 2 s, and `check-send-proxy` makes the checks send the PROXY header like the traffic, since ocserv expects it on every connection.
 - `balance source` keeps an address on the same server, so a client that reconnects from the same address resumes its session without signing in again. A client on a new network may land on another server and signs in there.
 - The timeouts must be longer than the dead peer detection intervals, 90 s and for phones 1800 s by default, or the balancer cuts quiet sessions.
 
@@ -87,9 +87,9 @@ To update, pull the new image and recreate the servers one after another.
 
 - **Sessions and cookies.** A client that lands on another server signs in again.
 - **Bans and the panel's blocklist.** Block an address on every server's panel. The PROXY protocol gives each server the client's own address, and the session script refuses a blocked client even though its connections come from the balancer.
-- **The panel.** Each server runs its own, with its own admins and audit log. Reach each panel directly at its `PANEL_HOSTNAME`, never through the balancer: the panel does not read the PROXY protocol, so through the balancer every request would carry the balancer's address, and with the balancer inside `PANEL_LAN_NETWORKS` every admin would sign in with the password alone. The same goes for the user portal.
+- **The panel.** Each server runs its own, with its own admins and audit log. Reach each panel directly at its `PANEL_HOSTNAME`, never through the balancer: the panel does not read the PROXY protocol, so through the balancer every request would come from the balancer's address, and with the balancer inside `PANEL_LAN_NETWORKS` every admin would sign in with the password alone. The same goes for the user portal.
 - **Per-user and per-group settings.** They live in each server's `/config`; copy them to every server.
 
 ## The UDP channel
 
-HAProxy carries TCP only, so the example turns the UDP channel off with `DTLS: "false"`. To keep it, use a balancer that also carries UDP on the same port and sends each client's UDP to the server that holds its TCP connection, for example by choosing the server from the client's address for both.
+HAProxy carries TCP only, so the example turns the UDP channel off with `DTLS: "false"`. To keep it, use a balancer that also carries UDP on the same port and sends each client's UDP to the server that has its TCP connection, for example by choosing the server from the client's address for both.

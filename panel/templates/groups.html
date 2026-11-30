@@ -5,7 +5,10 @@
 <div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
 {% endif %}
 {% if !readable %}
-<div class="callout"><span>The VPN server's configuration sets no config-per-group, so ocserv reads no group settings. The groups below come from the password file.</span></div>
+<div class="callout"><span>The VPN server's configuration does not set config-per-group, so it reads no group settings. The groups below come from the password file.</span></div>
+{% endif %}
+{% if let Some(locked) = sign_in_locked %}
+<div class="callout"><span>The groups offered at sign-in are not changed here. {{ locked }}</span></div>
 {% endif %}
 {% if can_operate && readable %}
 <section class="card" aria-labelledby="new-group-title">
@@ -13,7 +16,7 @@
 <form class="card-b form-grid" method="post" action="/groups">
 <input type="hidden" name="csrf" value="{{ csrf }}">
 <div class="field"><label class="label" for="group-name">Group name</label><input class="input" id="group-name" name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required><p class="hint">Add users to it on the VPN users page.</p></div>
-<div class="form-end"><button class="btn btn-primary" type="submit">Create group</button></div>
+<div class="form-end"><button class="btn btn-primary btn-icon" type="submit" aria-label="Create group" data-tip="Create group"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button></div>
 </form>
 </section>
 {% endif %}
@@ -25,8 +28,18 @@
 <section class="card group-card" aria-labelledby="group-{{ loop.index }}">
 <div class="card-h"><h2 class="card-t" id="group-{{ loop.index }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ group_icon }}"></path></svg>{{ card.name }}</h2>{% if card.own %}<span class="pill pill-info">Own settings</span>{% else %}<span class="pill pill-mute">Server settings</span>{% endif %}</div>
 <div class="card-b"><p class="cell-sub group-members">{{ card.members }}</p>
-<dl class="kv"><dt>Tunnel</dt><dd>{{ card.tunnel }}</dd><dt>DNS</dt><dd>{{ card.dns }}</dd><dt>Bandwidth</dt><dd>{{ card.bandwidth }}</dd><dt>Held to its routes</dt><dd>{{ card.restricted }}</dd></dl></div>
-{% if readable %}<div class="card-f"><a class="btn btn-sm" href="/groups/{{ card.name }}">{% if can_operate %}Change settings{% else %}View settings{% endif %}<span class="sr-only"> of {{ card.name }}</span></a></div>{% endif %}
+<dl class="kv"><dt>Tunnel</dt><dd>{{ card.tunnel }}</dd><dt>DNS</dt><dd>{{ card.dns }}</dd><dt>Bandwidth</dt><dd>{{ card.bandwidth }}</dd><dt>Restricted to routes</dt><dd>{{ card.restricted }}</dd><dt>At sign-in</dt><dd>{{ card.sign_in }}</dd></dl></div>
+{% if readable || can_offer %}<div class="card-f">{% if readable %}<a class="btn btn-sm btn-icon" href="/groups/{{ card.name }}" aria-label="{% if can_operate %}Change settings{% else %}View settings{% endif %} of {{ card.name }}" data-tip="{% if can_operate %}Change settings{% else %}View settings{% endif %}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SLIDERS }}"></path></svg></a>{% endif %}
+{% if can_offer %}<button class="btn btn-sm btn-icon" type="button" commandfor="sign-in-{{ loop.index }}-dialog" command="show-modal" aria-label="Sign-in choice for {{ card.name }}" data-tip="Sign-in choice"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SIGN_IN }}"></path></svg></button>
+<dialog class="card modal" id="sign-in-{{ loop.index }}-dialog" aria-labelledby="sign-in-{{ loop.index }}-title">
+<form method="post" action="/groups/{{ card.name }}/sign-in"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="sign-in-{{ loop.index }}-title">Sign-in choice for {{ card.name }}</h2></div>
+<div class="card-b stack"><p class="empty">The sign-in form lists the offered groups. A user in several of them picks one. Picking a group they are not in is refused.</p>
+<div class="field"><label class="label" for="sign-in-{{ loop.index }}-offered">Offer this group</label><select class="input" id="sign-in-{{ loop.index }}-offered" name="offered"><option value="yes"{% if card.offered %} selected{% endif %}>Yes</option><option value="no"{% if !card.offered %} selected{% endif %}>No</option></select></div>
+<div class="field"><label class="label" for="sign-in-{{ loop.index }}-label">Name users see</label><input class="input" id="sign-in-{{ loop.index }}-label" name="label" value="{{ card.label }}" placeholder="{{ card.name }}" autocomplete="off"><p class="hint">Empty shows the group's own name.</p></div></div>
+<div class="card-f"><button class="btn" type="button" commandfor="sign-in-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Save</button></div>
+</form>
+</dialog>{% endif %}</div>{% endif %}
 </section>
 {% endfor %}
 </div>

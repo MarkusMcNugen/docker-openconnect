@@ -41,7 +41,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn amounts_carry_their_unit() {
+    fn amounts_show_their_unit() {
         assert_eq!(amount(0), "0 B");
         assert_eq!(amount(1), "1 B");
         assert_eq!(amount(512), "512 B");

@@ -3,7 +3,7 @@
 //! `alerts::CONNECT_TIMEOUT` to connect and `alerts::TRY_TIMEOUT` in all;
 //! redirects are not followed, so a token never goes on to another host; an
 //! http:// URL is used only while its host resolves to private addresses
-//! alone; and no error carries a token, password or URL back.
+//! alone; and no error includes a token, password or URL.
 
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::Mutex;
@@ -29,7 +29,7 @@ use crate::service::Service;
 /// The longest part of a refusal quoted back, in characters.
 const MAX_REASON: usize = 200;
 
-/// The most of a refusal's answer that is read.
+/// The most of a refusal's response that is read.
 const MAX_ANSWER: u64 = 16 * 1024;
 
 /// The longest message Discord takes, in characters.
@@ -71,11 +71,12 @@ fn pass(
 ) -> Result<Duration, String> {
     let now = clock::now()?;
     let mut problems = Vec::new();
-    if locked(service, |service| service.drops_due(now))? {
-        let read = counter();
-        if let Err(error) = locked(service, |service| service.fold_drops(now, read))? {
-            problems.push(error);
-        }
+    // The counter is zeroed and its reading folded in under one lock, so a
+    // metrics scrape never finds the reading in neither place.
+    if locked(service, |service| service.drops_due(now))?
+        && let Err(error) = locked(service, |service| service.fold_drops(now, counter()))?
+    {
+        problems.push(error);
     }
     let started = Instant::now();
     for delivery in locked(service, |service| service.take_alerts(now))? {
@@ -143,7 +144,7 @@ pub fn send(delivery: &Delivery, hello: &Host) -> Result<(), String> {
     sent.map_err(|error| scrub(&error, &secrets))
 }
 
-/// The secrets a delivery holds, longest first, so that a URL is taken out
+/// The secrets a delivery uses, longest first, so that a URL is taken out
 /// of an error before its path is.
 fn secrets(target: &Target, mail: Option<&MailServer>) -> Vec<Zeroizing<String>> {
     let mut secrets = Vec::new();
@@ -251,7 +252,7 @@ fn post(service: &str, url: &str, body: &Value, bearer: Option<&str>) -> Result<
     let code = status.as_u16();
     if status.is_redirection() {
         return Err(format!(
-            "{service} answered with a redirect ({code}), which is not followed; give the URL it \
+            "{service} replied with a redirect ({code}), which is not followed; give the URL it \
              redirects to"
         ));
     }
@@ -264,18 +265,18 @@ fn post(service: &str, url: &str, body: &Value, bearer: Option<&str>) -> Result<
         Ok(answer) => answer,
         Err(error) => {
             return Err(format!(
-                "{service} answered with status {code}, and its answer cannot be read: {error}"
+                "{service} replied with status {code}, and its reply cannot be read: {error}"
             ));
         }
     };
     Err(match reason(&answer) {
-        Some(reason) => format!("{service} answered with status {code}: {reason}"),
-        None => format!("{service} answered with status {code}"),
+        Some(reason) => format!("{service} replied with status {code}: {reason}"),
+        None => format!("{service} replied with status {code}"),
     })
 }
 
 /// The reason a refusal gives: Telegram's description, Discord's or
-/// Gotify's message, ntfy's error, or the start of a plain-text answer.
+/// Gotify's message, ntfy's error, or the start of a plain-text response.
 fn reason(answer: &str) -> Option<String> {
     let answer = answer.trim();
     if answer.is_empty() {
@@ -289,7 +290,7 @@ fn reason(answer: &str) -> Option<String> {
             .iter()
             .find_map(|key| value.get(*key).and_then(Value::as_str))
             .map(cut),
-        Err(error) => Some(format!("an answer that is not valid JSON: {error}")),
+        Err(error) => Some(format!("a reply that is not valid JSON: {error}")),
     }
 }
 
@@ -405,6 +406,19 @@ fn email(address: &str, delivery: &Delivery, hello: &Host) -> Result<(), String>
                 .to_owned(),
         );
     };
+    send_mail(server, address, &delivery.subject, &delivery.text, hello)
+}
+
+/// Sends `text` under `subject` to `address` through `server`, from its
+/// From address, as plain text; a send that has not finished within
+/// TRY_TIMEOUT fails.
+pub fn send_mail(
+    server: &MailServer,
+    address: &str,
+    subject: &str,
+    text: &str,
+    hello: &Host,
+) -> Result<(), String> {
     let from: Mailbox = server
         .from
         .parse()
@@ -415,9 +429,9 @@ fn email(address: &str, delivery: &Delivery, hello: &Host) -> Result<(), String>
     let message = Message::builder()
         .from(from)
         .to(to)
-        .subject(delivery.subject.clone())
+        .subject(subject.to_owned())
         .header(ContentType::TEXT_PLAIN)
-        .body(delivery.text.clone())
+        .body(text.to_owned())
         .map_err(|error| format!("the message cannot be written: {error}"))?;
     let builder = match server.security {
         Security::Tls => SmtpTransport::relay(&server.host),
@@ -443,7 +457,7 @@ fn email(address: &str, delivery: &Delivery, hello: &Host) -> Result<(), String>
             };
             if let Err(late) = answer.send(result) {
                 eprintln!(
-                    "ocpanel helper: a mail server answered after its try had timed out: {late}"
+                    "ocpanel helper: a mail server replied after its try had timed out: {late}"
                 );
             }
         })
@@ -457,7 +471,7 @@ fn email(address: &str, delivery: &Delivery, hello: &Host) -> Result<(), String>
             TRY_TIMEOUT.as_secs()
         )),
         Err(RecvTimeoutError::Disconnected) => {
-            Err("the mail thread ended without an answer".to_owned())
+            Err("the mail thread ended without a reply".to_owned())
         }
     }
 }
@@ -483,8 +497,8 @@ mod tests {
         }
     }
 
-    /// Answers one http request on a loopback port with `status` and
-    /// `answer`, and hands back the request it read.
+    /// Replies to one http request on a loopback port with `status` and
+    /// `answer`, and returns the request it read.
     fn http_once(status: &'static str, answer: &'static str) -> (String, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!(
@@ -525,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn a_post_carries_json_and_the_bearer_token() {
+    fn a_post_sends_json_and_the_bearer_token() {
         let (url, received) = http_once("200 OK", "{}");
         let body = json!({"topic": "alerts", "message": "hello"});
         post("ntfy", &url, &body, Some("tk_secret")).unwrap();
@@ -556,7 +570,7 @@ mod tests {
             r#"{"ok":false,"error_code":401,"description":"Unauthorized"}"#,
         );
         let error = post("Telegram", &url, &json!({}), None).unwrap_err();
-        assert_eq!(error, "Telegram answered with status 401: Unauthorized");
+        assert_eq!(error, "Telegram replied with status 401: Unauthorized");
         let (url, _received) = http_once("302 Found", "");
         let error = post("the webhook", &url, &json!({}), None).unwrap_err();
         assert!(error.contains("redirect (302)"), "{error}");
@@ -646,7 +660,7 @@ mod tests {
     }
 
     /// A mail server on a loopback port that takes one message without
-    /// encryption or a password, and hands back what it was given.
+    /// encryption or a password, and returns what it was given.
     fn smtp_once() -> (u16, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();

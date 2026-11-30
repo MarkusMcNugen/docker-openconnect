@@ -9,7 +9,7 @@ use rustls::{RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
-/// Builds the server configuration. `chain_pem` holds the panel's
+/// Builds the server configuration. `chain_pem` has the panel's
 /// certificate first and the CA after it; `client_ca_pem`, when given, is the
 /// CA every browser's certificate must chain to.
 pub fn server_config(
@@ -52,7 +52,7 @@ fn certificates(pem: &str, what: &str) -> Result<Vec<CertificateDer<'static>>, S
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("{what} is not valid PEM: {error}"))?;
     if certificates.is_empty() {
-        return Err(format!("{what} holds no certificate"));
+        return Err(format!("{what} contains no certificate"));
     }
     Ok(certificates)
 }

@@ -24,7 +24,7 @@ use crate::files;
 use crate::net::Network;
 
 /// A country database in MaxMind's format with the GeoIP2 Country layout:
-/// DB-IP Lite, which the image carries, or MaxMind GeoLite2.
+/// DB-IP Lite, which the image includes, or MaxMind GeoLite2.
 pub struct Countries {
     reader: Reader<Vec<u8>>,
 }
@@ -135,10 +135,10 @@ impl Countries {
     }
 }
 
-/// The table that holds the country rules.
+/// The table that contains the country rules.
 pub const TABLE: &str = "inet vpn_countries";
 
-/// DB-IP Lite, the country database the image carries.
+/// DB-IP Lite, the country database the image includes.
 pub const DBIP_DB: &str = "/usr/local/share/ocserv-docker/geo/dbip-country-lite.mmdb";
 
 /// The database to read: MaxMind GeoLite2 under the config directory when
@@ -303,7 +303,7 @@ pub fn effective(environment: &Environment, stored: &Stored) -> Effective {
     }
 }
 
-/// The rules `effective` asks for, checked, guarding the environment's
+/// The rules `effective` sets, checked, guarding the environment's
 /// ports and letting its exempt networks pass; none while the rule is off.
 pub fn input_for(
     effective: &Effective,
@@ -409,7 +409,7 @@ pub fn load(input: Option<&RuleInput>, database: &Path) -> Result<(), String> {
 /// Brings the firewall's country rules up to date at start, before ocserv
 /// runs: COUNTRY_RULE and COUNTRIES where the environment sets them, else
 /// the rules the panel stored, on the firewall PANEL_FIREWALL names.
-/// Returns a warning when the rules are on and that firewall cannot carry
+/// Returns a warning when the rules are on and that firewall cannot apply
 /// them.
 #[cfg(unix)]
 pub fn sync<F>(get: &F) -> Result<Option<&'static str>, String>
@@ -453,9 +453,22 @@ pub const DROP_COUNTER: &str = "dropped";
 /// their table is gone.
 #[cfg(unix)]
 pub fn reset_drop_counter() -> crate::alerts::Counter {
+    drop_counter("reset")
+}
+
+/// Reads the country rules' drop counter and leaves it counting: what it
+/// counted since the alert sender last zeroed it, for the metrics.
+#[cfg(unix)]
+pub fn read_drop_counter() -> crate::alerts::Counter {
+    drop_counter("list")
+}
+
+/// The drop counter, as `nft <verb> counter` shows it.
+#[cfg(unix)]
+fn drop_counter(verb: &str) -> crate::alerts::Counter {
     use crate::alerts::Counter;
 
-    let mut args = vec!["reset", "counter"];
+    let mut args = vec![verb, "counter"];
     args.extend(TABLE.split_whitespace());
     args.push(DROP_COUNTER);
     let ran = match crate::command::run("nft", &args, &[]) {
@@ -792,7 +805,7 @@ fn range_text(v4: bool, first: u128, last: u128) -> String {
 }
 
 /// The nftables scripts that load the country rules into the table, in
-/// order, each one transaction, given what the table holds now, and `v4`
+/// order, each one transaction, given what the table has now, and `v4`
 /// and `v6`, the listed countries' networks as `ranges` joins them.
 ///
 /// The first script makes the table and chain where missing and deletes
@@ -1211,7 +1224,7 @@ mod tests {
     }
 
     #[test]
-    fn the_environment_wins_where_it_sets_a_value() {
+    fn the_environment_overrides_where_it_sets_a_value() {
         let get = |pairs: &'static [(&'static str, &'static str)]| {
             move |name: &str| {
                 pairs

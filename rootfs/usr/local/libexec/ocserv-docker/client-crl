@@ -2,7 +2,7 @@
 # Writes the revocation list of the VPN users' client CA again, for the admin
 # panel's helper after a revocation and once a day.
 #
-# client-crl DIR: DIR holds client-ca.pem, client-ca-key.pem and the revoked
+# client-crl DIR: DIR contains client-ca.pem, client-ca-key.pem and the revoked
 # certificates in client-revoked; the list goes to DIR/client-crl.pem.
 set -Eeuo pipefail
 

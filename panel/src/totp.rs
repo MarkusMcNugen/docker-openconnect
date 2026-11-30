@@ -22,7 +22,7 @@ pub fn new_secret() -> Result<String, String> {
     Ok(BASE32_NOPAD.encode(&secret::random_bytes::<SECRET_BYTES>()?))
 }
 
-/// A base32 secret in lowercase hex, as liboath's users file holds it.
+/// A base32 secret in lowercase hex, as liboath's users file stores it.
 pub fn hex_of(secret_base32: &str) -> Result<String, String> {
     let key = Zeroizing::new(
         BASE32_NOPAD

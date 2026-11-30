@@ -23,39 +23,31 @@ read_start_decisions() {
     local file=$1 line
     while IFS= read -r line || [[ -n $line ]]; do
         case $line in
-            IPV6_ENABLED=true | IPV6_ENABLED=false | RESTRICT_ENABLED=true | RESTRICT_ENABLED=false)
+            IPV6_ENABLED=true | IPV6_ENABLED=false | RESTRICT_ENABLED=true | RESTRICT_ENABLED=false | \
+                OIDC_STARTED=true | OIDC_STARTED=false)
                 printf -v "${line%%=*}" '%s' "${line#*=}"
                 ;;
             *) die "$file: unexpected line '$line'" ;;
         esac
     done <"$file"
-    [[ -n ${IPV6_ENABLED:-} && -n ${RESTRICT_ENABLED:-} ]] || die "$file is incomplete"
+    [[ -n ${IPV6_ENABLED:-} && -n ${RESTRICT_ENABLED:-} && -n ${OIDC_STARTED:-} ]] ||
+        die "$file is incomplete"
 }
 
 main() {
     local config=${1:?usage: render-config CONFIG STATE} state=${2:?usage: render-config CONFIG STATE}
-    local runtime=${RUNTIME_DIR:-/run/ocserv} name when source value
+    local runtime=${RUNTIME_DIR:-/run/ocserv}
 
     load_panel_settings
-    while IFS=$'\t' read -r name when source value; do
-        is_panel_setting "$name" || die "$runtime/panel-settings names an unknown setting '$name'"
-        # A setting that waits for the next start keeps the value and the
-        # source the server started with.
-        if [[ $when == start ]]; then
-            printf -v "$name" '%s' "$value"
-            if [[ $source == panel ]]; then
-                PANEL_SET[$name]=1
-            else
-                unset "PANEL_SET[$name]"
-            fi
-        fi
-    done <"$runtime/panel-settings"
+    keep_start_settings "$runtime/panel-settings"
     read_start_decisions "$runtime/start-decisions"
     load_settings
+    check_oidc_build "$(ocserv --version 2>&1)"
 
     conf_build
     conf_write "$config" "Generated from environment variables at container start and replaced at every start."
     write_settings_state "$state"
+    write_profile
     ocserv --test-config --config "$config" >/dev/null
 }
 

@@ -7,42 +7,128 @@
 {% if readable %}
 <div class="callout"><span>{{ intro }}</span></div>
 {% else %}
-<div class="callout"><span>The VPN server's configuration names no directory for these settings, so ocserv would not read them. They can be viewed but not saved.</span></div>
+<div class="callout"><span>The VPN server's configuration sets no folder for these settings, so it would not read them. You can view them but not save them.</span></div>
 {% endif %}
+<nav class="seg seg-tabs" aria-label="Settings sections">{% for item in tabs %}<a class="seg-item seg-icon{% if item.current %} on{% endif %}" href="{{ item.href }}" aria-label="{{ item.label }}" data-tip="{{ item.label }}"{% if item.current %} aria-current="page"{% endif %}><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ item.icon }}"></path></svg></a>{% endfor %}</nav>
 <section class="card" aria-labelledby="settings-title">
-<div class="card-h"><h2 class="card-t" id="settings-title">Settings</h2>{% if has_file %}<span class="pill pill-info">Own settings</span>{% else %}<span class="pill pill-mute">Nothing set</span>{% endif %}</div>
+<div class="card-h"><h2 class="card-t" id="settings-title">{{ section_title }}</h2>{% if has_file %}<span class="pill pill-info">Own settings</span>{% else %}<span class="pill pill-mute">Nothing set</span>{% endif %}</div>
 <form class="card-b settings-form" method="post" action="{{ action }}">
 <input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="section" value="{{ section }}">
 <fieldset class="settings-fields"{% if !can_operate || !readable %} disabled{% endif %}>
-<legend class="sr-only">{{ heading }}</legend>
+<legend class="sr-only">{{ section_title }}</legend>
+{% if section == "addresses" %}
 {% if is_user %}
-<div class="field"><label class="label" for="fixed-ipv4">Fixed VPN address</label><input class="input mono" id="fixed-ipv4" name="fixed_ipv4" value="{{ values.fixed_ipv4 }}" autocomplete="off" spellcheck="false"><p class="hint">An IPv4 address inside the VPN's pool that this user always gets. Empty: an address from the pool.</p></div>
+<div class="field"><label class="label" for="fixed-ipv4">Fixed VPN address</label><input class="input mono" id="fixed-ipv4" name="fixed_ipv4" value="{{ values.fixed_ipv4 }}" autocomplete="off" spellcheck="false"><p class="hint">This user always gets this IPv4 address. It must be in the VPN's pool. Empty: any address from the pool.</p></div>
 {% endif %}
-<div class="field"><label class="label" for="routes">Routes</label><textarea class="input mono" id="routes" name="routes" rows="3" spellcheck="false">{{ values.routes }}</textarea><p class="hint">Networks sent through the tunnel, one per line, or <span class="mono">default</span> for every network. Empty: {{ inherits.routes }}.</p></div>
-<div class="field"><label class="label" for="dns">DNS servers</label><textarea class="input mono" id="dns" name="dns" rows="2" spellcheck="false">{{ values.dns }}</textarea><p class="hint">One address per line. Empty: {{ inherits.dns }}.</p></div>
-<div class="field-row">
-<div class="field"><label class="label" for="download">Download limit<span class="sr-only"> in Mbps</span></label><div class="input-unit"><input class="input" id="download" name="download" value="{{ values.download }}" inputmode="decimal" autocomplete="off"><span class="unit" aria-hidden="true">Mbps</span></div><p class="hint">What the server sends at most. Empty: {{ inherits.download }}.</p></div>
-<div class="field"><label class="label" for="upload">Upload limit<span class="sr-only"> in Mbps</span></label><div class="input-unit"><input class="input" id="upload" name="upload" value="{{ values.upload }}" inputmode="decimal" autocomplete="off"><span class="unit" aria-hidden="true">Mbps</span></div><p class="hint">What the server takes at most. Empty: {{ inherits.upload }}.</p></div>
-</div>
-<div class="field"><label class="label" for="restrict">Hold to its routes</label><select class="input" id="restrict" name="restrict">
+<div class="field"><label class="label" for="routes">Routes</label><textarea class="input mono" id="routes" name="routes" rows="3" spellcheck="false">{{ values.routes }}</textarea><p class="hint">Networks sent through the tunnel, one per line, or <span class="mono">default</span> for all traffic. Empty: {{ inherits.routes }}.{% if !inherits.routes_add.is_empty() %} {{ inherits.routes_add }}{% endif %}</p></div>
+<div class="field"><label class="label" for="restrict">Restrict to routes</label><select class="input" id="restrict" name="restrict">
 <option value="inherit"{% if values.restrict != "yes" && values.restrict != "no" %} selected{% endif %}>As inherited: {{ inherits.restrict }}</option>
 <option value="yes"{% if values.restrict == "yes" %} selected{% endif %}>Yes: drop traffic outside the routes</option>
 <option value="no"{% if values.restrict == "no" %} selected{% endif %}>No</option>
-</select><p class="hint">ocserv enforces this with nftables, as it does for RESTRICT_TO_ROUTES, so it needs a kernel with nftables.</p></div>
-<details class="more-settings"{% if extras_open %} open{% endif %}>
-<summary class="btn btn-sm">More settings</summary>
-<div class="form-grid more-settings-fields">
+</select><p class="hint">The VPN server enforces this with nftables, as for RESTRICT_TO_ROUTES. The host's kernel needs nftables.</p></div>
+{% else if section == "dns" %}
+<div class="field"><label class="label" for="dns">DNS servers</label><textarea class="input mono" id="dns" name="dns" rows="2" spellcheck="false">{{ values.dns }}</textarea><p class="hint">One address per line. Empty: {{ inherits.dns }}.{% if !inherits.dns_add.is_empty() %} {{ inherits.dns_add }}{% endif %}</p></div>
+{% else if section == "speed" %}
+<div class="field-row">
+<div class="field"><label class="label" for="download">Download limit<span class="sr-only"> in Mbps</span></label><div class="input-unit"><input class="input" id="download" name="download" value="{{ values.download }}" inputmode="decimal" autocomplete="off"><span class="unit" aria-hidden="true">Mbps</span></div><p class="hint">Traffic from the server to the user. Empty: {{ inherits.download }}.</p></div>
+<div class="field"><label class="label" for="upload">Upload limit<span class="sr-only"> in Mbps</span></label><div class="input-unit"><input class="input" id="upload" name="upload" value="{{ values.upload }}" inputmode="decimal" autocomplete="off"><span class="unit" aria-hidden="true">Mbps</span></div><p class="hint">Traffic from the user to the server. Empty: {{ inherits.upload }}.</p></div>
+</div>
+{% endif %}
+<div class="form-grid">
 {% for field in extras %}
 <div class="field"><label class="label" for="{{ field.id }}">{{ field.label }}{% if !field.unit.is_empty() %}<span class="sr-only"> in {{ field.unit }}</span>{% endif %}</label>
 {% if field.input == "switch" %}<select class="input" id="{{ field.id }}" name="{{ field.name }}"><option value="inherit"{% if field.value != "on" && field.value != "off" %} selected{% endif %}>As inherited: {{ field.inherits }}</option><option value="on"{% if field.value == "on" %} selected{% endif %}>On</option><option value="off"{% if field.value == "off" %} selected{% endif %}>Off</option></select>{% else if field.input == "list" %}<textarea class="input mono" id="{{ field.id }}" name="{{ field.name }}" rows="2" spellcheck="false">{{ field.value }}</textarea>{% else %}{% if !field.unit.is_empty() %}<div class="input-unit">{% endif %}<input class="input mono" id="{{ field.id }}" name="{{ field.name }}" value="{{ field.value }}" autocomplete="off" spellcheck="false">{% if !field.unit.is_empty() %}<span class="unit" aria-hidden="true">{{ field.unit }}</span></div>{% endif %}{% endif %}
-<p class="hint">{% if !field.hint.is_empty() %}{{ field.hint }} {% endif %}{% if field.input != "switch" %}Empty: {{ field.inherits }}.{% endif %}</p></div>
+<p class="hint">{% if !field.hint.is_empty() %}{{ field.hint }} {% endif %}{% if field.input != "switch" %}Empty: {{ field.inherits }}.{% endif %}{% if !field.adds.is_empty() %} {{ field.adds }}{% endif %}</p></div>
 {% endfor %}
 </div>
-</details>
 </fieldset>
 {% if can_operate && readable %}
-<div class="settings-actions"><button class="btn btn-primary" type="submit" name="action" value="save">Save settings</button>{% if has_file %}<button class="btn btn-danger" type="submit" name="action" value="remove">Remove these settings</button>{% endif %}</div>
+<div class="settings-actions"><button class="btn btn-primary btn-icon" type="submit" name="action" value="save" aria-label="Save these settings" data-tip="Save these settings"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::FLOPPY_DISK }}"></path></svg></button>{% if has_file %}<button class="btn btn-danger btn-icon" type="submit" name="action" value="remove" aria-label="Remove all settings" data-tip="Remove all settings"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>{% endif %}</div>
 {% endif %}
 </form>
 </section>
+{% if is_user %}
+<section class="card" aria-labelledby="email-title">
+<div class="card-h"><h2 class="card-t" id="email-title">Email</h2></div>
+<form class="card-b settings-form" method="post" action="{{ email_action }}">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<fieldset class="settings-fields"{% if !can_operate %} disabled{% endif %}>
+<legend class="sr-only">Email</legend>
+<div class="field"><label class="label" for="email">Email</label><input class="input" type="email" id="email" name="email" value="{{ email }}" autocomplete="off" spellcheck="false"><p class="hint">Where this user's setup link or onboarding kit goes.</p></div>
+</fieldset>
+{% if can_operate %}
+<div class="settings-actions"><button class="btn btn-primary btn-icon" type="submit" aria-label="Save the email" data-tip="Save the email"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::FLOPPY_DISK }}"></path></svg></button></div>
+{% endif %}
+</form>
+{% if !others.is_empty() %}
+<ul class="channel-list key-list" aria-label="Other emails">
+{% for other in others %}
+<li class="channel-item">
+<div class="channel"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ENVELOPE_SIMPLE }}"></path></svg><div class="channel-text"><div class="channel-kind">{{ other }}</div><div class="channel-status"><span class="cell-sub">Another email a setup link went to</span></div></div></div>
+{% if can_operate %}<div class="act-row"><form method="post" action="{{ remove_email_action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="email" value="{{ other }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Remove {{ other }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button></form></div>{% endif %}
+</li>
+{% endfor %}
+</ul>
+{% endif %}
+</section>
+{% endif %}
+<section class="card" aria-labelledby="limit-title">
+<div class="card-h"><h2 class="card-t" id="limit-title">Data allowance and last day</h2></div>
+{% if is_user %}
+<div class="card-b limit-applies"><h3 class="label">In force for {{ name }}</h3><dl class="kv"><dt>Allowance</dt><dd>{% if limit.applies.is_empty() %}None{% else %}<ul class="plain">{% for applied in limit.applies %}<li>{{ applied.what }}, from {{ applied.from }}{% if let Some(usage) = applied.usage %}<div class="quota"><span class="quota-p">{{ usage.used }} {{ usage.period }}</span><span class="quota-bar"><svg class="quota-meter quota-{{ usage.level }}" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="quota-track" width="100" height="6" rx="3"></rect><rect class="quota-fill" width="{{ usage.percent.min(100) }}" height="6" rx="3"></rect></svg><span class="quota-p">{{ usage.percent }}%</span></span></div>{% endif %}</li>{% endfor %}</ul>{% if limit.applies.len() > 1 %}<p class="hint">Each allowance counts separately. The first one used up blocks sign-ins until its period starts again.</p>{% endif %}{% endif %}</dd><dt>Last day</dt><dd>{% if let Some(day) = limit.last_day %}{{ day.what }}, from {{ day.from }}{% else %}None{% endif %}</dd></dl></div>
+{% endif %}
+<form class="card-b settings-form" method="post" action="{{ limit_action }}">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<fieldset class="settings-fields"{% if !can_operate %} disabled{% endif %}>
+<legend class="sr-only">Data allowance and last day</legend>
+<div class="field-row">
+<div class="field"><label class="label" for="allowance">Data allowance<span class="sr-only"> in GB</span></label><div class="input-unit"><input class="input" id="allowance" name="allowance" value="{{ limit.own.allowance }}" inputmode="decimal" autocomplete="off"><span class="unit" aria-hidden="true">GB</span></div><p class="hint">Up to one decimal place, such as 50 or 2.5. {% if is_user %}Empty: their groups' allowances.{% else %}Each member gets their own. A member's own allowance overrides the group's.{% endif %}</p></div>
+<div class="field"><label class="label" for="per">Per</label><select class="input" id="per" name="per"><option value="day"{% if limit.own.per == "day" %} selected{% endif %}>Day</option><option value="month"{% if limit.own.per != "day" %} selected{% endif %}>Month</option></select><p class="hint">Calendar or rolling, as set in the Quotas settings.</p></div>
+</div>
+<div class="field"><label class="label" for="last-day">Last day</label><input class="input" type="date" id="last-day" name="last_day" value="{{ limit.own.last_day }}"><p class="hint">{% if is_user %}The last day they may sign in. Empty: the earliest last day their groups set.{% else %}The last day its members may sign in. A member's own last day overrides the group's.{% endif %}</p></div>
+</fieldset>
+{% if can_operate %}
+<div class="settings-actions"><button class="btn btn-primary btn-icon" type="submit" aria-label="Save the data allowance and last day" data-tip="Save the allowance and last day"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::FLOPPY_DISK }}"></path></svg></button></div>
+{% endif %}
+</form>
+</section>
+{% if is_user %}
+<section class="card" aria-labelledby="devices-title">
+<div class="card-h"><h2 class="card-t" id="devices-title">Known devices</h2></div>
+{% if devices.is_empty() %}<p class="card-b empty">None yet. The location checks record the device of each VPN sign-in.</p>{% else %}<ol class="ev-list">
+{% for row in devices %}<li class="ev"><span class="ev-ic ev-mute"><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ row.icon }}"></path></svg></span><div class="ev-body"><p class="ev-t">{% if row.named %}<span class="mono">{{ row.title }}</span>{% else %}{{ row.title }}{% endif %}</p>{% if !row.details.is_empty() %}<p class="ev-m">{{ row.details }}</p>{% endif %}<p class="ev-m">First seen <time class="nowrap" datetime="{{ row.first_stamp }}" data-local-time="date">{{ row.first_text }} UTC</time> · Last seen <time class="nowrap" datetime="{{ row.last_stamp }}" data-local-time="date">{{ row.last_text }} UTC</time></p>{% if can_operate %}<div class="ev-act"><button class="btn btn-sm btn-icon" type="button" commandfor="device-{{ loop.index }}-dialog" command="show-modal" aria-label="Forget {{ row.title }}" data-tip="Forget"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>
+<dialog class="card modal" id="device-{{ loop.index }}-dialog" aria-labelledby="device-{{ loop.index }}-title">
+<form method="post" action="{{ forget_action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="fingerprint" value="{{ row.fingerprint }}">
+<div class="card-h"><h2 class="card-t" id="device-{{ loop.index }}-title">Forget {{ row.title }}?</h2></div>
+<p class="card-b empty">Its next sign-in counts as a new device.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="device-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Forget</button></div>
+</form>
+</dialog></div>{% endif %}</div></li>
+{% endfor %}</ol>{% endif %}
+</section>
+{% if show_portal_passkeys %}
+<section class="card" aria-labelledby="passkeys-title">
+<div class="card-h"><h2 class="card-t" id="passkeys-title">Portal passkeys</h2></div>
+{% if portal_passkeys.is_empty() %}<p class="card-b empty">None. Passkeys {{ name }} adds on the user portal sign them in to the portal only, not the VPN.</p>{% else %}<ol class="ev-list">
+{% for key in portal_passkeys %}<li class="ev"><span class="ev-ic ev-mute"><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::FINGERPRINT }}"></path></svg></span><div class="ev-body"><p class="ev-t">{{ key.name }}</p><p class="ev-m">Added <time class="nowrap" datetime="{{ key.added.iso }}" data-local-time="date">{{ key.added.text }} UTC</time> · {% if let Some(used) = key.last_used %}Last used <time class="nowrap" datetime="{{ used.iso }}" data-local-time="date">{{ used.text }} UTC</time>{% else %}Not used yet{% endif %}</p>{% if can_operate %}<div class="ev-act"><button class="btn btn-sm btn-icon" type="button" commandfor="passkey-{{ loop.index }}-dialog" command="show-modal" aria-label="Remove {{ key.name }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>
+<dialog class="card modal" id="passkey-{{ loop.index }}-dialog" aria-labelledby="passkey-{{ loop.index }}-title">
+<form method="post" action="{{ portal_passkey_action }}"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="passkey" value="{{ key.name }}">
+<div class="card-h"><h2 class="card-t" id="passkey-{{ loop.index }}-title">Remove {{ key.name }}?</h2></div>
+<p class="card-b empty">{{ name }} can no longer sign in to the user portal with it. Their portal sessions end.</p>
+<div class="card-f"><button class="btn" type="button" commandfor="passkey-{{ loop.index }}-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Remove</button></div>
+</form>
+</dialog></div>{% endif %}</div></li>
+{% endfor %}</ol>{% endif %}
+</section>
+{% endif %}
+<section class="card" aria-labelledby="sign-ins-title">
+<div class="card-h"><h2 class="card-t" id="sign-ins-title">Recent sign-ins</h2></div>
+{% if sign_ins.is_empty() %}<p class="card-b empty">No sign-ins to show. Events are kept for {{ kept }}.</p>{% else %}<ol class="ev-list">
+{% for row in sign_ins %}{% include "event_row.html" %}
+{% endfor %}</ol>{% endif %}
+{% if let Some(note) = countries_note %}<p class="card-b hint">{{ note }}</p>{% endif %}
+</section>
+{% include "country_credit.html" %}
+{% endif %}
 {% endblock %}

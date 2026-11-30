@@ -27,7 +27,7 @@ pub struct Launch {
     /// The CA in PEM whose client certificates a browser must present, or
     /// none when client certificates are not required.
     pub client_ca_pem: Option<String>,
-    /// The ocserv version the image carries, for the sidebar.
+    /// The ocserv version in the image, for the sidebar.
     pub ocserv_version: String,
     /// The container's host name, which tells apart several servers behind
     /// one load balancer.
@@ -36,6 +36,18 @@ pub struct Launch {
     pub min_password_length: usize,
     /// The VPN user portal, when it is on.
     pub portal: Option<PortalLaunch>,
+    /// The plain metrics port, when METRICS_PORT names one.
+    pub metrics: Option<MetricsLaunch>,
+}
+
+/// What the web process needs to serve the metrics in plain HTTP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsLaunch {
+    /// The TCP port to listen on.
+    pub port: u16,
+    /// The networks whose addresses may connect, as CIDR text; never empty.
+    pub allowed: Vec<String>,
 }
 
 /// What the web process needs to serve the VPN user portal.
@@ -54,6 +66,9 @@ pub struct PortalLaunch {
     /// own, or PANEL_PORTAL_CERT and PANEL_PORTAL_KEY.
     pub chain_pem: String,
     pub key_pem: String,
+    /// Whether the portal's pages offer passkeys: its host is a name, since
+    /// browsers bind passkeys to one.
+    pub passkeys: bool,
 }
 
 impl Drop for PortalLaunch {
@@ -114,6 +129,11 @@ mod tests {
                 allowed: Vec::new(),
                 chain_pem: "portal chain".to_owned(),
                 key_pem: "portal key".to_owned(),
+                passkeys: true,
+            }),
+            metrics: Some(MetricsLaunch {
+                port: 8447,
+                allowed: vec!["10.0.0.0/8".to_owned()],
             }),
         }
     }
@@ -126,7 +146,7 @@ mod tests {
 
     #[test]
     fn unknown_fields_are_refused() {
-        let text = r#"{"port":1,"host":"h","allowed":[],"chain_pem":"c","key_pem":"k","client_ca_pem":null,"ocserv_version":"1.6.0","instance":"vpn1","min_password_length":12,"portal":null,"extra":1}"#;
+        let text = r#"{"port":1,"host":"h","allowed":[],"chain_pem":"c","key_pem":"k","client_ca_pem":null,"ocserv_version":"1.6.0","instance":"vpn1","min_password_length":12,"portal":null,"metrics":null,"extra":1}"#;
         assert!(Launch::read_from(text.as_bytes()).is_err());
     }
 

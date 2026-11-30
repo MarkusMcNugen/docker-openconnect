@@ -81,6 +81,14 @@ impl ServerConfig {
         })
     }
 
+    /// Whether a RADIUS server checks the passwords: a `radius[...]` method
+    /// among the auth ones, in place of the password file.
+    pub fn radius_sign_in(&self) -> bool {
+        self.values("auth")
+            .into_iter()
+            .any(|method| method.starts_with("radius["))
+    }
+
     /// Whether a client certificate signs users in: `certificate` among the
     /// auth methods, which are all required, or the enable-auth ones, any of
     /// which suffices.
@@ -260,6 +268,18 @@ dns = 10.0.0.53
         ));
         assert!(read(
             "auth = \"plain[passwd=/config/ocpasswd]\"\nenable-auth = \"certificate\"\n"
+        ));
+    }
+
+    #[test]
+    fn a_radius_password_method_is_read_from_auth() {
+        let read = |text: &str| ServerConfig::parse(text).radius_sign_in();
+        assert!(!read("auth = \"plain[passwd=/config/ocpasswd]\"\n"));
+        assert!(read(
+            "auth = \"certificate\"\nauth = \"radius[config=/run/ocserv/radcli/radiusclient.conf]\"\n"
+        ));
+        assert!(!read(
+            "auth = \"plain[passwd=/config/ocpasswd]\"\nacct = \"radius[config=/run/x]\"\n"
         ));
     }
 

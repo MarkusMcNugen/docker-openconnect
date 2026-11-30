@@ -9,11 +9,11 @@ VPN users live in `/config/ocpasswd`. The [admin panel](../use-the-admin-panel/)
 
 ### In the admin panel
 
-On **VPN users**, type the user's name and, if they belong to groups, the groups separated by commas, then **Add user**. The panel generates a strong password unless you choose to type one. While the VPN asks for codes from an authenticator app, the new user also gets an authenticator key.
+On **VPN users**, type the user's name and, if they belong to groups, the groups separated by commas, then **Add user**. **Autogenerate**, the default, makes a strong password, and **Manual** takes one you type. While the VPN asks for codes from an authenticator app, the new user also gets an authenticator key.
 
-![The VPN users page: a form to add a user above the list of users, each with buttons for a new password, the authenticator, locking and removing](/images/panel/users.png)
+![The VPN users page: a form to add a user above the list of users, each with icon buttons for a new password, groups, the authenticator, a vacation, resetting data used, locking and removing](/images/panel/users.png)
 
-Adding a user, **New password** and **Reset authenticator** open the user's onboarding kit: the server and its key pin, the password, the authenticator key, and how to set up each client, on one printable page. The panel keeps neither the password nor the key, so hand the kit to the user then.
+Adding a user, **New password** and **Reset authenticator** open the user's onboarding kit: the server and its key pin, the password, the authenticator key, and how to set up each client, on one printable page. The panel keeps neither the password nor the key, so hand the kit to the user then. With a mail server set, a setup link or the kit can go to the user by email instead; see [Onboard Users by Email](../onboard-users-by-email/).
 
 ![The onboarding kit for a new user: the connection details with the generated password, the authenticator key as a QR code and as text, and the client setup steps](/images/panel/kit.png)
 
@@ -61,6 +61,8 @@ docker exec openconnect occtl terminate user alice
 
 ![The Sessions page: each connected user with their client, VPN address, the address they connect from, time connected, traffic and channel](/images/panel/sessions.png)
 
+Each user's settings page ends with **Known devices**, the devices the [location checks](../check-where-sign-ins-come-from/) recorded them signing in from, and **Recent sign-ins**: their connections, disconnections, and failed and refused sign-ins among the live events the panel keeps, newest first.
+
 ### From the command line
 
 ```bash
@@ -83,7 +85,7 @@ Groups select [per-group settings](../customize-ocserv/#per-user-and-per-group-s
 
 On **VPN users**, **Groups** on a user's row changes the groups they belong to, separated by commas or empty for none, and keeps their password. ocserv uses the new groups from the user's next connection.
 
-![The VPN users table with the Groups form open on sam's row: the groups separated by commas and a Save button](/images/panel/user-groups.png)
+![The Groups of sam dialog on the VPN users page: the groups separated by commas, with Cancel and Save buttons](/images/panel/user-groups.png)
 
 ### From the command line
 

@@ -3,7 +3,7 @@ title: Use The Admin Panel
 weight: 11
 ---
 
-The image carries a web admin panel for running the VPN from a browser. It is off unless you turn it on. This page covers turning it on, signing in and the admins who use it; each task page shows the panel's way beside the command line's. Every variable the panel reads is in [Environment Variables](../../reference/environment-variables/#admin-panel), and how it is protected is in [Security Model](../../explanation/security-model/#the-admin-panel).
+The image includes a web admin panel for running the VPN from a browser. It is off unless you turn it on. This page covers turning it on, signing in and the admins who use it; each task page shows the panel's way beside the command line's. Every variable the panel reads is in [Environment Variables](../../reference/environment-variables/#admin-panel), and how it is protected is in [Security Model](../../explanation/security-model/#the-admin-panel).
 
 ![The panel's dashboard: the VPN server's state, the connected sessions and the traffic over the last day, with every page in the sidebar](/images/panel/dashboard.png)
 
@@ -63,6 +63,10 @@ At a sign-in from outside, choose **Use a passkey**, or enter the code from the 
 - **Settings**: [Customize ocserv](../customize-ocserv/#the-settings-page), with its tunnel section in [Tunnel Only Some Networks](../tunnel-only-some-networks/).
 - **Certificates**: [Use Your Own Certificate](../use-your-own-certificate/) and [Sign In With Certificates](../sign-in-with-certificates/).
 
+## Icons and their names
+
+Most buttons are icons. An icon's name shows beside it when the pointer rests on it, when the keyboard reaches it, on a right-click, and on a touch screen after a half-second press, which shows the name without pressing the button; the name stays until the next tap. Right-clicking an icon that is a link opens the browser's menu instead, and buttons inside a dialog keep their words. These pages call each button by that name, in bold.
+
 ## Admins and roles
 
 Admins are owners, operators or viewers. Owners manage everything, including settings, certificates, admins and the audit log; operators manage VPN users, groups, sessions and bans; viewers see every page but change nothing.
@@ -75,6 +79,16 @@ Every sign-in, refusal and change is written to `/config/panel/audit.log`, which
 
 ## Let VPN users help themselves
 
-With `PANEL_PORTAL_ENABLED=true` and port `8444` published, VPN users sign in at `https://vpn.example.com:8444/` with their VPN user name and password. The portal shows them how to connect, with direct links to the clients, and lets them change their password, set up or replace their authenticator app and end their own sessions. While the VPN asks for codes, a user without a key can sign in with the password alone only to set one up. For a portal on the internet, give it a public certificate with `PANEL_PORTAL_CERT` and `PANEL_PORTAL_KEY`.
+With `PANEL_PORTAL_ENABLED=true` and port `8444` published, VPN users sign in at `https://vpn.example.com:8444/` with their VPN user name and password. The portal shows them how to connect, with direct links to the clients, and lets them change their password, set up or replace their authenticator app, add passkeys and end their own sessions. While the VPN asks for codes, a user without a key can sign in with the password alone only to set one up. For a portal on the internet, give it a public certificate with `PANEL_PORTAL_CERT` and `PANEL_PORTAL_KEY`.
 
-![The user portal's sign-in page, asking for the VPN user name and password](/images/panel/portal-sign-in.png)
+![The user portal's sign-in page, asking for the VPN user name and password, with a passkey button below](/images/panel/portal-sign-in.png)
+
+A passkey a user adds on the portal's **Account** page signs them in to the portal in place of the password and code: they type their user name and choose **Sign in with a passkey**. It never signs them in to the VPN, which still asks for both. The prompt is the same for every name, so the portal never tells whether a user exists or has a passkey; the browser offers the passkeys stored on the device, so a security key must be able to store one. Passkeys need the portal at a host name, the host of `VPN_ADDRESS`, and the container log says at start whether they are available:
+
+```text
+portal passkeys: available, bound to vpn.example.com
+```
+
+![The Passkeys card on the user portal's Account page, with one passkey and a field to name and add another](/images/panel/portal-passkeys.png)
+
+On a user's settings page, **Portal passkeys** lists theirs, and owners and operators remove one there, as after a lost phone, which also signs the user out of the portal. A new password or a setup link leaves them in place.

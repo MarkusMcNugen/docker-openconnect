@@ -3,17 +3,17 @@ title: Block Or Allow Countries
 weight: 4
 ---
 
-The container's firewall can drop new connections by the country they come from: from the countries you list, or from every country but those. The rules guard the VPN's port, the admin panel's and the user portal's. They apply before ocserv or the panel sees a connection, and leave connections already open alone. Countries come from DB-IP's IP to Country Lite database, which the image carries, or from MaxMind GeoLite2 with the key of a free MaxMind account.
+The container's firewall can drop new connections by the country they come from: from the countries you list, or from every country but those. The rules guard the VPN's port, the admin panel's and the user portal's. They apply before ocserv or the panel sees a connection, and leave connections already open alone. Countries come from DB-IP's IP to Country Lite database, which comes with the image, or from MaxMind GeoLite2 with the key of a free MaxMind account.
 
 ## 1. Choose the rule and the countries
 
 ### In the admin panel
 
-On **Bans**, the **Countries** card holds the rule and the list. Choose **Block the listed countries** or **Allow only the listed countries**, add countries with **Add a country**, clear one to take it off the list, and select **Save and apply**. The firewall loads the rule at once. Only owners change it.
+On **Bans**, the **Countries** card has the rule and the list. Choose **Block the listed countries** or **Allow only the listed countries**, add countries with **Add a country**, clear one to take it off the list, and select **Save and apply**. The firewall loads the rule at once. Only owners change it.
 
 ![The Countries card on the Bans page blocking Russia, with China suggested, beside the failed sign-ins of the last 24 hours by country](/images/panel/countries.png)
 
-Beside the card, **Failed sign-ins by country** counts the failed sign-ins of the live events the panel keeps, by the country of their address. When one country holds at least 10 of them and a tenth of them all, no VPN user connected from there, and the list does not hold it yet, the card suggests adding it.
+Beside the card, **Failed sign-ins by country** counts the failed sign-ins of the live events the panel keeps, by the country of their address. When at least 10 of them, and a tenth of them all, come from one country, no VPN user connected from there, and the list does not have it yet, the card suggests adding it.
 
 ### From the environment
 
@@ -22,12 +22,12 @@ COUNTRY_RULE=block
 COUNTRIES=CN, RU
 ```
 
-Each wins over the panel's on its own: set only `COUNTRY_RULE`, and the panel still chooses the countries. See [Environment variables](../../reference/environment-variables/#firewall).
+Each overrides the panel's on its own: set only `COUNTRY_RULE`, and the panel still chooses the countries. See [Environment variables](../../reference/environment-variables/#firewall).
 
 ### Either way
 
 - Loopback, the private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, the shared range 100.64.0.0/10, link-local addresses, fc00::/7) and the networks in `PANEL_LAN_NETWORKS` always pass.
-- An allow rule also drops addresses that no country holds.
+- An allow rule also drops addresses that belong to no country.
 - The panel refuses a rule that would drop the address you are signed in from, which would lose you the panel at your next connection.
 - The rules need nftables. Where the container falls back to legacy iptables they stay off, and the start says so.
 
@@ -48,7 +48,7 @@ MAXMIND_ACCOUNT_ID=123456
 MAXMIND_LICENSE_KEY=your_license_key
 ```
 
-The environment's key wins over the panel's.
+The environment's key overrides the panel's.
 
 ### Either way
 

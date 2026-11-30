@@ -19,7 +19,7 @@ Everything the container keeps lives in the `/config` volume. Mount it from the 
 | `certs/.generated` | with the server certificate | The certificate's SHA-256, expiry and names, which tell the container the certificate is its own and when to renew it. A certificate that does not match is never touched. |
 | `ocserv-extra.conf` | by you | ocserv options applied over the environment variables. See [Environment Variables](../environment-variables/#precedence). |
 | `ocserv.conf` | by you, or once when `POWER_USER=true` | The whole configuration, used only when `POWER_USER=true` or when it is a hand-edited file from the 1.x image. |
-| `config-per-user/` | by you | ocserv per-user settings, one file per user name. Used when the directory exists. |
+| `config-per-user/` | by you | ocserv per-user settings, one file per user name. Used when the directory exists. In split-tunnel mode the routes the site-to-site rules give go at the end, under a comment saying the panel rewrites them; a file made for them alone goes with them. |
 | `config-per-group/` | by you | The same per group. |
 | `hooks/connect.sh` | by you | Runs after each client connects, as root, with ocserv's connection variables in its environment. A non-zero exit refuses the session. |
 | `hooks/disconnect.sh` | by you | Runs after each client disconnects. |
@@ -38,9 +38,24 @@ Everything the container keeps lives in the `/config` volume. Mount it from the 
 | `geoip/dbip-city-lite-YYYY-MM.mmdb`, `geoip/dbip-asn-lite-YYYY-MM.mmdb` | while the location checks are on, at their first look for data | DB-IP City Lite and ASN Lite, named by their month, which place the addresses the location checks judge and name their networks; a newer month replaces the older. Mode `0600`. |
 | `geoip/GeoLite2-City.mmdb`, `geoip/GeoLite2-ASN.mmdb` | the same, while a MaxMind key is set | MaxMind GeoLite2 City and ASN, which the location checks read instead of DB-IP's; fetched again once three days old. Mode `0600`. |
 | `panel/location-checks.json` | when an owner first saves the location checks | Whether the checks are on and how often they look for newer data, as chosen on the Bans page, beneath `LOCATION_CHECKS` and `LOCATION_REFRESH_HOURS`. Owned by root, mode `0600`. |
-| `panel/locations.json` | at the first sign-in the location checks learn | What each VPN user's and admin's sign-ins showed: the areas they sign in from, their networks, countries, devices and hours, their last place, and any vacation. An area is forgotten 180 days after it was last seen, and each account keeps its 50 most recent. Owned by root, mode `0600`. |
+| `panel/locations.json` | at the first sign-in the location checks learn | What each VPN user's and admin's sign-ins showed: the areas they sign in from, their networks, countries and hours, the devices each VPN user signed in from with when each was first and last seen, their last place, and any vacation. An area is forgotten 180 days after it was last seen, and each account keeps its 50 most recent. Owned by root, mode `0600`. |
 | `panel/blocklist.json` | at the first block | The firewall blocklist: each blocked address or network, when its block lifts, who made it and why. The firewall loads it at every start. |
-| `panel/settings.env` | when an owner saves the Settings page | The server settings changed in the panel, one variable and value per line. The container reads it at every start beneath the environment: a variable the environment sets wins, and a line naming a variable the panel does not manage stops the start. |
+| `panel/settings.env` | when an owner saves the Settings page | The server settings changed in the panel, one variable and value per line. The container reads it at every start beneath the environment: a variable the environment sets overrides the file's value, and a line naming a variable the panel does not manage stops the start. |
+| `panel/metrics-tokens.json` | when an owner first makes a metrics token | Each [metrics](../../how-to/read-the-metrics-with-prometheus/) token's name, who made it and when, and a digest of the token, never the token itself. Owned by root, mode `0600`. The servers of a failover cluster share it. |
+| `panel/quotas.json` | when an owner first sets a data allowance or last day | Each VPN user's and group's data allowance, its period and last day. Owned by root, mode `0600`. The servers of a failover cluster share it. |
+| `panel/usage.json` | at the first count while any data allowance is set | What each VPN user used, by the hour over the last day and by the day over the last 31 days, when an admin last reset it, and the alerts sent. Owned by root, mode `0600`. The servers of a failover cluster share it: the primary counts every server's sessions, and a replica's copy is the primary's. |
+| `panel/vpn-users.json` | at the first email given to a VPN user, onboarding emailed or portal passkey added | What the panel keeps about each VPN user beside the password file: their email and the other emails their onboarding went to, and their [user portal](../../how-to/use-the-admin-panel/#let-vpn-users-help-themselves) passkeys, each with its name, when it was added and last used, and its public key, never a secret. Owned by root, mode `0600`. The servers of a failover cluster share it. |
+| `panel/setup-links.json` | at the first [setup link](../../how-to/onboard-users-by-email/) sent | Each setup link sent and not yet used: its user, who sent it, when, and when it stops working, with a digest of the link, never the link itself. Owned by root, mode `0600`. The servers of a failover cluster share it. |
+| `panel/failover/state.json` | when the server founds or joins a failover cluster | Its name in the cluster and the latest term it knows: the term's number, its primary, and how that primary came to be one. Owned by root, mode `0600`. |
+| `panel/failover/member.pem`, `panel/failover/member-key.pem` | the same | The member certificate the cluster's CA issued it, which the other members know it by, and its key. Mode `0600`. |
+| `panel/failover/ca.pem`, `panel/failover/ca-key.pem` | when the first server founds the cluster | The cluster's own CA, which issues member certificates and nothing else, and its key. The servers share them; mode `0600`. |
+| `panel/failover/members.json` | the same | The cluster's members, each with its name, kind, address and certificate's fingerprint. The servers share it. |
+| `panel/failover/tokens.json` | at the first join token | The join tokens an owner made that still work, each by a digest of its secret, never the secret. Mode `0600`. |
+| `panel/failover/outbox.jsonl` | at a replica's first sign-in | What the replica's sign-ins changed, numbered for the primary to take once: audit lines, admins' sign-ins and mistakes, the portal passkeys VPN users signed in with, the places the location checks recorded, ocserv's bans and the data its sessions used. |
+| `panel/failover/taken.json` | when the primary first takes from an outbox | The highest outbox number the primary took from each server. The servers share it. |
+| `panel/failover/kept/term-N-at-T/` | when a server that accepted changes rejoins as a replica | Its own copies of the files its new primary replaced, by the term it rejoined in and the time, in case a change it made never reached the others. |
+| `panel/backup/` | at the first [backup](../../how-to/back-up-and-restore-the-server/) made or restore checked | The panel's working directory for backups: a backup made for download until the download ends, a backup on its way in for a restore, and in `staged/` a checked restore waiting for the next start, which moves it into place. Owned by root, mode `0700`, and never in a backup itself. |
+| `panel/restore-kept/TIME/` | at the start that applies a restore with **Keep copies of replaced files** | The files the restore replaced or removed, by their paths under `/config`, to undo it by hand. Never in a backup. |
 
 ## The generated configuration
 
@@ -49,6 +64,8 @@ Without `POWER_USER`, the configuration is written to `/run/ocserv/ocserv.conf` 
 ```bash
 docker exec openconnect cat /run/ocserv/ocserv.conf
 ```
+
+With `BACKUP_SERVERS` set, the AnyConnect profile that lists them is written beside it at every start and every change, as `/run/ocserv/` followed by `SRV_CN` and `.xml`, readable by ocserv's workers, which hand it to signed-in clients.
 
 ## Ownership and modes
 

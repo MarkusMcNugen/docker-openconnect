@@ -16,7 +16,7 @@ use crate::files;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Method {
-    /// The helper made the key and handed it out once, in a key file.
+    /// The helper made the key and issued it once, in a key file.
     KeyFile,
     /// The user made the key and sent a signing request.
     Request,
@@ -77,7 +77,7 @@ pub struct Records {
 }
 
 impl Records {
-    /// Reads the records at `path`; a missing file holds none.
+    /// Reads the records at `path`; a missing file means none.
     pub fn open(path: &Path) -> Result<Records, String> {
         let list = match fs::read_to_string(path) {
             Ok(text) => serde_json::from_str(&text)
@@ -177,7 +177,7 @@ pub struct Signed {
     pub not_after: u64,
 }
 
-/// A new certificate with the PKCS#12 file that holds it and its key.
+/// A new certificate with the PKCS#12 file that contains it and its key.
 pub struct KeyFile {
     pub signed: Signed,
     pub p12: Zeroizing<Vec<u8>>,
@@ -237,7 +237,7 @@ fn security_level(description: &str) -> Option<&str> {
 
 /// Why a signing request described by `certtool --crq-info` is refused, if
 /// it is.
-fn refusal_of(description: &str) -> Option<String> {
+pub fn refusal_of(description: &str) -> Option<String> {
     if !description
         .lines()
         .any(|line| line.trim() == "Self signature: verified")
@@ -266,7 +266,8 @@ mod system {
 
     use super::{Authority, Cipher, KeyFile, Signed, Subject, refusal_of};
     use crate::config::KeyType;
-    use crate::{command, files, kit, secret};
+    use crate::files::WorkDir;
+    use crate::{command, files, kit};
 
     const CERTTOOL: &str = "certtool";
 
@@ -279,62 +280,9 @@ mod system {
         pub key_type: KeyType,
     }
 
-    /// A private directory for one certificate's files. Dropping it
-    /// overwrites every file in it with zeros and removes it, so a key made
-    /// for a key file is left nowhere.
-    struct Work {
-        path: PathBuf,
-    }
-
-    impl Work {
-        fn new() -> Result<Work, String> {
-            let name: String = secret::random_bytes::<8>()?
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            let path = std::env::temp_dir().join(format!("ocpanel-certificate-{name}"));
-            files::create_private_dir(&path)?;
-            Ok(Work { path })
-        }
-
-        fn file(&self, name: &str) -> PathBuf {
-            self.path.join(name)
-        }
-
-        fn text(&self, name: &str) -> Result<String, String> {
-            let path = self.file(name);
-            fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))
-        }
-    }
-
-    impl Drop for Work {
-        fn drop(&mut self) {
-            if let Err(error) = wipe(&self.path) {
-                eprintln!(
-                    "ocpanel helper: a certificate's working files were not all removed: {error}"
-                );
-            }
-        }
-    }
-
-    fn wipe(dir: &Path) -> Result<(), String> {
-        let entries = fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-        for entry in entries {
-            let path = entry
-                .map_err(|error| format!("an entry of {}: {error}", dir.display()))?
-                .path();
-            let length = fs::metadata(&path)
-                .map_err(|error| format!("{}: {error}", path.display()))?
-                .len();
-            let zeros = vec![
-                0u8;
-                usize::try_from(length).map_err(|error| {
-                    format!("{} is too large to overwrite: {error}", path.display())
-                })?
-            ];
-            fs::write(&path, zeros).map_err(|error| format!("{}: {error}", path.display()))?;
-        }
-        fs::remove_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))
+    /// The working files of one certificate.
+    fn work() -> Result<WorkDir, String> {
+        WorkDir::new("certificate")
     }
 
     fn text(path: &Path) -> Result<&str, String> {
@@ -357,7 +305,7 @@ mod system {
         /// public one.
         fn sign(
             &self,
-            work: &Work,
+            work: &WorkDir,
             subject: &Subject<'_>,
             days: u64,
             key_option: &str,
@@ -399,7 +347,7 @@ mod system {
             if passphrase.contains(['"', '\\', '\n', '\r']) {
                 return Err("the passphrase cannot be written into a template".to_owned());
             }
-            let work = Work::new()?;
+            let work = work()?;
             let key = work.file("key.pem");
             let kind: &[&str] = match self.key_type {
                 KeyType::Ecdsa => &["--key-type=ecdsa", "--curve=secp256r1"],
@@ -449,7 +397,7 @@ mod system {
             days: u64,
             request: &str,
         ) -> Result<Result<Signed, String>, String> {
-            let work = Work::new()?;
+            let work = work()?;
             let path = work.file("request.pem");
             files::write_private(&path, request.as_bytes())?;
             let described = command::run(CERTTOOL, &["--crq-info", "--infile", text(&path)?], &[])?;
@@ -485,7 +433,7 @@ mod system {
             days: u64,
             certificate: &str,
         ) -> Result<Signed, String> {
-            let work = Work::new()?;
+            let work = work()?;
             let old = work.file("old.pem");
             files::write_private(&old, certificate.as_bytes())?;
             let public = work.file("public.pem");

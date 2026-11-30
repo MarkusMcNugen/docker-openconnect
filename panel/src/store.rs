@@ -60,7 +60,7 @@ pub struct Admin {
     /// file stays as an older panel wrote it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passkeys: Vec<StoredPasskey>,
-    /// The random user handle, a UUID, that the admin's passkeys carry,
+    /// The random user handle, a UUID, that the admin's passkeys include,
     /// made at their first passkey and left out of the file until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkey_user: Option<String>,
@@ -197,6 +197,25 @@ impl Store {
         self.admins.push(admin);
         Ok(())
     }
+}
+
+/// The accounts in `bytes`, an admins.json, without what signing in
+/// changes: the wrong passwords counted, a lockout, the last authenticator
+/// step, the last sign-in and when each passkey was last used. Two servers
+/// with the same view have the same admins, whatever sign-ins each saw.
+pub fn config_view(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut file: StoreFile =
+        serde_json::from_slice(bytes).map_err(|error| format!("admins.json: {error}"))?;
+    for admin in &mut file.admins {
+        admin.failed_logins = 0;
+        admin.locked_until = None;
+        admin.last_totp_step = None;
+        admin.last_login = None;
+        for passkey in &mut admin.passkeys {
+            passkey.last_used = None;
+        }
+    }
+    serde_json::to_vec(&file).map_err(|error| format!("admins.json: {error}"))
 }
 
 /// Validates an admin name and returns it in lower case: 1 to 64 letters,

@@ -3,7 +3,7 @@
 # image copied into /config. Requires common.sh.
 #
 # A file is stock when its normalized form hashes to a value listed in
-# legacy-defaults.sha256, which holds the hash of every version the 1.x image
+# legacy-defaults.sha256, which lists the hash of every version the 1.x image
 # shipped. An ocserv.conf that normalizes to nothing is also stock: the 1.x
 # entrypoint could replace every line with tcp-port lines.
 

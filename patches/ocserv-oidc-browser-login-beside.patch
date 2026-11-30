@@ -1,0 +1,25 @@
+--- a/src/worker-auth.c
++++ b/src/worker-auth.c
+@@ -1966,6 +1966,22 @@
+ 		talloc_free(groupname);
+
+ #ifdef SUPPORT_OIDC_AUTH
++		/*
++		 * A browser login enabled beside another method is chosen for
++		 * the clients that can use it: those which announce
++		 * single-sign-on-v2 or return the token of a finished browser
++		 * login, present no bearer token and have not signed in with a
++		 * certificate. Other clients keep the method they started on.
++		 */
++		if (!(ws->selected_auth->type & AUTH_TYPE_OIDC) &&
++		    ws->cert_auth_ok == 0 && req->authorization == NULL &&
++		    oidc_browser_login_enabled(ws) && req->body != NULL &&
++		    (memmem(req->body, req->body_length, "single-sign-on-v2",
++			    sizeof("single-sign-on-v2") - 1) != NULL ||
++		     memmem(req->body, req->body_length, "<sso-token>",
++			    sizeof("<sso-token>") - 1) != NULL))
++			ws_switch_auth_to(ws, AUTH_TYPE_OIDC);
++
+ 		if (ws->selected_auth->type & AUTH_TYPE_OIDC) {
+ 			char *sso_token = NULL;
+

@@ -12,7 +12,8 @@ On **Alerts**, tick what you want to hear about under **What alerts you**, then 
 - **Automatic blocks**: an address the firewall blocked after repeated bans (see `PANEL_BLOCK_AFTER_BANS`), as it happens.
 - **Sign-ins from outside**: a sign-in to the panel from outside `PANEL_LAN_NETWORKS`, as it happens. Owners hear of every admin's; operators and viewers hear of their own.
 - **Country rule drops**: once a day, just after midnight UTC, how many packets the [country rules](../block-countries/) dropped the day before. A day without drops sends nothing.
-- **Location checks**: a sign-in the [location checks](../check-where-sign-ins-come-from/) refused or found unusual, as it happens, with its score and reasons, and a VPN sign-in let in because its check could not run. Owners hear of every admin's panel sign-ins; other admins hear of their own and of every VPN user's.
+- **Location checks**: a sign-in the [location checks](../check-where-sign-ins-come-from/) refused or found unusual, as it happens, with its score and reasons, and a VPN sign-in that went through unchecked because its check could not run. Owners hear of every admin's panel sign-ins; other admins hear of their own and of every VPN user's.
+- **Data allowances and last days**: a VPN user who passes the warning share of a [data allowance](../set-data-allowances-and-last-days/) or uses all of one, once a period, and one whose last day passed. Owners with a channel hear of these until they choose; other admins choose them.
 
 ## 2. Add where alerts go
 
@@ -47,7 +48,7 @@ Owners set one mail server for every admin's email alerts. On **Alerts**, the **
 
 The password is never shown again. An empty password field keeps the saved one while the server and user name stay the same, so a saved password never goes to another server.
 
-The environment can set the mail server instead, and then wins over the panel's:
+The environment can set the mail server instead, and then overrides the panel's:
 
 ```text
 PANEL_SMTP_HOST=smtp.example.com

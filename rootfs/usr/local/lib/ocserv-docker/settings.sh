@@ -42,6 +42,7 @@ DNS_SERVERS                 reload  dns
 SPLIT_DNS_DOMAINS           reload  split-dns
 DEFAULT_DOMAIN              reload  default-domain
 TUNNEL_ALL_DNS              reload  tunnel-all-dns
+PROXY_PAC_URL               reload  proxy-url
 BANNER                      reload  banner
 PRE_LOGIN_BANNER            reload  pre-login-banner
 MAX_CLIENTS                 reload  max-clients
@@ -53,6 +54,7 @@ RX_DATA_PER_SEC             reload  rx-data-per-sec
 TX_DATA_PER_SEC             reload  tx-data-per-sec
 AUTH_TIMEOUT                reload  auth-timeout
 COOKIE_TIMEOUT              reload  cookie-timeout
+DYNAMIC_DNS                 reload  listen-host-is-dyndns
 MAX_BAN_SCORE               reload  max-ban-score
 BAN_TIME                    reload  ban-time
 BAN_RESET_TIME              reload  ban-reset-time
@@ -64,7 +66,10 @@ MOBILE_DPD                  reload  mobile-dpd
 SWITCH_TO_TCP_TIMEOUT       reload  switch-to-tcp-timeout
 MTU                         reload  mtu
 SERVER_DRAIN_MS             reload  server-drain-ms
+BACKUP_SERVERS              reload  user-profile
 PROXY_PROTOCOL              reload  listen-proxy-proto
+SIGN_IN_GROUPS              reload  select-group
+GROUP_BY_URL                reload  select-group-by-url
 AUTH_MODE                   start   auth
 DTLS                        start   udp-port
 TUNNEL_MODE                 start   route
@@ -75,7 +80,38 @@ NAT                         start   -
 CLIENT_TO_CLIENT            start   -
 CISCO_COMPAT                start   cisco-client-compat
 LOG_LEVEL                   start   log-level
+RADIUS_SERVER               start   auth
+RADIUS_SECRET               start   auth
+RADIUS_SIGN_IN              start   auth
+RADIUS_ACCOUNTING           start   acct
+RADIUS_NAS_IDENTIFIER       start   auth
+RADIUS_TIMEOUT              start   auth
+RADIUS_RETRIES              start   auth
+OIDC_ISSUER                 start   enable-auth
+OIDC_CLIENT_ID              start   enable-auth
+OIDC_CLIENT_SECRET          start   enable-auth
+OIDC_REDIRECT_URI           start   enable-auth
+OIDC_USER_CLAIM             start   enable-auth
+OIDC_GROUPS_CLAIM           start   enable-auth
+OIDC_CA_FILE                start   enable-auth
+OIDC_UNREACHABLE            start   enable-auth
+METRICS_PORT                start   -
+METRICS_NETWORKS            start   -
+METRICS_PER_USER            reload  -
+BACKUP_MAX_MB               reload  -
+BACKUP_UNPACKED_MAX_MB      reload  -
+BACKUP_PASSPHRASE_MIN_LENGTH reload -
+BACKUP_WORK_FACTOR          reload  -
+QUOTA_PERIODS               reload  -
+QUOTA_COUNTS                reload  -
+QUOTA_WARN_PERCENT          reload  -
+ONBOARDING_LINK_HOURS       reload  -
+ONBOARDING_EMAIL_KIT        reload  -
 '
+
+# The panel settings that are secrets: the record of where each setting
+# came from says only whether one is set, and the panel never shows them.
+readonly SECRET_SETTINGS='RADIUS_SECRET OIDC_CLIENT_SECRET'
 
 # The settings the environment set, and those the panel's file set because
 # the environment did not; filled by load_panel_settings.
@@ -120,6 +156,42 @@ load_panel_settings() {
     fi
 }
 
+# Gives every setting that waits for the next start the value and source the
+# server started with, from the state file write_settings_state wrote. One
+# that took its default is left unset, so load_settings gives it the same
+# default rather than reading it as set, and a secret keeps the value it has,
+# since the state records only whether it is set.
+keep_start_settings() {
+    local file=$1 name when source value
+    while IFS=$'\t' read -r name when source value; do
+        is_panel_setting "$name" || die "$file names an unknown setting '$name'"
+        [[ $when == start ]] || continue
+        if [[ $source == default ]]; then
+            unset "$name"
+        elif [[ " $SECRET_SETTINGS " != *" $name "* ]]; then
+            printf -v "$name" '%s' "$value"
+        fi
+        if [[ $source == panel ]]; then
+            PANEL_SET[$name]=1
+        else
+            unset "PANEL_SET[$name]"
+        fi
+    done <"$file"
+}
+
+# Notes in OIDC_BUILT whether this image's ocserv, whose --version output is
+# $1, was built with single sign-on, and stops the start when OIDC_ISSUER
+# is set without it.
+check_oidc_build() {
+    if [[ $1 == *"Compiled with: "*oidc_auth* ]]; then
+        OIDC_BUILT=true
+    else
+        OIDC_BUILT=false
+        [[ -z ${OIDC_ISSUER:-} ]] ||
+            die "OIDC_ISSUER needs the image built with single sign-on, published with the -oidc tags; this image's ocserv was built without it"
+    fi
+}
+
 # Normalizes a route given as CIDR or address/netmask to CIDR on stdout.
 normalize_route() {
     local route=$1 prefix
@@ -145,6 +217,58 @@ load_route_list() {
         normalized=$(normalize_route "$raw") || die "$var: '$raw' is not a route in CIDR or address/netmask form"
         _routes+=("$normalized")
     done
+}
+
+# Splits SIGN_IN_GROUPS on commas into SIGN_IN_GROUP_LIST, each entry a group
+# name the password file can store, optionally followed straight away by the
+# name the sign-in form shows, in brackets, and writes the list back to
+# SIGN_IN_GROUPS in that form. ocserv writes each entry into a 128-byte
+# buffer as <option value="group">label</option> and a newline, which leaves
+# 100 bytes for the two names; a longer entry would be cut off and break the
+# sign-in form for every user, so it stops the start.
+load_sign_in_groups() {
+    local LC_ALL=C
+    local raw name label known bytes
+    local -a items
+    local re='^([^][]*)\[([^][]*)\]$'
+    split_list items "${SIGN_IN_GROUPS:-}"
+    SIGN_IN_GROUP_LIST=()
+    for raw in "${items[@]}"; do
+        if [[ $raw =~ $re ]]; then
+            name=${BASH_REMATCH[1]}
+            label=${BASH_REMATCH[2]}
+            label=${label#"${label%%[![:space:]]*}"}
+            label=${label%"${label##*[![:space:]]}"}
+            [[ -n $label ]] || die "SIGN_IN_GROUPS: '$raw' has no name in its brackets"
+            [[ $label != *'"'* && $label != *\\* ]] \
+                || die "SIGN_IN_GROUPS: the name in '$raw' must not contain double quotes or backslashes"
+        elif [[ $raw != *[][]* ]]; then
+            name=$raw
+            label=
+        else
+            die "SIGN_IN_GROUPS: '$raw' is not a group name followed by a name in brackets; commas separate the groups"
+        fi
+        name=${name%"${name##*[![:space:]]}"}
+        [[ $name =~ ^[A-Za-z0-9._@+][A-Za-z0-9._@+-]{0,63}$ ]] \
+            || die "SIGN_IN_GROUPS: '$name' is not a group name: 1 to 64 letters, digits, dots, underscores, at signs, plus signs and hyphens, not starting with a hyphen"
+        for known in "${SIGN_IN_GROUP_LIST[@]}"; do
+            [[ ${known%%\[*} != "$name" ]] || die "SIGN_IN_GROUPS names the group '$name' twice"
+        done
+        if [[ -n $label ]]; then
+            bytes=$((${#name} + ${#label}))
+        else
+            bytes=$((${#name} * 2))
+        fi
+        ((bytes <= 100)) \
+            || die "SIGN_IN_GROUPS: '$raw' is too long for ocserv's sign-in form: a group's name and the name users see may take 100 bytes together, a group shown by its own name counting it twice, and these take $bytes"
+        if [[ -n $label ]]; then
+            SIGN_IN_GROUP_LIST+=("$name[$label]")
+        else
+            SIGN_IN_GROUP_LIST+=("$name")
+        fi
+    done
+    local IFS=,
+    SIGN_IN_GROUPS="${SIGN_IN_GROUP_LIST[*]}"
 }
 
 load_settings() {
@@ -240,7 +364,7 @@ load_settings() {
             [[ -n ${PANEL_SMTP_USER:-} && -n ${PANEL_SMTP_PASSWORD:-} ]] ||
                 die "PANEL_SMTP_USER and PANEL_SMTP_PASSWORD go together: set both or neither"
             [[ $PANEL_SMTP_SECURITY != plain ]] ||
-                die "PANEL_SMTP_SECURITY=plain would send PANEL_SMTP_PASSWORD unencrypted; use tls or starttls, or leave PANEL_SMTP_USER and PANEL_SMTP_PASSWORD unset for a relay that takes none"
+                die "PANEL_SMTP_SECURITY=plain would send PANEL_SMTP_PASSWORD unencrypted. Use tls or starttls, or leave PANEL_SMTP_USER and PANEL_SMTP_PASSWORD unset for a relay that needs no sign-in"
         fi
     else
         for var in PANEL_SMTP_PORT PANEL_SMTP_SECURITY PANEL_SMTP_USER PANEL_SMTP_PASSWORD PANEL_SMTP_FROM; do
@@ -261,9 +385,75 @@ load_settings() {
             die "LOCATION_REFRESH_HOURS must be a whole number of hours from 1 to 168 (got '$LOCATION_REFRESH_HOURS')"
         fi
     fi
+    # The admin panel's helper keeps the servers of a cluster in step, so a
+    # server in one needs the panel. ocpanel checks the name, the address,
+    # the join settings and that neither port is the panel's, the portal's
+    # or the VPN's; here each is checked as a port number.
+    set_bool FAILOVER_ENABLED false
+    if [[ $FAILOVER_ENABLED == true ]]; then
+        [[ $PANEL_ENABLED == true ]] ||
+            die "FAILOVER_ENABLED=true needs the admin panel, whose helper keeps the servers in step: set PANEL_ENABLED=true"
+        set_default FAILOVER_PORT 8445
+        require_port FAILOVER_PORT
+        set_default FAILOVER_STATUS_PORT 8446
+        require_port FAILOVER_STATUS_PORT
+    else
+        for var in FAILOVER_NAME FAILOVER_ADDRESS FAILOVER_PORT FAILOVER_STATUS_PORT \
+            FAILOVER_PRIMARY FAILOVER_JOIN_TOKEN FAILOVER_PROMOTE_SECONDS \
+            FAILOVER_FAILBACK_MINUTES FAILOVER_TOKEN_MINUTES FAILOVER_MAX_CONNECTIONS; do
+            [[ -z ${!var:-} ]] || die "$var is set without FAILOVER_ENABLED=true"
+        done
+    fi
 
     set_bool CISCO_COMPAT true
     set_bool PROXY_PROTOCOL false
+    set_bool DYNAMIC_DNS false
+    set_bool METRICS_PER_USER false
+    # The admin panel's web process serves the plain metrics port, and ocpanel
+    # checks the port and its networks when the panel starts. They are
+    # exported so that ocpanel reads them, for the helper and for the
+    # firewall's rules, also when the panel's settings file gave them.
+    if [[ -n ${METRICS_PORT:-}${METRICS_NETWORKS:-} && $PANEL_ENABLED != true ]]; then
+        die "METRICS_PORT and METRICS_NETWORKS need PANEL_ENABLED=true, since the admin panel serves the metrics"
+    fi
+    export METRICS_PORT METRICS_NETWORKS
+    # The admin panel's backups and restores read these, and so do
+    # `ocpanel backup` and `ocpanel restore`, from the record of what the
+    # container runs with.
+    set_default BACKUP_MAX_MB 256
+    set_default BACKUP_UNPACKED_MAX_MB 1024
+    set_default BACKUP_PASSPHRASE_MIN_LENGTH 16
+    set_default BACKUP_WORK_FACTOR 18
+    for var in BACKUP_MAX_MB BACKUP_UNPACKED_MAX_MB; do
+        if [[ ! ${!var} =~ ^[0-9]{1,14}$ ]] || ((10#${!var} < 1 || 10#${!var} > 18446744073709)); then
+            die "$var must be a whole number of MB from 1 to 18446744073709 (got '${!var}')"
+        fi
+    done
+    if [[ ! $BACKUP_PASSPHRASE_MIN_LENGTH =~ ^[0-9]{1,3}$ ]] ||
+        ((10#$BACKUP_PASSPHRASE_MIN_LENGTH < 8 || 10#$BACKUP_PASSPHRASE_MIN_LENGTH > 128)); then
+        die "BACKUP_PASSPHRASE_MIN_LENGTH must be a whole number of characters from 8 to 128 (got '$BACKUP_PASSPHRASE_MIN_LENGTH')"
+    fi
+    require_choice BACKUP_WORK_FACTOR 15 16 17 18 19 20 21 22
+    # The admin panel counts users' traffic against their allowances by
+    # these.
+    set_default QUOTA_PERIODS calendar
+    require_choice QUOTA_PERIODS calendar rolling
+    set_default QUOTA_COUNTS both
+    require_choice QUOTA_COUNTS both download upload
+    set_default QUOTA_WARN_PERCENT 80
+    if [[ ! $QUOTA_WARN_PERCENT =~ ^[0-9]{1,2}$ ]] ||
+        ((10#$QUOTA_WARN_PERCENT < 50 || 10#$QUOTA_WARN_PERCENT > 99)); then
+        die "QUOTA_WARN_PERCENT must be a whole number from 50 to 99 (got '$QUOTA_WARN_PERCENT')"
+    fi
+    # The admin panel's onboarding by email reads these: how long a setup
+    # link works, and whether the onboarding kit may be emailed while the
+    # user portal is off.
+    set_default ONBOARDING_LINK_HOURS 72
+    if [[ ! $ONBOARDING_LINK_HOURS =~ ^[0-9]{1,3}$ ]] ||
+        ((10#$ONBOARDING_LINK_HOURS < 1 || 10#$ONBOARDING_LINK_HOURS > 168)); then
+        die "ONBOARDING_LINK_HOURS must be a whole number of hours from 1 to 168 (got '$ONBOARDING_LINK_HOURS')"
+    fi
+    set_bool ONBOARDING_EMAIL_KIT false
     set_bool SECURITY_HEADERS true
     set_default TLS_PRIORITIES "$DEFAULT_TLS_PRIORITIES"
     require_plain_text TLS_PRIORITIES
@@ -276,6 +466,10 @@ load_settings() {
             require_plain_text "$var"
         fi
     done
+    local pac_url='^https?://[^[:space:]"\\]+$'
+    if [[ -n ${PROXY_PAC_URL:-} && ! $PROXY_PAC_URL =~ $pac_url ]]; then
+        die "PROXY_PAC_URL must be an http:// or https:// address without spaces, double quotes or backslashes (got '$PROXY_PAC_URL')"
+    fi
 
     while read -r var _ default; do
         [[ -n $var ]] || continue
@@ -302,6 +496,80 @@ load_settings() {
     set_default AUTH_MODE password
     AUTH_MODE=${AUTH_MODE,,}
     require_choice AUTH_MODE password certificate both either
+    load_sign_in_groups
+    set_bool GROUP_BY_URL false
+    # A RADIUS server checks the passwords in place of the password file,
+    # since ocserv combines no two password methods, and takes accounting
+    # records. No message here names the secret.
+    if [[ -n ${RADIUS_SERVER:-} ]]; then
+        local radius_port=
+        if [[ $RADIUS_SERVER =~ ^([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:([0-9]{1,5}))?$ ]]; then
+            radius_port=${BASH_REMATCH[3]}
+        else
+            die "RADIUS_SERVER: '$RADIUS_SERVER' is not a host name or address with an optional port, such as radius.example.com:1812"
+        fi
+        if [[ -n $radius_port ]] && ((10#$radius_port < 1 || 10#$radius_port > 65535)); then
+            die "RADIUS_SERVER: the port in '$RADIUS_SERVER' must be from 1 to 65535"
+        fi
+        [[ -n ${RADIUS_SECRET:-} ]] ||
+            die "RADIUS_SECRET must be the RADIUS server's shared secret, since RADIUS_SERVER is set"
+        [[ $RADIUS_SECRET =~ ^[[:graph:]]+$ ]] ||
+            die "RADIUS_SECRET must not contain spaces, tabs or line breaks"
+        set_bool RADIUS_SIGN_IN true
+        set_bool RADIUS_ACCOUNTING true
+        if [[ $RADIUS_SIGN_IN == true && $AUTH_MODE == certificate ]]; then
+            die "RADIUS_SIGN_IN=true checks passwords, which AUTH_MODE=certificate does not ask for: set AUTH_MODE to password, both or either, or RADIUS_SIGN_IN=false"
+        fi
+        if [[ -n ${RADIUS_NAS_IDENTIFIER:-} && ! $RADIUS_NAS_IDENTIFIER =~ ^[A-Za-z0-9._:-]+$ ]]; then
+            die "RADIUS_NAS_IDENTIFIER: '$RADIUS_NAS_IDENTIFIER' must be letters, digits, dots, underscores, colons and hyphens"
+        fi
+        # radcli waits RADIUS_TIMEOUT seconds for each reply and sends a
+        # request RADIUS_RETRIES more times before it gives up.
+        set_default RADIUS_TIMEOUT 10
+        set_default RADIUS_RETRIES 3
+        require_uint RADIUS_TIMEOUT
+        require_uint RADIUS_RETRIES
+        ((10#$RADIUS_TIMEOUT > 0)) || die "RADIUS_TIMEOUT must be at least 1 second"
+    else
+        for var in RADIUS_SECRET RADIUS_SIGN_IN RADIUS_ACCOUNTING RADIUS_NAS_IDENTIFIER \
+            RADIUS_TIMEOUT RADIUS_RETRIES; do
+            [[ -z ${!var:-} ]] || die "$var is set without RADIUS_SERVER"
+        done
+        # The defaults a server would take, which the Settings page shows;
+        # nothing uses them without a server.
+        set_bool RADIUS_SIGN_IN true
+        set_bool RADIUS_ACCOUNTING true
+        set_default RADIUS_TIMEOUT 10
+        set_default RADIUS_RETRIES 3
+    fi
+    # OIDC_ISSUER adds a browser login beside the password: clients that ask
+    # for single sign-on log in at the provider. ocpanel checks the values as
+    # it writes ocserv's configuration for them.
+    # OIDC_CA_FILE names a certificate file under the config directory with
+    # the CA of a provider whose certificate no public CA signs, and
+    # OIDC_UNREACHABLE what the start does when the provider does not respond:
+    # passwords, wait or stop.
+    if [[ -z ${OIDC_ISSUER:-} ]]; then
+        for var in OIDC_CLIENT_ID OIDC_CLIENT_SECRET OIDC_REDIRECT_URI OIDC_USER_CLAIM \
+            OIDC_GROUPS_CLAIM OIDC_CA_FILE OIDC_UNREACHABLE; do
+            [[ -z ${!var:-} ]] || die "$var is set without OIDC_ISSUER"
+        done
+        # The default a provider would take, which the Settings page shows.
+        set_default OIDC_UNREACHABLE passwords
+    else
+        set_default OIDC_UNREACHABLE passwords
+        OIDC_UNREACHABLE=${OIDC_UNREACHABLE,,}
+        require_choice OIDC_UNREACHABLE passwords wait stop
+        if [[ -n ${OIDC_CA_FILE:-} ]]; then
+            local config=${CONFIG_DIR:-/config}
+            [[ $OIDC_CA_FILE == "$config"/?* && $OIDC_CA_FILE != *..* ]] ||
+                die "OIDC_CA_FILE must be the path of a file under $config (got '$OIDC_CA_FILE')"
+            [[ -f $OIDC_CA_FILE && -r $OIDC_CA_FILE ]] ||
+                die "OIDC_CA_FILE: $OIDC_CA_FILE is not a file this container can read"
+            [[ $(<"$OIDC_CA_FILE") == *"-----BEGIN CERTIFICATE-----"* ]] ||
+                die "OIDC_CA_FILE: $OIDC_CA_FILE holds no PEM certificate"
+        fi
+    fi
 
     set_default CERT_KEY_TYPE ecdsa
     CERT_KEY_TYPE=${CERT_KEY_TYPE,,}

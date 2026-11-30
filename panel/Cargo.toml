@@ -1,6 +1,6 @@
 [package]
 name = "ocpanel"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Web administration panel for the docker-openconnect image"
@@ -9,11 +9,13 @@ repository = "https://github.com/MarkusMcNugen/docker-openconnect"
 publish = false
 
 [dependencies]
-argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash"] }
+age = { version = "0.11.5", default-features = false }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"] }
 askama = { version = "0.16.1", default-features = false, features = ["derive", "std"] }
-axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "query"] }
+axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "multipart", "query"] }
 data-encoding = "2.11"
 flate2 = "1.1.11"
+futures-util = { version = "0.3.34", default-features = false }
 getrandom = "0.4"
 hmac = "0.13"
 hyper = { version = "1.12.0", default-features = false, features = ["http1", "server"] }
@@ -30,17 +32,30 @@ sha-crypt = "0.6.0"
 sha1 = "0.11"
 sha2 = "0.11"
 subtle = "2.6"
+tar = { version = "0.4.46", default-features = false }
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tz-rs = "0.7.3"
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 webauthn-rs = "0.6.2"
 zeroize = "1.9"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", features = ["fs", "process", "signal", "socket", "user"] }
+nix = { version = "0.32", features = ["fs", "process", "signal", "socket", "user"] }
 
 [dev-dependencies]
 webauthn-authenticator-rs = { version = "0.6.2", default-features = false, features = ["softpasskey"] }
+
+# age 0.11.5 as crates.io publishes it, with its localization crates moved
+# to i18n-embed 0.16 and i18n-embed-fl 0.10, the versions age 0.12 uses with
+# the same source, and its fuzzing cfg declared, since cargo shows a path
+# dependency's warnings where it caps a registry crate's. i18n-embed-fl 0.9's
+# proc-macro-error2 trips Rust's future-incompatibility lint E0365 in every
+# build, and age 0.12's p256 brings crypto-bigint 0.5, whose timing side
+# channels are fixed only in 0.7.6. The copy goes when an age release drops
+# proc-macro-error2 without a crypto-bigint older than 0.7.6.
+[patch.crates-io]
+age = { path = "vendor/age" }
 
 [lints.rust]
 unsafe_code = "forbid"

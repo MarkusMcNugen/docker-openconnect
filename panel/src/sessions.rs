@@ -27,7 +27,7 @@ pub struct Session {
     pub role: Role,
     pub scope: Scope,
     pub from: IpAddr,
-    /// The token every change made in this session must carry.
+    /// The token every change made in this session must include.
     pub csrf: String,
     pub created: u64,
     pub last_seen: u64,
@@ -36,7 +36,7 @@ pub struct Session {
     pub authenticated: u64,
 }
 
-/// The tokens handed out when a session is created.
+/// The tokens issued when a session is created.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issued {
     pub token: String,

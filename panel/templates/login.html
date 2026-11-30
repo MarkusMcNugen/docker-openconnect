@@ -13,9 +13,9 @@
 <form class="stack" method="post" action="/login">
 <div class="field"><label class="label" for="name">Admin name</label><input class="input" id="name" name="name" autocomplete="username" autocapitalize="none" spellcheck="false" required value="{{ name }}"></div>
 <div class="field"><label class="label" for="password">Password</label><input class="input" id="password" name="password" type="password" autocomplete="current-password" required></div>
-<button class="btn btn-primary btn-block" type="submit">Sign in</button>
+<button class="btn btn-primary btn-block" type="submit" aria-label="Sign in" data-tip="Sign in"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SIGN_IN }}"></path></svg></button>
 </form>
-<p class="signin-foot">Outside the local networks this panel trusts, a second factor follows your password.</p>
+<p class="signin-foot">A second factor is required outside the trusted networks.</p>
 </section>
 </main>
 {% endblock %}

@@ -7,14 +7,24 @@ weight: 2
   {{< card link="manage-users/" title="Manage Users" subtitle="Add, change, lock and remove users, and see who is connected." >}}
   {{< card link="use-your-own-certificate/" title="Use Your Own Certificate" subtitle="Serve a Let's Encrypt or other public certificate." >}}
   {{< card link="tunnel-only-some-networks/" title="Tunnel Only Some Networks" subtitle="Send only your home network through the VPN." >}}
+  {{< card link="hand-clients-a-proxy-auto-config-file/" title="Hand Clients A Proxy Auto-config File" subtitle="Give each client a PAC file's address, per user or group if you like." >}}
   {{< card link="connect-sites-through-the-vpn/" title="Connect Sites Through The VPN" subtitle="Reach networks behind a site's router, with rules for who gets in." >}}
   {{< card link="block-countries/" title="Block Or Allow Countries" subtitle="Drop connections by the country they come from, with DB-IP Lite or MaxMind GeoLite2." >}}
   {{< card link="get-alerts/" title="Get Alerts" subtitle="Hear of blocks, sign-ins from outside and country drops through ntfy, Telegram, a webhook or email." >}}
-  {{< card link="hide-the-server-with-camouflage/" title="Hide The Server With Camouflage" subtitle="Answer as an empty web server unless the URL carries a secret." >}}
+  {{< card link="read-the-metrics-with-prometheus/" title="Read The Metrics With Prometheus" subtitle="Scrape sessions, sign-ins, bans and drops with a token an owner makes." >}}
+  {{< card link="back-up-and-restore-the-server/" title="Back Up And Restore The Server" subtitle="Download /config as one encrypted file, and put a backup back at the next start." >}}
+  {{< card link="check-where-sign-ins-come-from/" title="Check Where Sign-ins Come From" subtitle="Score each sign-in by place, network and habits, alert on an unusual one and refuse an implausible one." >}}
+  {{< card link="hide-the-server-with-camouflage/" title="Hide The Server With Camouflage" subtitle="Reply like an empty web server unless the URL contains a secret." >}}
   {{< card link="add-two-factor-login/" title="Add Two-Factor Login" subtitle="Require a one-time code with each password." >}}
   {{< card link="sign-in-with-certificates/" title="Sign In With Certificates" subtitle="Sign users in with a client certificate, alone or with the password." >}}
+  {{< card link="sign-in-with-radius-or-oidc/" title="Sign In With RADIUS Or OIDC" subtitle="Check passwords with a RADIUS server, or log in at an OpenID Connect provider." >}}
+  {{< card link="offer-groups-at-sign-in/" title="Offer Groups At Sign-in" subtitle="Let a user in several groups pick one, under a name they recognize." >}}
   {{< card link="run-behind-a-reverse-proxy/" title="Run Behind A Reverse Proxy" subtitle="Share port 443 with a web server and keep client addresses." >}}
   {{< card link="run-several-servers-behind-a-load-balancer/" title="Run Several Servers Behind A Load Balancer" subtitle="Spread clients across containers and stop one without cutting its users off." >}}
+  {{< card link="set-up-failover/" title="Set Up Failover With A Second Server" subtitle="Keep a replica in step and move the VPN's address to it when the primary is lost." >}}
+  {{< card link="give-clients-backup-servers/" title="Give Clients Backup Servers" subtitle="Hand Cisco clients a list of servers to try when one does not respond." >}}
+  {{< card link="upgrade-without-downtime/" title="Upgrade Without Downtime" subtitle="Start the new image beside the old one, promote it, and move the clients over." >}}
+  {{< card link="use-a-dynamic-dns-name/" title="Use A Dynamic DNS Name" subtitle="Have clients look the server's name up again on every reconnect when its address changes." >}}
   {{< card link="run-on-unraid/" title="Run On unRAID" subtitle="Template settings and file ownership on unRAID." >}}
   {{< card link="customize-ocserv/" title="Customize ocserv" subtitle="Set any ocserv option, per-user settings and connection hooks." >}}
   {{< card link="upgrade-from-1x/" title="Upgrade From 1.x" subtitle="What happens to an existing /config on the first start." >}}

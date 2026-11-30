@@ -1,31 +1,127 @@
 {% extends "shell.html" %}
 {% block content %}
-<div class="page-h"><div><h1 class="h1">Settings</h1><p class="sub">The VPN server's settings that the container's environment leaves to this panel</p></div></div>
+<div class="page-h"><div><h1 class="h1">Settings</h1><p class="sub">VPN server settings not set by the container's environment</p></div></div>
 {% if let Some(notice) = notice %}
 <div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
 {% endif %}
 {% if let Some(sections) = sections %}
 {% if pending > 0 %}<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning_icon }}"></path></svg><span>{{ pending_text }}</span></div>{% endif %}
-<form class="stack" method="post" action="/settings">
+{% if let Some(problem) = sign_on_off %}<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning_icon }}"></path></svg><span>Single sign-on is off until the next start. The OIDC provider could not be reached when the container started: {{ problem }}</span></div>{% endif %}
+<nav class="seg seg-tabs" aria-label="Settings sections">{% for item in tabs %}<a class="seg-item seg-icon{% if item.current %} on{% endif %}" href="{{ item.href }}" aria-label="{{ item.label }}" data-tip="{{ item.label }}"{% if item.current %} aria-current="page"{% endif %}><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ item.icon }}"></path></svg></a>{% endfor %}</nav>
+{% if let Some(made) = made_token %}<section class="card" aria-labelledby="made-token-title">
+<div class="card-h"><h2 class="card-t" id="made-token-title">Metrics token for {{ made.name }}</h2><span class="pill pill-warn">Shown only now</span></div>
+<div class="card-b stack"><p class="empty">Give it to the scraper now. The panel cannot show it again.</p>
+<div class="copy-row"><pre class="code" id="made-token">{{ made.token }}</pre><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="made-token" aria-label="Copy the token" data-tip="Copy the token" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ copy_icon }}"></path></svg></button></div></div>
+</section>{% endif %}
+<form class="stack" method="post" action="/settings" data-settings-form>
 <input type="hidden" name="csrf" value="{{ csrf }}">
+<input type="hidden" name="tab" value="{{ tab }}">
+<input type="hidden" name="next" value="" data-settings-next>
 {% for section in sections %}
 <section class="card" aria-labelledby="{{ section.id }}">
 <div class="card-h"><h2 class="card-t" id="{{ section.id }}">{{ section.title }}</h2><span class="cell-sub">{{ section.note }}</span></div>
 <div class="card-b form-grid">
 {% for field in section.fields %}
-<div class="field{% if !field.open %} field-locked{% endif %}">
+<div class="field{% if !field.open || !shell.accepts_changes() %} field-locked{% endif %}">
 <label class="label" for="{{ field.id }}">{{ field.label }}{% if !field.unit.is_empty() %}<span class="sr-only"> in {{ field.unit }}</span>{% endif %}</label>
-{% if let Some(choices) = field.choices %}<select class="input" id="{{ field.id }}" name="{{ field.name }}"{% if !field.open %} disabled{% endif %}>{% for choice in choices %}<option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>{% endfor %}</select>{% else %}{% if !field.unit.is_empty() %}<div class="input-unit">{% endif %}<input class="input" id="{{ field.id }}" name="{{ field.name }}" value="{{ field.value }}"{% if field.numeric %} inputmode="numeric"{% else if field.unit == "Mbps" %} inputmode="decimal"{% endif %} autocomplete="off" spellcheck="false"{% if !field.open %} disabled{% endif %}>{% if !field.unit.is_empty() %}<span class="unit" aria-hidden="true">{{ field.unit }}</span></div>{% endif %}{% endif %}
-<p class="hint">{% if field.pending %}<span class="pill pill-warn">Waits for the next start</span> {% endif %}<span class="mono">{{ field.name }}</span>{% if let Some(locked) = field.locked %}. {{ locked }}{% else %}{% if !field.hint.is_empty() %}. {{ field.hint }}{% endif %}{% endif %}</p>
+{% if let Some(choices) = field.choices %}<select class="input" id="{{ field.id }}" name="{{ field.name }}"{% if !field.open || !shell.accepts_changes() %} disabled{% endif %}>{% for choice in choices %}<option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>{% endfor %}</select>{% else %}{% if !field.unit.is_empty() %}<div class="input-unit">{% endif %}<input class="input" id="{{ field.id }}" name="{{ field.name }}"{% if field.secret %} type="password"{% endif %} value="{{ field.value }}"{% if field.numeric %} inputmode="numeric"{% else if field.unit == "Mbps" %} inputmode="decimal"{% endif %} autocomplete="off" spellcheck="false"{% if !field.open || !shell.accepts_changes() %} disabled{% endif %}>{% if !field.unit.is_empty() %}<span class="unit" aria-hidden="true">{{ field.unit }}</span></div>{% endif %}{% endif %}
+<p class="hint">{% if field.pending %}<span class="pill pill-warn">Waits for the next start</span> {% endif %}<span class="mono">{{ field.name }}</span>{% if let Some(locked) = field.locked %}. {{ locked }}{% else %}{% if field.placeholders %}. <span class="mono nowrap">%{U}</span> becomes the user's name and <span class="mono nowrap">%{G}</span> the group's. Leave empty for none.{% else if !field.hint.is_empty() %}. {{ field.hint }}{% endif %}{% endif %}</p>
 </div>
 {% endfor %}
 </div>
 </section>
 {% endfor %}
-<div><button class="btn btn-primary" type="submit">Save settings</button></div>
+{% if shell.accepts_changes() %}<div><button class="btn btn-primary btn-icon" type="submit" aria-label="Save settings" data-tip="Save settings"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::FLOPPY_DISK }}"></path></svg></button></div>{% endif %}
 </form>
-<p class="hint">A setting given in the container's environment, in OCSERV_CONF_* or in /config/ocserv-extra.conf wins over this page, so its field is greyed out; remove it there to manage it here. An empty field returns the setting to the image's default. Changes that ocserv can take at once are applied with a reload and reach new connections; the others wait for the next container start.</p>
+{% if let Some(tokens) = metrics_tokens %}<section class="card" aria-labelledby="metrics-tokens-title">
+<div class="card-h"><h2 class="card-t" id="metrics-tokens-title">Tokens</h2><span class="cell-sub">A scraper sends one as its bearer token to read <span class="mono">/metrics</span> at this panel's address</span></div>
+{% if tokens.is_empty() %}<p class="card-b empty">No tokens yet. Without one, this panel serves no metrics. Make one for each scraper.</p>
+{% else %}<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Token</th><th scope="col">Made by</th><th scope="col">Last used</th>{% if shell.accepts_changes() %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for token in tokens %}<tr>
+<td>{{ token.name }}</td>
+<td data-label="Made by"><div>{{ token.by }}</div><div class="cell-sub"><time datetime="{{ token.created.iso }}" data-local-time="date">{{ token.created.text }} UTC</time></div></td>
+<td data-label="Last used">{% if let Some(used) = token.last_used %}<time datetime="{{ used.iso }}" data-local-time="">{{ used.text }} UTC</time>{% else %}<span class="cell-sub">Not since the panel started</span>{% endif %}</td>
+{% if shell.accepts_changes() %}<td class="actions"><button class="btn btn-sm btn-icon" type="button" commandfor="revoke-{{ token.id }}-dialog" command="show-modal" aria-label="Revoke {{ token.name }}" data-tip="Revoke"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::X_CIRCLE }}"></path></svg></button>
+<dialog class="card modal" id="revoke-{{ token.id }}-dialog" aria-labelledby="revoke-{{ token.id }}-title">
+<form method="post" action="/settings/metrics/tokens/revoke"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ token.id }}">
+<div class="card-h"><h2 class="card-t" id="revoke-{{ token.id }}-title">Revoke {{ token.name }}</h2></div>
+<div class="card-b stack"><p class="empty">A scraper that uses it is refused from now on. Make a new one to give it access again.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="revoke-{{ token.id }}-dialog" command="close">Keep it</button><button class="btn btn-danger" type="submit">Revoke</button></div>
+</form>
+</dialog></td>{% endif %}
+</tr>{% endfor %}
+</tbody>
+</table>
+</div>{% endif %}
+{% if shell.accepts_changes() %}<div class="card-f"><button class="btn btn-sm btn-icon" type="button" commandfor="make-token-dialog" command="show-modal" aria-label="Make a token" data-tip="Make a token"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>
+<dialog class="card modal" id="make-token-dialog" aria-labelledby="make-token-title">
+<form method="post" action="/settings/metrics/tokens"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="make-token-title">Make a metrics token</h2></div>
+<div class="card-b stack"><div class="field"><label class="label" for="token-name">Name</label><input class="input" id="token-name" name="name" required autocomplete="off" spellcheck="false"><p class="hint">What uses it, such as the name of the Prometheus server. The token is shown once.</p></div></div>
+<div class="card-f"><button class="btn" type="button" commandfor="make-token-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Make token</button></div>
+</form>
+</dialog></div>{% endif %}
+</section>{% endif %}
+{% if let Some(backups) = backups %}{% if let Some(waiting) = backups.waiting %}<section class="card" aria-labelledby="waiting-restore-title">
+<div class="card-h"><h2 class="card-t" id="waiting-restore-title">Restore waiting for the next start</h2><span class="pill pill-warn">Restart the container to finish</span></div>
+<div class="card-b stack"><p class="empty">This backup replaces /config at the next container start. It was made in <span class="mono">{{ waiting.instance }}</span> on <time datetime="{{ waiting.made.iso }}" data-local-time="date">{{ waiting.made.text }} UTC</time> by image {{ waiting.image }}, with {{ waiting.files }} files and links{% if waiting.location_databases %} and the location databases{% endif %}. {% if waiting.remove_missing %}Files not in the backup are removed.{% else %}Files not in the backup stay.{% endif %} {% if waiting.keep_replaced %}Copies of replaced files go to /config/panel/restore-kept.{% else %}No copies of replaced files are kept.{% endif %} Checked by {{ waiting.by }} on <time datetime="{{ waiting.staged.iso }}" data-local-time="date">{{ waiting.staged.text }} UTC</time>.</p></div>
+{% if shell.accepts_changes() %}<div class="card-f"><button class="btn btn-sm btn-icon" type="button" commandfor="cancel-restore-dialog" command="show-modal" aria-label="Cancel the restore" data-tip="Cancel the restore"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::X_CIRCLE }}"></path></svg></button>
+<dialog class="card modal" id="cancel-restore-dialog" aria-labelledby="cancel-restore-title">
+<form method="post" action="/settings/backups/cancel"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="cancel-restore-title">Cancel the restore</h2></div>
+<div class="card-b stack"><p class="empty">The next start leaves /config as it is. Your backup file is not affected.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="cancel-restore-dialog" command="close">Keep it waiting</button><button class="btn btn-danger" type="submit">Cancel the restore</button></div>
+</form>
+</dialog></div>{% endif %}
+</section>{% endif %}
+<section class="card" aria-labelledby="backup-title">
+<div class="card-h"><h2 class="card-t" id="backup-title">Back up this server</h2><span class="cell-sub">Everything in /config, in one file</span></div>
+<div class="card-b stack"><p class="empty">A backup contains every file in /config. The location databases are left out unless you include them. An encrypted backup opens with its passphrase here, with <span class="mono">ocpanel restore</span> or with the age tool.</p></div>
+<div class="card-f"><button class="btn btn-sm btn-icon" type="button" commandfor="backup-dialog" command="show-modal" aria-label="Download a backup" data-tip="Download a backup"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::DOWNLOAD_SIMPLE }}"></path></svg></button>
+<dialog class="card modal" id="backup-dialog" aria-labelledby="backup-dialog-title">
+<form method="post" action="/settings/backups/download" data-backup-form><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="backup-dialog-title">Download a backup</h2></div>
+<div class="card-b stack">
+<div class="field"><label class="label" for="backup-passphrase">Passphrase</label><input class="input" id="backup-passphrase" name="passphrase" type="password" minlength="{{ backups.min_passphrase }}" autocomplete="new-password" spellcheck="false">
+<p class="hint">At least {{ backups.min_passphrase }} characters. Store it safely: without it, nobody can open the backup, not even this panel.</p>
+<div><button class="btn btn-sm" type="button" data-make-passphrase="{{ backups.made_passphrase }}" data-for="backup-passphrase" hidden>Make one</button></div></div>
+<label class="choice"><input type="checkbox" name="location_databases" value="on"><span><span class="choice-t">With the location databases</span><span class="hint">About 65 MB more. Without them, a restored server downloads them again.</span></span></label>
+<label class="choice"><input type="checkbox" name="plain" value="on"><span><span class="choice-t">Without encryption</span><span class="hint">{% if backups.secrets.is_empty() %}A plain tar.gz. Anyone with the file can read it.{% else %}A plain tar.gz. Anyone with the file can read {% for secret in backups.secrets %}{% if loop.first %}{% else if loop.last %} and {% else %}, {% endif %}{{ secret }}{% endfor %}.{% endif %}</span></span></label>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="backup-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Download</button></div>
+</form>
+</dialog></div>
+</section>
+{% if shell.accepts_changes() %}<section class="card" aria-labelledby="restore-title">
+<div class="card-h"><h2 class="card-t" id="restore-title">Restore a backup</h2><span class="cell-sub">Takes effect at the next container start</span></div>
+<div class="card-b stack"><p class="empty">The panel checks the backup now and restores it at the next container start.</p></div>
+<div class="card-f"><button class="btn btn-sm btn-icon" type="button" commandfor="restore-dialog" command="show-modal" aria-label="Restore a backup" data-tip="Restore a backup"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::UPLOAD_SIMPLE }}"></path></svg></button>
+<dialog class="card modal" id="restore-dialog" aria-labelledby="restore-dialog-title">
+<form method="post" action="/settings/backups/restore" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="restore-dialog-title">Restore a backup</h2></div>
+<div class="card-b stack">
+<div class="field"><label class="label" for="restore-passphrase">Passphrase</label><input class="input" id="restore-passphrase" name="passphrase" type="password" autocomplete="off" spellcheck="false"><p class="hint">The passphrase the backup was made with. Leave empty for a plain backup.</p></div>
+<label class="choice"><input type="checkbox" name="remove_missing" value="on" checked><span><span class="choice-t">Remove files not in the backup</span><span class="hint">/config then matches the backup. The location databases stay unless the backup includes them.</span></span></label>
+<label class="choice"><input type="checkbox" name="keep_replaced" value="on" checked><span><span class="choice-t">Keep copies of replaced files</span><span class="hint">Saved in /config/panel/restore-kept, so you can undo the restore by hand.</span></span></label>
+<div class="field"><label class="label" for="restore-file">Backup</label><input class="input" id="restore-file" name="backup" type="file" required accept=".age,.gz,.tgz"></div>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="restore-dialog" command="close">Cancel</button><button class="btn btn-danger" type="submit">Check and restore</button></div>
+</form>
+</dialog></div>
+</section>{% endif %}{% endif %}
+{% if shell.accepts_changes() %}<dialog class="card modal" id="unsaved-dialog" aria-labelledby="unsaved-title" data-unsaved-dialog>
+<div class="card-h"><h2 class="card-t" id="unsaved-title">Save your changes?</h2></div>
+<div class="card-b stack">
+<p class="empty">This tab has changes you have not saved.</p>
+<div class="row-actions"><button class="btn btn-primary" type="button" data-unsaved-save>Save and switch</button><button class="btn" type="button" data-unsaved-discard>Switch without saving</button></div>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="unsaved-dialog" command="close">Stay on this tab</button></div>
+</dialog>{% endif %}
+{% if shell.accepts_changes() %}<p class="hint">Settings from the environment, OCSERV_CONF_* or /config/ocserv-extra.conf override this page, and their fields are grayed out. An empty field uses the image's default. Some changes apply to new connections at once. The others wait for the next start.</p>{% endif %}
 {% else %}
-<section class="card"><p class="card-b empty">The server runs its own configuration file (POWER_USER or a 1.x configuration), so its settings are changed in that file, not here.</p></section>
+<section class="card"><p class="card-b empty">This server uses its own configuration file (POWER_USER or a 1.x configuration). Change its settings there.</p></section>
 {% endif %}
 {% endblock %}

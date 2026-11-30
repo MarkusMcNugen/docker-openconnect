@@ -3,7 +3,7 @@ title: Commands
 weight: 4
 ---
 
-Two programs in the image manage the running server. Run them with `docker exec`.
+These programs in the image manage the running server. Run them with `docker exec`.
 
 ## ocpasswd
 
@@ -34,7 +34,7 @@ docker exec openconnect occtl [--json] COMMAND
 
 | Command | Effect |
 |---|---|
-| `show status` | Server status and statistics. The container's health check runs this; it exits non-zero when ocserv does not answer. |
+| `show status` | Server status and statistics. The container's health check runs this; it exits non-zero when ocserv does not respond. |
 | `show users` | The connected sessions, one per line. |
 | `show user NAME` | Details of each session of one user: addresses, DNS, routes, traffic and the client. |
 | `show id ID` | The same for one session, by the ID `show users` prints. |
@@ -50,6 +50,27 @@ docker exec openconnect occtl [--json] COMMAND
 | `unban ip ADDRESS` | Lifts a ban. |
 | `reload` | Reloads the configuration and certificates. |
 | `stop now` | Stops the server, which stops the container. |
+
+## ocpanel backup and ocpanel restore
+
+Write a backup of `/config` to standard output, and stage one from standard input for the next start, with the admin panel on or off. See [Back Up And Restore The Server](../../how-to/back-up-and-restore-the-server/).
+
+```bash
+docker exec -e OCPANEL_PASSPHRASE openconnect ocpanel backup > openconnect.tar.gz.age
+docker exec -i -e OCPANEL_PASSPHRASE openconnect ocpanel restore < openconnect.tar.gz.age
+```
+
+The passphrase comes from `OCPANEL_PASSPHRASE`, which `-e OCPANEL_PASSPHRASE` passes on from your own environment without naming it on a command line, or from the file `--passphrase-file` names inside the container, such as a Docker secret.
+
+| Command and switch | Effect |
+|---|---|
+| `ocpanel backup` | Writes a backup encrypted with the passphrase. Refuses to write to a terminal. |
+| `ocpanel backup --plain` | Writes a plain tar.gz instead, and takes no passphrase. |
+| `ocpanel backup --with-location-databases` | Puts the location databases in `/config/geoip` in the backup too. |
+| `ocpanel restore` | Checks the backup on standard input whole and stages it. The next start replaces `/config` with it, removing files not in the backup and keeping copies of replaced files in `/config/panel/restore-kept/`. |
+| `ocpanel restore --lay-over` | Leaves files that are not in the backup where they are. |
+| `ocpanel restore --discard-replaced` | Keeps no copies of what the restore replaces. |
+| `--passphrase-file PATH` | Reads the passphrase from the file at `PATH`, without its line ending. |
 
 ## Output
 
@@ -115,7 +136,7 @@ From the smoke test, with two sessions of the user `smoke` connected.
 ]
 ```
 
-The object above is cut to the commonly used fields; each object also carries `Groupname`, `vhost`, `MTU`, `Local Device IP`, `P-t-P IPv4`, `P-t-P IPv6`, `User-Agent`, the `_RX`/`_TX` text forms, the averages, `DPD`, `KeepAlive`, `Hostname`, both timestamps in text and `raw_` form, `Full session`, `Session`, `NBNS`, `Split-DNS-Domains`, `Routes`, `No-routes`, `iRoutes` and `Restricted to ports`.
+The object above is cut to the commonly used fields; each object also has `Groupname`, `vhost`, `MTU`, `Local Device IP`, `P-t-P IPv4`, `P-t-P IPv6`, `User-Agent`, the `_RX`/`_TX` text forms, the averages, `DPD`, `KeepAlive`, `Hostname`, both timestamps in text and `raw_` form, `Full session`, `Session`, `NBNS`, `Split-DNS-Domains`, `Routes`, `No-routes`, `iRoutes` and `Restricted to ports`.
 
 `occtl show status`:
 

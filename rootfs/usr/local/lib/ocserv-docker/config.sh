@@ -144,12 +144,44 @@ conf_apply_env() {
     done < <(compgen -e | sort)
 }
 
+# The password method: the RADIUS server with RADIUS_SIGN_IN on, else the
+# password file, with the one-time passwords when their file exists.
 auth_value() {
     local auth="plain[passwd=$PASSWD_FILE"
-    if [[ -f $OTP_FILE ]]; then
+    if [[ -n ${RADIUS_SERVER:-} && ${RADIUS_SIGN_IN:-false} == true ]]; then
+        auth="radius[config=$(radius_config)"
+        if [[ -n ${RADIUS_NAS_IDENTIFIER:-} ]]; then
+            auth+=",nas-identifier=$RADIUS_NAS_IDENTIFIER"
+        fi
+    elif [[ -f $OTP_FILE ]]; then
         auth+=",otp=$OTP_FILE"
     fi
     printf '"%s]"\n' "$auth"
+}
+
+# radcli's configuration for RADIUS_SERVER, which write_radius_config makes.
+radius_config() {
+    printf '%s/radcli/radiusclient.conf\n' "$RUNTIME_DIR"
+}
+
+# Writes radcli's configuration and its servers file, which contains the
+# secret, readable by root only, as ocserv's sec-mod reads them. Sign-ins go
+# to RADIUS_SERVER and accounting records to the same host on port 1813;
+# radcli waits RADIUS_TIMEOUT seconds for each reply and resends a request
+# RADIUS_RETRIES times.
+write_radius_config() {
+    [[ -n ${RADIUS_SERVER:-} ]] || return 0
+    local dir=$RUNTIME_DIR/radcli host=${RADIUS_SERVER%:*}
+    [[ $RADIUS_SERVER == *:* && $RADIUS_SERVER != *"]" ]] || host=$RADIUS_SERVER
+    (
+        umask 077
+        mkdir -p "$dir" &&
+            printf '%s\n' "authserver $RADIUS_SERVER" "acctserver $host" "servers $dir/servers" \
+                "dictionary /etc/radcli/dictionary" "default_realm" "bindaddr *" \
+                "radius_timeout $((10#$RADIUS_TIMEOUT))" "radius_retries $((10#$RADIUS_RETRIES))" \
+                >"$dir/radiusclient.conf" &&
+            printf '%s %s\n' "$host" "$RADIUS_SECRET" >"$dir/servers"
+    ) || die "radcli's configuration could not be written to $dir"
 }
 
 # The sign-in methods AUTH_MODE names. ocserv requires every auth line and
@@ -173,6 +205,12 @@ conf_auth() {
             conf_set enable-auth '"certificate"'
             ;;
     esac
+    if [[ -n ${RADIUS_SERVER:-} && ${RADIUS_ACCOUNTING:-false} == true ]]; then
+        conf_set acct "\"radius[config=$(radius_config)]\""
+    fi
+    if [[ -n ${OIDC_ISSUER:-} && ${OIDC_STARTED:-true} == true ]]; then
+        conf_add enable-auth "\"oidc[config=$(oidc_config),mode=browser]\""
+    fi
     [[ $AUTH_MODE != password ]] || return 0
     conf_set ca-cert "$certs/client-ca.pem"
     conf_set crl "$certs/client-crl.pem"
@@ -180,6 +218,89 @@ conf_auth() {
     if [[ $AUTH_MODE != both ]]; then
         conf_set cert-group-oid 2.5.4.11
     fi
+}
+
+# The AnyConnect profile BACKUP_SERVERS makes, named after the server's
+# certificate name: clients store a profile under its file name, and the
+# servers of a cluster share that name.
+profile_path() {
+    printf '%s/%s.xml\n' "$RUNTIME_DIR" "$SRV_CN"
+}
+
+# Writes the profile that user-profile names when BACKUP_SERVERS is set.
+# ocserv stops at a configuration whose profile it cannot open, so this runs
+# before every ocserv --test-config. ocpanel checks BACKUP_SERVERS and finds
+# this server's own address in VPN_ADDRESS, else SRV_CN and LISTEN_PORT.
+write_profile() {
+    [[ -n ${BACKUP_SERVERS:-} ]] || return 0
+    BACKUP_SERVERS=$BACKUP_SERVERS SRV_CN=$SRV_CN LISTEN_PORT=$LISTEN_PORT \
+        ocpanel anyconnect-profile "$(profile_path)" \
+        || die "BACKUP_SERVERS: the AnyConnect profile could not be written"
+}
+
+# The configuration of the OIDC browser login, which write_oidc_config makes.
+oidc_config() {
+    printf '%s/oidc.json\n' "$RUNTIME_DIR"
+}
+
+# Writes the OIDC browser login's configuration when OIDC_ISSUER is set,
+# readable by root only, since it can contain the client's secret; ocserv stops
+# at a configuration whose file it cannot read, so this runs before every
+# ocserv --test-config at start. ocpanel checks the values and puts this
+# server's own address in the redirect URI unless OIDC_REDIRECT_URI gives one.
+write_oidc_config() {
+    [[ -n ${OIDC_ISSUER:-} ]] || return 0
+    OIDC_ISSUER=$OIDC_ISSUER OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-} \
+        OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-} OIDC_REDIRECT_URI=${OIDC_REDIRECT_URI:-} \
+        OIDC_USER_CLAIM=${OIDC_USER_CLAIM:-} OIDC_GROUPS_CLAIM=${OIDC_GROUPS_CLAIM:-} \
+        CAMOUFLAGE_SECRET=${CAMOUFLAGE_SECRET:-} SRV_CN=$SRV_CN LISTEN_PORT=$LISTEN_PORT \
+        ocpanel oidc-config "$(oidc_config)" ||
+        die "OIDC_ISSUER: the browser login's configuration could not be written"
+}
+
+# Builds, in the image with single sign-on, the CA bundle at $2 that
+# /etc/ssl/certs/ca-certificates.crt links to and ocserv's libcurl reads:
+# Alpine's bundle at $1, and the provider's CA from OIDC_CA_FILE when one is
+# set.
+write_ca_bundle() {
+    local alpine=$1 out=$2
+    [[ ${OIDC_BUILT:-false} == true ]] || return 0
+    mkdir -p -- "${out%/*}" && {
+        cat -- "$alpine" &&
+            if [[ -n ${OIDC_CA_FILE:-} ]]; then
+                printf '\n' && cat -- "$OIDC_CA_FILE"
+            fi
+    } >"$out.new" && chmod 0644 "$out.new" && mv -f -- "$out.new" "$out" ||
+        die "the CA bundle for single sign-on could not be written to $out"
+}
+
+# Sets OIDC_STARTED, whether ocserv starts with the browser login, which
+# fetches the provider's keys when it starts and exits when it cannot. With
+# OIDC_UNREACHABLE=passwords a provider that does not respond leaves the
+# login out until the next start, saying why in the log and in
+# $RUNTIME_DIR/oidc-unreachable, which the panel reads; wait checks the
+# provider again every 10 seconds until it responds; stop starts ocserv with
+# the login whatever the provider does.
+check_oidc_provider() {
+    local problem last=
+    OIDC_STARTED=false
+    rm -f -- "$RUNTIME_DIR/oidc-unreachable"
+    [[ -n ${OIDC_ISSUER:-} ]] || return 0
+    OIDC_STARTED=true
+    [[ $OIDC_UNREACHABLE != stop ]] || return 0
+    while ! problem=$(OIDC_ISSUER=$OIDC_ISSUER ocpanel oidc-check 2>&1); do
+        if [[ $OIDC_UNREACHABLE == passwords ]]; then
+            warn "single sign-on is off until the next start, since the OIDC provider could not be reached: $problem"
+            printf '%s\n' "$problem" >"$RUNTIME_DIR/oidc-unreachable"
+            OIDC_STARTED=false
+            return 0
+        fi
+        [[ $problem == "$last" ]] ||
+            warn "waiting for the OIDC provider, checked every 10 seconds: $problem"
+        last=$problem
+        sleep 10
+    done
+    [[ -z $last ]] || info "the OIDC provider answers"
 }
 
 # Populates the option store from the settings. Reads the filesystem only to
@@ -198,6 +319,7 @@ conf_build() {
         conf_set listen-host "$LISTEN_HOST"
     fi
     conf_set listen-proxy-proto "$PROXY_PROTOCOL"
+    conf_set listen-host-is-dyndns "$DYNAMIC_DNS"
 
     conf_set run-as-user ocserv
     conf_set run-as-group ocserv
@@ -252,6 +374,12 @@ conf_build() {
         conf_add split-dns "$item"
     done
     conf_set tunnel-all-dns "$TUNNEL_ALL_DNS"
+    if [[ -n ${PROXY_PAC_URL:-} ]]; then
+        conf_set proxy-url "\"$PROXY_PAC_URL\""
+    fi
+    if [[ -n ${BACKUP_SERVERS:-} ]]; then
+        conf_set user-profile "$(profile_path)"
+    fi
 
     if [[ $TUNNEL_MODE == all ]]; then
         conf_set route default
@@ -259,6 +387,21 @@ conf_build() {
         for item in "${TUNNEL_ROUTE_LIST[@]}"; do
             conf_add route "$item"
         done
+        # The networks the admin panel's site rules let every client reach
+        # need routes too, or split-tunnel clients send them elsewhere.
+        if [[ -f $CONFIG_DIR/panel/site-rules.json ]]; then
+            local site_routes known listed
+            site_routes=$(ocpanel site-routes) \
+                || die "the routes the site rules give every client could not be read (ocpanel site-routes)"
+            while IFS= read -r item; do
+                [[ -n $item ]] || continue
+                listed=false
+                for known in "${TUNNEL_ROUTE_LIST[@]}"; do
+                    [[ $known == "$item" ]] && listed=true
+                done
+                [[ $listed == true ]] || conf_add route "$item"
+            done <<<"$site_routes"
+        fi
     fi
     for item in "${NO_ROUTE_LIST[@]}"; do
         conf_add no-route "$item"
@@ -281,6 +424,12 @@ conf_build() {
     if [[ -n ${PRE_LOGIN_BANNER:-} ]]; then
         conf_set pre-login-banner "\"$PRE_LOGIN_BANNER\""
     fi
+    for item in "${SIGN_IN_GROUP_LIST[@]}"; do
+        conf_add select-group "\"$item\""
+    done
+    if [[ $GROUP_BY_URL == true ]]; then
+        conf_set select-group-by-url true
+    fi
 
     if [[ $SECURITY_HEADERS == true ]]; then
         conf_add included-http-headers "Strict-Transport-Security: max-age=31536000 ; includeSubDomains"
@@ -297,6 +446,16 @@ conf_build() {
     if [[ -d $CONFIG_DIR/config-per-group ]]; then
         conf_set config-per-group "$CONFIG_DIR/config-per-group/"
     fi
+    # The admin panel counts each user's traffic against their data
+    # allowances from ocserv's reports, every minute while one is set.
+    if [[ -f $CONFIG_DIR/panel/quotas.json ]]; then
+        local report_time
+        report_time=$(ocpanel quota-report-time) \
+            || die "whether a data allowance is set could not be read (ocpanel quota-report-time)"
+        if [[ -n $report_time ]]; then
+            conf_set stats-report-time "$report_time"
+        fi
+    fi
 
     if [[ -f $EXTRA_CONFIG ]]; then
         conf_apply_file "$EXTRA_CONFIG"
@@ -308,8 +467,11 @@ conf_build() {
 # conf_build: the variable, when a change reaches ocserv, where the value
 # came from and the value the server uses, separated by tabs. The source is
 # the file or OCSERV_CONF_* variable that overrides the ocserv option the
-# setting becomes, or "environment", "panel" or "default". An overridden
-# setting's value is left empty, since ocserv does not use it.
+# setting becomes, "image" for an OIDC setting when check_oidc_build found
+# this image's ocserv built without single sign-on, or "environment",
+# "panel" or "default". An overridden or image setting's value is left
+# empty, since ocserv does not use it, and a secret in SECRET_SETTINGS is
+# written as "set", since other accounts can read the file.
 write_settings_state() {
     local out=$1 name when option source value
     {
@@ -319,12 +481,18 @@ write_settings_state() {
             if [[ $option != - && -v CONF_OVERRIDDEN[$option] ]]; then
                 source=${CONF_OVERRIDDEN[$option]}
                 value=
+            elif [[ $name == OIDC_* && ${OIDC_BUILT:-true} == false ]]; then
+                source=image
+                value=
             elif [[ -v ENV_SETTINGS[$name] ]]; then
                 source=environment
             elif [[ -v PANEL_SET[$name] ]]; then
                 source=panel
             else
                 source=default
+            fi
+            if [[ " $SECRET_SETTINGS " == *" $name "* && -n $value ]]; then
+                value=set
             fi
             printf '%s\t%s\t%s\t%s\n' "$name" "$when" "$source" "$value"
         done <<<"$PANEL_SETTINGS"

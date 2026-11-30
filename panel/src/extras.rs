@@ -1,5 +1,6 @@
 //! The per-user and per-group options beyond the six overrides.rs manages
-//! by hand: what each holds, how a value is checked, and how it is written.
+//! by hand: the values each takes, how a value is checked, and how it is
+//! written.
 //! ocserv 1.6.0 refuses a user's session when their file is malformed, so
 //! every value the panel writes is checked first.
 
@@ -7,10 +8,10 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::net::Network;
-use crate::overrides::Owner;
+use crate::overrides::{Owner, Section};
 use crate::serverconf::ServerConfig;
 
-/// What an option holds, which decides how its value is checked.
+/// The kind of value an option takes, which sets how a value is checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// On or off.
@@ -46,46 +47,55 @@ pub struct Extra {
     pub label: &'static str,
     /// The owner it belongs to, when only users or only groups take it.
     pub only: Option<Owner>,
+    /// The tab of a settings page that shows it.
+    pub section: Section,
 }
 
-const fn extra(option: &'static str, kind: Kind, label: &'static str) -> Extra {
+const fn extra(option: &'static str, kind: Kind, label: &'static str, section: Section) -> Extra {
     Extra {
         option,
         kind,
         label,
         only: None,
+        section,
     }
 }
 
-/// The options in the order the pages show them.
+/// The options in the order the pages show them, each on its section's tab,
+/// and the order a file is written in.
 pub const EXTRAS: &[Extra] = &[
     extra(
         "split-dns",
         Kind::Domains,
         "Domains resolved through the VPN only",
+        Section::Dns,
     ),
     extra(
         "tunnel-all-dns",
         Kind::Switch,
         "Send every DNS query through the tunnel",
+        Section::Dns,
     ),
     extra(
         "no-route",
         Kind::Networks,
         "Networks kept out of the tunnel",
+        Section::Addresses,
     ),
-    extra("nbns", Kind::Address, "NetBIOS name server"),
+    extra("nbns", Kind::Address, "NetBIOS name server", Section::Dns),
     Extra {
         option: "ipv4-network",
         kind: Kind::Pool,
         label: "Address pool",
         only: Some(Owner::Group),
+        section: Section::Addresses,
     },
     Extra {
         option: "explicit-ipv6",
         kind: Kind::Address6,
         label: "Fixed IPv6 address",
         only: Some(Owner::User),
+        section: Section::Addresses,
     },
     extra(
         "max-same-clients",
@@ -94,22 +104,45 @@ pub const EXTRAS: &[Extra] = &[
             max: u32::MAX as u64,
         },
         "Most sessions at once",
+        Section::Sessions,
     ),
-    extra("idle-timeout", Kind::Seconds, "Disconnect after idle"),
+    extra(
+        "idle-timeout",
+        Kind::Seconds,
+        "Disconnect after idle",
+        Section::Sessions,
+    ),
     extra(
         "mobile-idle-timeout",
         Kind::Seconds,
         "Disconnect phones after idle",
+        Section::Sessions,
     ),
-    extra("session-timeout", Kind::Seconds, "Longest session"),
-    extra("keepalive", Kind::Seconds, "Keepalive"),
-    extra("dpd", Kind::Seconds, "Dead peer detection"),
+    extra(
+        "session-timeout",
+        Kind::Seconds,
+        "Longest session",
+        Section::Sessions,
+    ),
+    extra("keepalive", Kind::Seconds, "Keepalive", Section::Sessions),
+    extra(
+        "dpd",
+        Kind::Seconds,
+        "Dead peer detection",
+        Section::Sessions,
+    ),
     extra(
         "mobile-dpd",
         Kind::Seconds,
         "Dead peer detection for phones",
+        Section::Sessions,
     ),
-    extra("stats-report-time", Kind::Seconds, "Report traffic every"),
+    extra(
+        "stats-report-time",
+        Kind::Seconds,
+        "Report traffic every",
+        Section::Sessions,
+    ),
     extra(
         "mtu",
         Kind::Number {
@@ -117,28 +150,38 @@ pub const EXTRAS: &[Extra] = &[
             max: 9000,
         },
         "MTU",
+        Section::Speed,
     ),
     extra(
         "net-priority",
         Kind::Number { min: 0, max: 6 },
         "Packet priority",
+        Section::Speed,
     ),
     extra(
         "restrict-user-to-ports",
         Kind::Ports,
         "Ports the user may reach",
+        Section::Addresses,
     ),
     extra(
         "deny-roaming",
         Kind::Switch,
         "Keep a session on one address",
+        Section::Sessions,
     ),
-    extra("no-udp", Kind::Switch, "TCP only, without the UDP channel"),
+    extra(
+        "no-udp",
+        Kind::Switch,
+        "TCP only, without the UDP channel",
+        Section::Speed,
+    ),
     Extra {
         option: "iroute",
         kind: Kind::Published,
         label: "Site-to-site networks behind this user",
         only: Some(Owner::User),
+        section: Section::Addresses,
     },
 ];
 

@@ -38,7 +38,7 @@ key_is_rsa() {
     [[ $info == *"Algorithm: RSA"* ]]
 }
 
-# The certificate subject this configuration asks for, as stored in the marker.
+# The certificate subject this configuration sets, as stored in the marker.
 cert_subject() {
     local IFS=,
     printf '%s\n' "$SRV_CN${SRV_SAN_LIST[*]:+,${SRV_SAN_LIST[*]}}"
@@ -162,8 +162,10 @@ issue_panel_cert() {
 
 # Makes sure the admin panel has its own key and a certificate from the
 # image's CA in $CONFIG_DIR/panel/tls. A certificate this module issued is
-# reissued, with the same key, when it nears expiry or the panel's name
-# changed; a certificate placed there by hand is left as it is.
+# reissued, with the same key, when it nears expiry, the panel's name
+# changed, or the CA in $CONFIG_DIR/certs did not issue it, as after a
+# cluster's primary gave this server its CA; a certificate placed there by
+# hand is left as it is.
 ensure_panel_certificate() {
     local ca_dir=$CONFIG_DIR/certs dir=$CONFIG_DIR/panel/tls
     local marker=$CONFIG_DIR/panel/tls/.generated key value
@@ -191,6 +193,9 @@ ensure_panel_certificate() {
             reason="it expires within $CERT_RENEW_DAYS days"
         elif [[ $subject != "$(panel_hostname)" ]]; then
             reason="the panel's name changed"
+        elif ! certtool --verify --load-ca-certificate "$ca_dir/ca.pem" \
+            --infile "$dir/cert.pem" >/dev/null 2>&1; then
+            reason="the CA in $ca_dir, as a cluster's primary gave it, did not issue it"
         fi
         [[ -n $reason ]] || return 0
     fi

@@ -9,11 +9,19 @@ SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
 ARG OCSERV_VERSION=latest
 # Nikos Mavrogiannopoulos, the key every ocserv release is signed with.
 ARG OCSERV_GPG_FINGERPRINT=1F42418905D8206AA754CCDC29EE58B996865171
+# OIDC=true builds ocserv with single sign-on, the image published with the
+# -oidc tags. Its cjose and libcurl link against OpenSSL, which the default
+# image does not carry.
+ARG OIDC=false
 
-RUN apk add --no-cache \
-        build-base curl gnupg gperf linux-headers meson pax-utils pkgconf samurai xz \
-        gnutls-dev libev-dev libnl3-dev libseccomp-dev lz4-dev nettle-dev oath-toolkit-dev \
-        protobuf-c-dev radcli-dev readline-dev talloc-dev
+RUN set -eu; \
+    case "$OIDC" in true | false) ;; *) echo "OIDC must be true or false, not '$OIDC'" >&2; exit 1 ;; esac; \
+    apk add --no-cache \
+        build-base curl gnupg gperf linux-headers meson pax-utils pkgconf protobuf-c-compiler \
+        samurai xz \
+        gnutls-dev libev-dev libnl3-dev libseccomp-dev lz4-dev \
+        nettle-dev oath-toolkit-dev protobuf-c-dev radcli-dev readline-dev talloc-dev; \
+    if [ "$OIDC" = true ]; then apk add --no-cache cjose-dev curl-dev jansson-dev; fi
 
 COPY scripts/latest-ocserv-version.sh /usr/local/bin/latest-ocserv-version
 COPY keys/ocserv-signing-key.asc /usr/src/ocserv-signing-key.asc
@@ -27,8 +35,8 @@ RUN set -eu; \
     if [ "$version" = latest ]; then version="$(sh /usr/local/bin/latest-ocserv-version)"; fi; \
     case "$version" in ''|*[!0-9.]*) echo "invalid OCSERV_VERSION: $version" >&2; exit 1 ;; esac; \
     url="https://www.infradead.org/ocserv/download/ocserv-$version.tar.xz"; \
-    curl -fsSL --retry 3 -o ocserv.tar.xz "$url"; \
-    curl -fsSL --retry 3 -o ocserv.tar.xz.sig "$url.sig"; \
+    curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o ocserv.tar.xz "$url"; \
+    curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o ocserv.tar.xz.sig "$url.sig"; \
     GNUPGHOME="$(mktemp -d)"; export GNUPGHOME; \
     gpg --batch --quiet --import ocserv-signing-key.asc; \
     signer="$(gpg --batch --status-fd 1 --verify ocserv.tar.xz.sig ocserv.tar.xz 2>/dev/null \
@@ -42,12 +50,16 @@ RUN set -eu; \
     printf '%s\n' "$version" > ocserv-version
 
 # Apply the patches in patches/, compile with hardening flags and install into
-# /out. A patch that no longer applies stops the build. Compression support is
+# /out. A patch that no longer applies stops the build. The IPC code the
+# tarball ships generated is removed, so meson generates it from the patched
+# .proto files instead of compiling against the old headers. Compression support is
 # built in so it can be enabled, and the entrypoint turns it off by default:
 # compressing before encrypting leaks plaintext length.
 WORKDIR /usr/src/ocserv
 RUN set -eu; \
+    if [ "$OIDC" = true ]; then oidc_auth=enabled; else oidc_auth=disabled; fi; \
     for p in /usr/src/patches/*.patch; do patch -p1 --forward --batch < "$p"; done; \
+    rm -f src/*.pb-c.c src/*.pb-c.h; \
     hardening="-fstack-protector-strong -fstack-clash-protection -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security"; \
     case "$(uname -m)" in x86_64) hardening="$hardening -fcf-protection=full" ;; esac; \
     export CFLAGS="-O2 -pipe $hardening"; \
@@ -58,7 +70,7 @@ RUN set -eu; \
         -Dpam=disabled -Dradius=enabled -Dgssapi=disabled -Dliboath=enabled \
         -Dlibnl=enabled -Dmaxmind=disabled -Dgeoip=disabled -Dlz4=enabled \
         -Dcompression=enabled -Dseccomp=enabled -Dsystemd=disabled \
-        -Doidc-auth=disabled -Dlatency-stats=disabled -Danyconnect-compat=enabled \
+        -Doidc-auth="$oidc_auth" -Dlatency-stats=disabled -Danyconnect-compat=enabled \
         -Dnamespaces=enabled -Dutmp=disabled -Dlibwrap=disabled -Dsock-diag=auto \
         -Dassume-glibc=false -Dtests=false -Dpager= -Dfirewall-script=nftables; \
     meson compile -C build; \
@@ -136,6 +148,7 @@ FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5
 SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
 
 ARG OCSERV_VERSION=latest
+ARG OIDC=false
 
 LABEL org.opencontainers.image.title="OpenConnect VPN Server" \
       org.opencontainers.image.description="ocserv, built from the newest signed upstream release, with a hardened default configuration" \
@@ -147,14 +160,20 @@ COPY --from=build /out/ /
 COPY --from=panel /out/ /
 COPY --from=geo /out/ /
 
-# The running container keeps no package manager, and so no OpenSSL: apk
-# and BusyBox's TLS helper for wget are its only users, while ocserv uses
-# GnuTLS and the panel rustls. The package database stays, so scanners
-# still see every package.
+# The running container keeps no package manager. The default image keeps no
+# OpenSSL either: apk and BusyBox's TLS helper for wget are its only users,
+# while ocserv uses GnuTLS and the panel rustls. The image with single
+# sign-on keeps OpenSSL's libraries, which cjose and libcurl link against,
+# and with them BusyBox's TLS helper, which Alpine installs wherever BusyBox
+# and libssl3 both are. Its CA bundle, which libcurl reads, is a link to the
+# one the entrypoint builds at each start from Alpine's and OIDC_CA_FILE. The
+# package database stays, so scanners still see every package. tzdata lets
+# TZ name the container's time zone, in which data allowances' days and
+# months begin.
 RUN set -eu; \
     apk upgrade --no-cache; \
     xargs -r apk add --no-cache < /usr/local/share/ocserv-docker/runtime-deps; \
-    apk add --no-cache bash gnutls-utils iptables-legacy nftables tini; \
+    apk add --no-cache bash gnutls-utils iptables-legacy nftables tini tzdata; \
     addgroup -S ocserv; \
     adduser -S -D -H -h /var/empty -s /sbin/nologin -G ocserv -g ocserv ocserv; \
     addgroup -S ocpanel; \
@@ -163,7 +182,13 @@ RUN set -eu; \
     occtl --version; \
     ocpasswd --version; \
     ocpanel --version; \
-    apk del --no-cache apk-tools ssl_client libssl3 libcrypto3
+    if [ "$OIDC" = true ]; then \
+        mv /etc/ssl/certs/ca-certificates.crt /usr/local/share/ocserv-docker/ca-certificates.crt; \
+        ln -s /run/ocserv/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt; \
+        apk del --no-cache apk-tools; \
+    else \
+        apk del --no-cache apk-tools ssl_client libssl3 libcrypto3; \
+    fi
 
 COPY rootfs/ /
 

@@ -83,18 +83,27 @@ impl fmt::Debug for Kit {
 pub struct Authenticator {
     /// The key as unpadded base32, for typing into an app.
     pub key: String,
-    /// The `otpauth://` URI the QR code holds.
+    /// The `otpauth://` URI the QR code contains.
     pub uri: String,
 }
 
 impl Authenticator {
     /// A new random key for `user` of the VPN at `host`, and the same key in
-    /// hex, as liboath's users file holds it.
+    /// hex, as liboath's users file stores it.
     pub fn new(user: &str, host: &str) -> Result<(Authenticator, Zeroizing<String>), String> {
         let key = totp::new_secret()?;
         let hex = Zeroizing::new(totp::hex_of(&key)?);
         let uri = totp::uri(&key, &format!("{user}@{host}"), ISSUER);
         Ok((Authenticator { key, uri }, hex))
+    }
+
+    /// The key `key` of `user` of the VPN at `host`, as unpadded base32
+    /// with any spaces, as an app takes it; refused when it is not base32.
+    pub fn of_key(user: &str, host: &str, key: &str) -> Result<Authenticator, String> {
+        let key: String = key.chars().filter(|c| !c.is_whitespace()).collect();
+        totp::hex_of(&key).map_err(|error| format!("that is no authenticator key: {error}"))?;
+        let uri = totp::uri(&key, &format!("{user}@{host}"), ISSUER);
+        Ok(Authenticator { key, uri })
     }
 }
 
@@ -174,7 +183,7 @@ impl Server {
 pub fn key_pin(pem: &str) -> Result<String, String> {
     let first = CertificateDer::pem_slice_iter(pem.as_bytes())
         .next()
-        .ok_or_else(|| "it holds no PEM certificate".to_owned())?
+        .ok_or_else(|| "it contains no PEM certificate".to_owned())?
         .map_err(|error| format!("its first certificate cannot be read: {error}"))?;
     let info = subject_public_key_info(first.as_ref())?;
     Ok(format!(
@@ -275,7 +284,7 @@ pub struct Facts {
 pub fn certificate_facts(pem: &str) -> Result<Facts, String> {
     let first = CertificateDer::pem_slice_iter(pem.as_bytes())
         .next()
-        .ok_or_else(|| "it holds no PEM certificate".to_owned())?
+        .ok_or_else(|| "it contains no PEM certificate".to_owned())?
         .map_err(|error| format!("its first certificate cannot be read: {error}"))?;
     let certificate = sequence(first.as_ref(), "the certificate")?;
     let signed = sequence(certificate.contents, "its signed part")?;
@@ -315,7 +324,7 @@ pub fn certificate_facts(pem: &str) -> Result<Facts, String> {
 pub fn certificate_serial(pem: &str) -> Result<String, String> {
     let first = CertificateDer::pem_slice_iter(pem.as_bytes())
         .next()
-        .ok_or_else(|| "it holds no PEM certificate".to_owned())?
+        .ok_or_else(|| "it contains no PEM certificate".to_owned())?
         .map_err(|error| format!("its first certificate cannot be read: {error}"))?;
     let certificate = sequence(first.as_ref(), "the certificate")?;
     let signed = sequence(certificate.contents, "its signed part")?;
@@ -596,7 +605,7 @@ JCUCh7WEA2exQJJhq8nysmDcE/6Cs1sc/ViBBc7kZeQzT1PvjUMqqTjuVyhNCVZm
     }
 
     #[test]
-    fn the_url_carries_the_camouflage_secret() {
+    fn the_url_includes_the_camouflage_secret() {
         let server = Server {
             address: "vpn.example.com:4443".to_owned(),
             camouflage: None,

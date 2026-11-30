@@ -17,11 +17,12 @@
 <div class="main">
 <header class="topbar">
 <div class="topbar-end">
-<button class="btn btn-ghost btn-icon" id="theme-toggle" type="button" aria-label="Switch the theme" title="Switch the theme"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ shell.sun }}"></path></svg></button>
+<button class="btn btn-ghost btn-icon" id="theme-toggle" type="button" aria-label="Switch the theme" data-tip="Switch the theme"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ shell.sun }}"></path></svg></button>
 </div>
 </header>
 <main class="content">
-{% block content %}{% endblock %}
+{% if let Some(read_only) = shell.read_only %}<div class="callout callout-warn read-only" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ shell.warning }}"></path></svg><span>{{ read_only }}</span></div>
+{% endif %}{% block content %}{% endblock %}
 </main>
 </div>
 </div>

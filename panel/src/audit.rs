@@ -1,7 +1,7 @@
 //! The audit log: one JSON line per sign-in, refusal and change, appended to
 //! audit.log in the panel's data directory and copied to standard output.
 //!
-//! A line is synced to disk before the request it records is answered, and a
+//! A line is synced to disk before the request it records gets its reply, and a
 //! line that cannot be written fails that request.
 
 use std::fs::File;
@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::outbox::{Event, Outbox};
 use crate::{clock, files};
 
 /// Whether an audited request was carried out.
@@ -21,41 +22,40 @@ pub enum Outcome {
 }
 
 /// One line of the audit log.
-#[derive(Debug, Serialize)]
-struct Entry<'a> {
-    /// RFC 3339 UTC.
-    time: String,
-    /// The admin who acted, or the name someone tried to sign in as.
-    actor: &'a str,
-    /// The address the request came from.
-    from: &'a str,
-    /// What was attempted, as `area.verb`.
-    action: &'a str,
-    result: Outcome,
-    /// What it applied to and how it went, in words.
-    detail: &'a str,
-}
-
-/// One line of the audit log as it is read back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
+    /// RFC 3339 UTC.
     pub time: String,
+    /// The admin who acted, or the name someone tried to sign in as.
     pub actor: String,
+    /// The address the request came from.
     pub from: String,
+    /// What was attempted, as `area.verb`.
     pub action: String,
     pub result: Outcome,
+    /// What it applied to and how it went, in words, on one or more lines.
     pub detail: String,
+    /// The server of a cluster that recorded it; left out of the line
+    /// outside a cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
-/// A page of the audit log, newest first, and the position to ask for the
+/// A page of the audit log, newest first, and the position to request the
 /// next older page with, if there is one.
 pub type Page = (Vec<Record>, Option<usize>);
 
-/// The open audit log.
+/// The open audit log. In a cluster each line names the server that
+/// recorded it, and a replica forwards its lines to the primary through its
+/// outbox, so the one log every server shares contains them all.
 pub struct Audit {
     file: File,
     path: PathBuf,
+    /// This server's name in a cluster.
+    server: Option<String>,
+    /// The outbox a replica's lines go to instead of the file.
+    outbox: Option<Outbox>,
 }
 
 impl Audit {
@@ -64,7 +64,61 @@ impl Audit {
         Ok(Audit {
             file: files::open_private_append(path)?,
             path: path.to_owned(),
+            server: None,
+            outbox: None,
         })
+    }
+
+    /// Names this server in every line from now on, as a member of a
+    /// cluster.
+    pub fn name_server(&mut self, name: &str) {
+        self.server = Some(name.to_owned());
+    }
+
+    /// Sends this server's lines to `outbox` from now on, as a replica does.
+    pub fn forward_to(&mut self, outbox: Outbox) {
+        self.outbox = Some(outbox);
+    }
+
+    /// Stops forwarding, as a replica promoted to primary does, and gives
+    /// the outbox back.
+    pub fn stop_forwarding(&mut self) -> Option<Outbox> {
+        self.outbox.take()
+    }
+
+    pub fn outbox(&self) -> Option<&Outbox> {
+        self.outbox.as_ref()
+    }
+
+    pub fn outbox_mut(&mut self) -> Option<&mut Outbox> {
+        self.outbox.as_mut()
+    }
+
+    /// Opens the file again, after the primary's copy replaced it.
+    pub fn reopen(&mut self) -> Result<(), String> {
+        self.file = files::open_private_append(&self.path)?;
+        Ok(())
+    }
+
+    /// The lines this server recorded that its primary has not taken yet,
+    /// oldest first.
+    fn waiting(&self) -> Vec<Record> {
+        match &self.outbox {
+            None => Vec::new(),
+            Some(outbox) => outbox
+                .pending()
+                .iter()
+                .filter_map(|entry| match &entry.event {
+                    Event::Audit { record } => Some(record.clone()),
+                    Event::SignedIn { .. }
+                    | Event::Mistake { .. }
+                    | Event::Sighting { .. }
+                    | Event::Ban { .. }
+                    | Event::Usage { .. }
+                    | Event::PortalPasskey { .. } => None,
+                })
+                .collect(),
+        }
     }
 
     /// Up to `count` lines and `budget` bytes of them, newest first, from
@@ -88,7 +142,7 @@ impl Audit {
             bytes += size;
             start -= 1;
         }
-        let records = lines[start..end]
+        let mut records = lines[start..end]
             .iter()
             .rev()
             .map(|line| {
@@ -96,10 +150,17 @@ impl Audit {
                     .map_err(|error| format!("an audit line could not be read: {error}"))
             })
             .collect::<Result<Vec<Record>, String>>()?;
+        if before.is_none() {
+            let mut newest = self.waiting();
+            newest.reverse();
+            newest.append(&mut records);
+            records = newest;
+        }
         Ok((records, (start > 0).then_some(start)))
     }
 
-    /// Appends one line, syncs it to disk and copies it to standard output.
+    /// Records one line: appended, synced to disk and copied to standard
+    /// output, or on a replica put in the outbox and copied.
     pub fn record(
         &mut self,
         now: u64,
@@ -109,24 +170,46 @@ impl Audit {
         result: Outcome,
         detail: &str,
     ) -> Result<(), String> {
-        let entry = Entry {
+        let record = Record {
             time: clock::rfc3339(now),
-            actor,
-            from,
-            action,
+            actor: actor.to_owned(),
+            from: from.to_owned(),
+            action: action.to_owned(),
             result,
-            detail,
+            detail: detail.to_owned(),
+            server: self.server.clone(),
         };
-        let line = serde_json::to_string(&entry)
-            .map_err(|error| format!("an audit line could not be encoded: {error}"))?;
+        match self.outbox.as_mut() {
+            Some(outbox) => {
+                outbox.add(Event::Audit {
+                    record: record.clone(),
+                })?;
+                copy_out(&encode(&record)?)
+            }
+            None => self.append(&record),
+        }
+    }
+
+    /// Appends `record`, a line this server recorded or one a replica
+    /// forwarded, syncs it to disk and copies it to standard output.
+    pub fn append(&mut self, record: &Record) -> Result<(), String> {
+        let line = encode(record)?;
         self.file
             .write_all(format!("{line}\n").as_bytes())
             .and_then(|()| self.file.sync_data())
             .map_err(|error| format!("the audit log could not be written: {error}"))?;
-        writeln!(std::io::stdout(), "audit: {line}").map_err(|error| {
-            format!("an audit line could not be copied to standard output: {error}")
-        })
+        copy_out(&line)
     }
+}
+
+fn encode(record: &Record) -> Result<String, String> {
+    serde_json::to_string(record)
+        .map_err(|error| format!("an audit line could not be encoded: {error}"))
+}
+
+fn copy_out(line: &str) -> Result<(), String> {
+    writeln!(std::io::stdout(), "audit: {line}")
+        .map_err(|error| format!("an audit line could not be copied to standard output: {error}"))
 }
 
 #[cfg(test)]

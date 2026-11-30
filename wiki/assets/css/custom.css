@@ -1,0 +1,6 @@
+/* A panel screenshot with a dark copy shows the copy that matches the
+   reader's theme; Hextra marks the dark theme with the dark class on html. */
+html.dark .light-theme-only,
+html:not(.dark) .dark-theme-only {
+  display: none;
+}

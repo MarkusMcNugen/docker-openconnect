@@ -1,5 +1,8 @@
 # Builds, tests and publishes the image for linux/amd64, linux/arm64 and
-# linux/arm/v7 to GitHub Container Registry and Docker Hub.
+# linux/arm/v7 to GitHub Container Registry and Docker Hub, twice: the default
+# image, and the image with single sign-on (OIDC=true) under the -oidc tags.
+# The second differs in ocserv's OIDC module and the OpenSSL libraries it
+# brings, so its smoke test runs the sections that reach them.
 #
 # Each platform is built once and pushed to GHCR by digest only, with an SBOM
 # and provenance attached; the tests then pull that digest, so the bytes tested
@@ -126,6 +129,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        variant: [default, oidc]
+        arch: [amd64, arm64, armv7]
         include:
           - arch: amd64
             platform: linux/amd64
@@ -139,6 +144,12 @@ jobs:
             platform: linux/arm/v7
             runner: ubuntu-24.04
             tests: emulated
+          - variant: default
+            oidc: "false"
+            sections: ""
+          - variant: oidc
+            oidc: "true"
+            sections: smoke_tunnel smoke_oidc
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -165,12 +176,14 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           pull: true
-          build-args: OCSERV_VERSION=${{ needs.plan.outputs.version }}
+          build-args: |
+            OCSERV_VERSION=${{ needs.plan.outputs.version }}
+            OIDC=${{ matrix.oidc }}
           outputs: type=image,name=${{ env.GHCR_IMAGE }},push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
           sbom: true
-          cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+          cache-from: type=gha,scope=${{ matrix.arch }}-${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}-${{ matrix.variant }}
       - name: Build for testing only
         if: env.PUBLISH != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -178,10 +191,12 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           pull: true
-          build-args: OCSERV_VERSION=${{ needs.plan.outputs.version }}
+          build-args: |
+            OCSERV_VERSION=${{ needs.plan.outputs.version }}
+            OIDC=${{ matrix.oidc }}
           load: true
           tags: openconnect:test
-          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-from: type=gha,scope=${{ matrix.arch }}-${{ matrix.variant }}
 
       - name: Select the image under test
         env:
@@ -208,6 +223,8 @@ jobs:
         if: matrix.tests == 'smoke'
         env:
           CONTAINER_ENGINE: docker
+          IMAGE_OIDC: ${{ matrix.oidc }}
+          TEST_SECTIONS: ${{ matrix.sections }}
         run: bash tests/run.sh smoke "$IMAGE"
       - name: Emulated checks
         if: matrix.tests == 'emulated'
@@ -226,7 +243,7 @@ jobs:
       - if: env.PUBLISH == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: digest-${{ matrix.arch }}
+          name: digest-${{ matrix.variant }}-${{ matrix.arch }}
           path: digests/*
           if-no-files-found: error
           retention-days: 1
@@ -242,8 +259,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: digests
-          pattern: digest-*
+          path: digests/default
+          pattern: digest-default-*
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: digests/oidc
+          pattern: digest-oidc-*
           merge-multiple: true
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -266,17 +288,36 @@ jobs:
             type=raw,value=${{ needs.plan.outputs.version }}
             type=raw,value=${{ needs.plan.outputs.minor }}
             type=sha,format=short
+      - id: meta_oidc
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: |
+            ${{ env.GHCR_IMAGE }}
+            ${{ env.DOCKERHUB_IMAGE }}
+          tags: |
+            type=raw,value=latest-oidc
+            type=raw,value=${{ needs.plan.outputs.version }}-oidc
+            type=raw,value=${{ needs.plan.outputs.minor }}-oidc
+            type=sha,format=short,suffix=-oidc
       - name: Tag the tested digests in GHCR and copy them to Docker Hub
-        working-directory: digests
+        env:
+          META_DEFAULT: ${{ steps.meta.outputs.json }}
+          META_OIDC: ${{ steps.meta_oidc.outputs.json }}
         run: |
-          count=$(find . -type f | wc -l)
-          [[ $count == 3 ]] || { echo "expected 3 platform digests, found $count"; exit 1; }
-          sources=()
-          for digest in *; do sources+=("$GHCR_IMAGE@sha256:$digest"); done
-          for image in "$GHCR_IMAGE" "$DOCKERHUB_IMAGE"; do
-            mapfile -t tags < <(jq -r --arg image "$image" '.tags[] | select(startswith($image + ":"))' <<<"$DOCKER_METADATA_OUTPUT_JSON")
-            args=()
-            for tag in "${tags[@]}"; do args+=(-t "$tag"); done
-            docker buildx imagetools create "${args[@]}" "${sources[@]}"
-            docker buildx imagetools inspect "$image:latest"
+          for variant in default oidc; do
+            case $variant in
+              default) meta=$META_DEFAULT ;;
+              oidc) meta=$META_OIDC ;;
+            esac
+            count=$(find "digests/$variant" -type f | wc -l)
+            [[ $count == 3 ]] || { echo "expected 3 $variant platform digests, found $count"; exit 1; }
+            sources=()
+            for digest in "digests/$variant"/*; do sources+=("$GHCR_IMAGE@sha256:${digest##*/}"); done
+            for image in "$GHCR_IMAGE" "$DOCKERHUB_IMAGE"; do
+              mapfile -t tags < <(jq -r --arg image "$image" '.tags[] | select(startswith($image + ":"))' <<<"$meta")
+              args=()
+              for tag in "${tags[@]}"; do args+=(-t "$tag"); done
+              docker buildx imagetools create "${args[@]}" "${sources[@]}"
+              docker buildx imagetools inspect "${tags[0]}"
+            done
           done

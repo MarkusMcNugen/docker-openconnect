@@ -80,8 +80,8 @@ pub fn check_key(key: &Key) -> Result<(), String> {
     Ok(())
 }
 
-/// The key MAXMIND_ACCOUNT_ID and MAXMIND_LICENSE_KEY give, which wins
-/// over the panel's; neither or both must be set.
+/// The key MAXMIND_ACCOUNT_ID and MAXMIND_LICENSE_KEY give, which overrides
+/// the panel's; neither or both must be set.
 pub fn environment_key<F>(get: &F) -> Result<Option<Key>, String>
 where
     F: Fn(&str) -> Option<OsString>,
@@ -122,7 +122,7 @@ pub fn saved_key(path: &Path) -> Result<Option<Key>, String> {
         (field("MAXMIND_ACCOUNT_ID"), field("MAXMIND_LICENSE_KEY"))
     else {
         return Err(format!(
-            "{} lacks MAXMIND_ACCOUNT_ID or MAXMIND_LICENSE_KEY",
+            "{} has no MAXMIND_ACCOUNT_ID or MAXMIND_LICENSE_KEY",
             path.display()
         ));
     };
@@ -201,7 +201,7 @@ pub fn mmdb_from_tar_gz(archive: &[u8], file: &str) -> Result<Vec<u8>, String> {
         }
         at = start + size.div_ceil(512) * 512;
     }
-    Err(format!("the download holds no {file}"))
+    Err(format!("the download contains no {file}"))
 }
 
 /// Checks that downloaded bytes are a country database that places a
@@ -246,7 +246,7 @@ pub fn download(key: &Key) -> Result<Vec<u8>, String> {
             return Err("MaxMind does not allow GeoLite2 downloads with this key".to_owned());
         }
         Err(ureq::Error::StatusCode(code)) => {
-            return Err(format!("MaxMind answered with status {code}"));
+            return Err(format!("MaxMind replied with status {code}"));
         }
         Err(error) => return Err(format!("MaxMind cannot be reached: {error}")),
     };
@@ -443,7 +443,7 @@ pub fn download_maxmind(key: &Key, locator: Locator) -> Result<Vec<u8>, String> 
             ));
         }
         Err(ureq::Error::StatusCode(code)) => {
-            return Err(format!("MaxMind answered with status {code}"));
+            return Err(format!("MaxMind replied with status {code}"));
         }
         Err(error) => return Err(format!("MaxMind cannot be reached: {error}")),
     };
@@ -614,7 +614,7 @@ pub fn download_lite(locator: Locator, (year, month): (u64, u64)) -> Result<Lite
         Ok(response) => response,
         Err(ureq::Error::StatusCode(404)) => return Ok(Lite::NotOut),
         Err(ureq::Error::StatusCode(code)) => {
-            return Err(format!("DB-IP answered with status {code}"));
+            return Err(format!("DB-IP replied with status {code}"));
         }
         Err(error) => return Err(format!("DB-IP cannot be reached: {error}")),
     };

@@ -1,6 +1,6 @@
 //! `ocpanel helper`, the root side of the panel. It owns the admin store,
 //! the audit log and every session; it creates helper.sock for the web
-//! process and answers only connections from the panel's own account; and it
+//! process and serves only connections from the panel's own account; and it
 //! starts the web process as that account, again whenever it exits.
 
 use std::fs::{self, Permissions};
@@ -24,28 +24,31 @@ use zeroize::Zeroizing;
 use crate::alerts::Alerts;
 use crate::audit::Audit;
 use crate::blocklist::Blocklist;
-use crate::config::Settings;
+use crate::cluster::Cluster;
+use crate::config::{FailoverSettings, Settings};
 use crate::events::{self, EventLog, Spool};
+use crate::failover::Kind;
 use crate::history::History;
-use crate::launch::{Launch, PortalLaunch};
+use crate::launch::{Launch, MetricsLaunch, PortalLaunch};
 use crate::occtl::Occtl;
 use crate::password::Hasher;
 use crate::protocol::{self, Request, Response, VpnSignIn};
+use crate::replication::Places;
 use crate::server_settings;
-use crate::service::{self, Bootstrap, Service, Vpn, VpnCheck};
+use crate::service::{self, Bootstrap, Failover, Membership, Service, Vpn, VpnCheck};
 use crate::sessions::Sessions;
 use crate::store::Store;
 use crate::vpnusers::Ocpasswd;
 use crate::{
-    alert_send, alerts, clientcerts, clock, countries, exposure, files, firewall, geoip, location,
-    passkey, sites,
+    alert_send, alerts, clientcerts, clock, countries, exposure, failover_run, files, firewall,
+    geoip, location, passkey, quota, sites,
 };
 
 /// The socket the web process talks to, in the runtime directory.
 pub const SOCKET_NAME: &str = "helper.sock";
 
-/// The socket ocserv's session script asks for VPN sign-in location checks
-/// on, in the runtime directory: root's alone, and it answers nothing else.
+/// The socket ocserv's session script requests VPN sign-in location checks
+/// on, in the runtime directory: root's alone, and it serves nothing else.
 pub const LOCATION_SOCKET_NAME: &str = "location.sock";
 
 /// The first wait before the web process is started again after it exits.
@@ -72,7 +75,7 @@ pub fn run() -> ExitCode {
 }
 
 /// The location checks' state at start: the environment, the owner's
-/// setting, what was learned, and the databases, read only while the checks
+/// setting, what was recorded, and the databases, read only while the checks
 /// are on. A database that cannot be read is reported, and the checks wait
 /// for the next download.
 fn location_setup(
@@ -230,6 +233,25 @@ fn serve() -> Result<(), String> {
              (shown only now; it must be replaced at the first sign-in)"
         ))?,
     }
+    let started = clock::now()?;
+    let failover = match &settings.failover {
+        Some(chosen) => Some(failover_setup(chosen, &settings, &config_dir, started)?),
+        None => None,
+    };
+    if let Some(failover) = &failover {
+        service::prepare_audit(&mut audit, failover)?;
+    }
+    let restored = settings.runtime_dir.join(crate::backup::RESTORED);
+    if let Some(record) = crate::backup::take_restored(&restored)? {
+        audit.record(
+            started,
+            &record.by,
+            "local",
+            "backup.restore.apply",
+            crate::audit::Outcome::Allowed,
+            &record.detail,
+        )?;
+    }
 
     let spool = Spool::new(events::spool_dir(|name: &str| std::env::var_os(name))?);
     let (wake, woken) = mpsc::channel();
@@ -246,7 +268,15 @@ fn serve() -> Result<(), String> {
     let locations = location_setup(&settings, &config_dir, location_wake)?;
     let listener = bind_socket(&settings.runtime_dir, account.uid, account.gid)?;
     let location_listener = bind_location_socket(&settings.runtime_dir)?;
-    let service = Arc::new(Mutex::new(Service::new(
+    let backup_places = crate::backup::Places {
+        config_dir: config_dir.clone(),
+    };
+    for left in crate::backup::clear_leftovers(&backup_places)? {
+        say(&format!(
+            "panel: removed {left}, which an interrupted backup or restore left behind"
+        ))?;
+    }
+    let mut service = Service::new(
         policy,
         store,
         audit,
@@ -314,14 +344,70 @@ fn serve() -> Result<(), String> {
             },
             alerts,
             passkeys: passkey::relying_party(
+                passkey::PANEL_NAME,
                 &settings.host,
                 settings.port,
                 Duration::from_secs(settings.second_factor_minutes * 60),
             )
             .and_then(|party| party.self_test().map(|()| party)),
+            portal_passkeys: match &settings.portal {
+                Some(portal) => passkey::relying_party(
+                    passkey::PORTAL_NAME,
+                    &settings.vpn_address.host,
+                    portal.port,
+                    Duration::from_secs(settings.second_factor_minutes * 60),
+                )
+                .and_then(|party| party.self_test().map(|()| party)),
+                None => Err(passkey::Unavailable::PortalOff),
+            },
             locations,
+            failover,
+            metrics_tokens: crate::metrics::Tokens::open(
+                &settings.data_dir.join("metrics-tokens.json"),
+            )?,
+            read_drops: countries::read_drop_counter,
+            other_ports: crate::config::other_ports(
+                &|name: &str| std::env::var_os(name),
+                settings.port,
+                settings.portal.as_ref().map(|portal| portal.port),
+                settings.failover.as_ref(),
+            )
+            .map_err(|error| error.to_string())?,
+            backups: service::Backups::new(
+                backup_places,
+                read_text(Path::new(HOST_NAME_FILE))?.trim().to_owned(),
+            ),
+            quotas: quota::Keeper::open(quota::Place {
+                limits: settings.data_dir.join(quota::FILE),
+                usage: settings.data_dir.join(quota::USAGE_FILE),
+                counted: settings.runtime_dir.join(quota::COUNTED_FILE),
+                refused: settings.runtime_dir.join(quota::REFUSED_FILE),
+                zone: quota::server_zone(time_zone()?.as_deref())?,
+            })?,
+            profiles: crate::profiles::Profiles::open(
+                &settings.data_dir.join(crate::profiles::FILE),
+            )?,
+            onboarding: service::Onboarding {
+                links: crate::onboarding::Links::open(
+                    &settings.data_dir.join(crate::onboarding::FILE),
+                )?,
+                portal: settings.portal.as_ref().map(|portal| {
+                    format!(
+                        "https://{}:{}",
+                        settings.vpn_address.host.authority(),
+                        portal.port
+                    )
+                }),
+                hello: settings.host.clone(),
+                send: crate::alert_send::send_mail,
+            },
         },
-    )));
+    );
+    service.add_untaken_usage()?;
+    let service = Arc::new(Mutex::new(service));
+    if let Some(chosen) = &settings.failover {
+        failover_run::start(&service, chosen)?;
+    }
     let sampled = Arc::clone(&service);
     let interval = Duration::from_secs(settings.sample_seconds);
     thread::Builder::new()
@@ -383,9 +469,54 @@ fn serve() -> Result<(), String> {
     )
 }
 
+/// This server's part in a cluster as FAILOVER_ENABLED and the rest choose
+/// it, with its place in the cluster it founded or joined, if any.
+fn failover_setup(
+    chosen: &FailoverSettings,
+    settings: &Settings,
+    config_dir: &Path,
+    now: u64,
+) -> Result<Failover, String> {
+    let member = match Cluster::open(&settings.data_dir)? {
+        Some(cluster) if cluster.state.kind == Kind::Witness => {
+            return Err(format!(
+                "{} contains a witness's failover state, which a VPN server cannot use",
+                cluster.dir().display()
+            ));
+        }
+        Some(cluster) => Some(Membership::new(cluster)?),
+        None => None,
+    };
+    Ok(Failover {
+        name: chosen.name.clone(),
+        port: chosen.port,
+        host: chosen.host.clone(),
+        data_dir: settings.data_dir.clone(),
+        places: Places {
+            config_dir: config_dir.to_owned(),
+            data_dir: settings.data_dir.clone(),
+            passwd_file: settings.passwd_file.clone(),
+            otp_file: settings.otp_file.clone(),
+        },
+        certificates: Box::new(crate::cluster::System),
+        started: now,
+        timings: chosen.timings,
+        member,
+    })
+}
+
 /// Creates the runtime directory, root:<account> 0750, and the socket in
 /// it, <account> 0600. Until the socket's owner and mode are set it is
 /// root's under the 077 umask, so nobody else can connect in between.
+/// TZ, the server's time zone; none when it is unset.
+fn time_zone() -> Result<Option<String>, String> {
+    match std::env::var("TZ") {
+        Ok(zone) => Ok(Some(zone)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(zone)) => Err(format!("TZ is not UTF-8: {zone:?}")),
+    }
+}
+
 fn bind_socket(runtime_dir: &Path, uid: Uid, gid: Gid) -> Result<UnixListener, String> {
     fs::create_dir_all(runtime_dir)
         .map_err(|error| format!("{}: {error}", runtime_dir.display()))?;
@@ -440,7 +571,7 @@ fn bind_location_socket(runtime_dir: &Path) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
-/// Answers the VPN sign-in location checks ocserv's session script asks
+/// Replies to the VPN sign-in location checks ocserv's session script requests
 /// for, one a connection.
 fn accept_location_checks(listener: &UnixListener, service: &Arc<Mutex<Service>>) {
     for connection in listener.incoming() {
@@ -461,8 +592,8 @@ fn accept_location_checks(listener: &UnixListener, service: &Arc<Mutex<Service>>
     }
 }
 
-/// Answers one location check. A peer that is not root, or whose request
-/// cannot be read, is disconnected without an answer, and the session
+/// Replies to one location check. A peer that is not root, or whose request
+/// cannot be read, is disconnected without a reply, and the session
 /// script lets its client in unchecked.
 fn check_location(mut stream: UnixStream, service: &Mutex<Service>) {
     match getsockopt(&stream, PeerCredentials) {
@@ -531,15 +662,15 @@ fn check_location(mut stream: UnixStream, service: &Mutex<Service>) {
         ),
         VpnCheck::Answered { unsaved: None } => {}
         VpnCheck::Undelivered { problem } => eprintln!(
-            "ocpanel helper: the answer to the location check of {}'s VPN sign-in did not reach \
-             the session script, which lets the client in unchecked: {problem}",
+            "ocpanel helper: the result of the location check of {}'s VPN sign-in did not reach \
+             the session script, so the client connects unchecked: {problem}",
             sign_in.user
         ),
     }
 }
 
-/// Answers requests on one connection until the peer closes it. A peer that
-/// is not the panel's account is disconnected without an answer.
+/// Replies to requests on one connection until the peer closes it. A peer
+/// that is not the panel's account is disconnected without a reply.
 fn serve_connection(mut stream: UnixStream, service: &Mutex<Service>, web_uid: Uid) {
     match getsockopt(&stream, PeerCredentials) {
         Ok(credentials) if credentials.uid() == web_uid.as_raw() => {}
@@ -579,8 +710,6 @@ fn serve_connection(mut stream: UnixStream, service: &Mutex<Service>, web_uid: U
     }
 }
 
-/// The Docker host's address, from the default route, as the panel admits
-/// it: the firewall blocklist never holds it.
 /// The certificates the Certificates page shows besides the VPN server's:
 /// the image's CA in CONFIG_DIR/certs, the panel's own, and the user
 /// portal's when it has one of its own.
@@ -608,6 +737,8 @@ fn certificate_files(settings: &Settings) -> Result<Vec<(String, PathBuf)>, Stri
     Ok(files)
 }
 
+/// The Docker host's address, from the default route, as the panel admits
+/// it: the firewall blocklist never contains it.
 fn docker_hosts() -> Result<Vec<IpAddr>, String> {
     let table = fs::read_to_string("/proc/net/route")
         .map_err(|error| format!("/proc/net/route: {error}"))?;
@@ -719,16 +850,7 @@ fn keep_geoip_current(service: &Mutex<Service>, woken: &Receiver<()>, config_dir
 }
 
 fn handle(service: &Mutex<Service>, request: Request) -> Response {
-    let now = match clock::now() {
-        Ok(now) => now,
-        Err(message) => return Response::Error { message },
-    };
-    match service.lock() {
-        Ok(mut service) => service.handle(request, now),
-        Err(poisoned) => Response::Error {
-            message: format!("the helper's state is unusable after a failure: {poisoned}"),
-        },
-    }
+    service::answer(service, request)
 }
 
 /// The file the image build writes the ocserv version into.
@@ -850,6 +972,7 @@ fn launch_message(settings: &Settings) -> Result<Launch, String> {
                 allowed: portal.networks.iter().map(ToString::to_string).collect(),
                 chain_pem: portal_chain,
                 key_pem: portal_key,
+                passkeys: matches!(settings.vpn_address.host, crate::config::Host::Name(_)),
             })
         }
     };
@@ -864,6 +987,10 @@ fn launch_message(settings: &Settings) -> Result<Launch, String> {
         instance: read_text(Path::new(HOST_NAME_FILE))?.trim().to_owned(),
         min_password_length: settings.min_password_length,
         portal,
+        metrics: settings.metrics.as_ref().map(|metrics| MetricsLaunch {
+            port: metrics.port,
+            allowed: metrics.networks.iter().map(ToString::to_string).collect(),
+        }),
     })
 }
 

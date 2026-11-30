@@ -39,12 +39,12 @@ Compression is off (`compression = false`). Compressing data before encrypting i
 
 ## Logins
 
-- Passwords are checked by ocserv's security module, a separate process that holds the password file and the server key; the processes handling client connections never see either.
+- Passwords are checked by ocserv's security module, a separate process, the only one with access to the password file and the server key; the processes handling client connections never see either.
 - Each wrong password adds `BAN_POINTS_WRONG_PASSWORD` to the client address's score, and an address over `MAX_BAN_SCORE` is banned for `BAN_TIME` seconds.
 - `MAX_SAME_CLIENTS` caps the sessions one account can have open, which limits what a stolen password is worth.
 - A one-time-password file adds a second factor to every login.
-- `AUTH_MODE` adds client certificates, alone or with the password. They must come from a client CA that signs nothing else, so neither the server's certificate nor the panel's can sign anyone in, and a revoked certificate is refused. ocserv does not read the password file for a certificate, so with the admin panel on, the session script refuses a certificate whose user is locked or removed. A key file the panel makes is handed out once and kept nowhere; a key from a signing request never leaves the user's device.
-- `CAMOUFLAGE_SECRET` makes the server answer like an empty web server unless the URL carries the secret, which hides it from scanners.
+- `AUTH_MODE` adds client certificates, alone or with the password. They must come from a client CA that signs nothing else, so neither the server's certificate nor the panel's can sign anyone in, and a revoked certificate is refused. ocserv does not read the password file for a certificate, so with the admin panel on, the session script refuses a certificate whose user is locked or removed. A key file the panel makes is issued once and kept nowhere; a key from a signing request never leaves the user's device.
+- `CAMOUFLAGE_SECRET` makes the server reply like an empty web server unless the URL contains the secret, which hides it from scanners.
 
 ## The processes
 
@@ -54,17 +54,17 @@ The container runs with a read-only root file system, only the capabilities in [
 
 ## The admin panel
 
-The panel is off unless `PANEL_ENABLED=true`, and when on it is split in two. A root helper holds every secret and makes every decision: admin passwords (Argon2), sessions, second factors, the VPN users' files, the firewall blocklist and the audit log. The web process that faces the network runs as its own unprivileged user with no capabilities, cannot gain privileges, and only forwards requests to the helper over a socket that only it can open. A bug in the code that parses web requests can therefore read no secret and change nothing the helper would refuse.
+The panel is off unless `PANEL_ENABLED=true`, and when on it is split in two. A root helper keeps every secret and makes every decision: admin passwords (Argon2), sessions, second factors, the VPN users' files, the firewall blocklist and the audit log. The web process that faces the network runs as its own unprivileged user with no capabilities, cannot gain privileges, and only forwards requests to the helper over a socket that only it can open. A bug in the code that parses web requests can therefore read no secret and change nothing the helper would refuse.
 
-Requests must name the panel's own host, so a site that points its own name at the panel (DNS rebinding) is refused. Forms are accepted only with the panel's own `Origin` and a same-origin `Sec-Fetch-Site`. The panel sends `Referrer-Policy: same-origin` rather than `no-referrer`, because under `no-referrer` browsers send `Origin: null` with every form, which the origin check would refuse. Every change also carries a per-session token. Session cookies use the `__Host-` prefix with `Secure`, `HttpOnly` and `SameSite=Strict`, and every response carries a strict content security policy, `X-Frame-Options: DENY` and `Cache-Control: no-store`.
+Requests must name the panel's own host, so a site that points its own name at the panel (DNS rebinding) is refused. Forms are accepted only with the panel's own `Origin` and a same-origin `Sec-Fetch-Site`. The panel sends `Referrer-Policy: same-origin` rather than `no-referrer`, because under `no-referrer` browsers send `Origin: null` with every form, which the origin check would refuse. Every change also includes a per-session token. Session cookies use the `__Host-` prefix with `Secure`, `HttpOnly` and `SameSite=Strict`, and every response sends a strict content security policy, `X-Frame-Options: DENY` and `Cache-Control: no-store`.
 
-Outside `PANEL_LAN_NETWORKS`, an admin signs in with a passkey or a code from an authenticator app as well as the password. Wrong passwords lock the account and the address for a while. The user portal for VPN users follows the same rules on its own port, with its own sessions and lockouts, so no portal session is ever an admin session.
+Outside `PANEL_LAN_NETWORKS`, an admin signs in with a passkey or a code from an authenticator app as well as the password. Wrong passwords lock the account and the address for a while. The user portal for VPN users follows the same rules on its own port, with its own sessions and lockouts, so no portal session is ever an admin session. A VPN user's portal passkey signs them in to the portal alone, never to the VPN, and its sign-in prompt is the same for every name typed, so the portal never tells whether a user exists or has a passkey.
 
-The panel's blocklist drops a blocked address at the firewall on every port. Behind a load balancer with `PROXY_PROTOCOL=true`, VPN connections reach the container from the balancer's address, so ocserv's session script also checks each connecting client's own address and refuses a blocked one, and refuses every client while the blocklist cannot be read. The panel and the portal do not read the PROXY protocol: reach them directly, never through a balancer, or every request carries the balancer's address and the checks above apply to it.
+The panel's blocklist drops a blocked address at the firewall on every port. Behind a load balancer with `PROXY_PROTOCOL=true`, VPN connections reach the container from the balancer's address, so ocserv's session script also checks each connecting client's own address and refuses a blocked one, and refuses every client while the blocklist cannot be read. The panel and the portal do not read the PROXY protocol: reach them directly, never through a balancer, or every request comes from the balancer's address and the checks above apply to it.
 
 ## The image
 
 - ocserv is compiled from the release tarball after its signature is checked against the maintainer's key, pinned by fingerprint in the `Dockerfile`. A tarball without a valid signature from that key stops the build. The patches in `patches/` are the only changes made to the source; [How The Image Stays Current](../how-the-image-stays-current/#patches) describes each one.
 - The binaries are built with stack protection, fortified string functions, full RELRO and position-independent code.
-- The runtime image carries only the libraries the binaries link against, the firewall tools, `certtool`, bash and tini. Compilers stay in the build stages.
+- The runtime image contains only the libraries the binaries link against, the firewall tools, `certtool`, bash and tini. Compilers stay in the build stages.
 - Every published image has an SBOM and build provenance attached in the registry.

@@ -1,6 +1,6 @@
 //! The panel's pages and the browser rules around them. Every request must
 //! name the panel's own host; every form must come from the panel's own
-//! pages; every response carries the security headers; and the session lives
+//! pages; every response includes the security headers; and the session lives
 //! in a __Host- cookie that only the helper can turn into an admin.
 
 use std::collections::BTreeMap;
@@ -29,12 +29,13 @@ use crate::kit::{Authenticator, Kit};
 use crate::location::{self, Kind as AccountKind};
 use crate::net::Network;
 use crate::occtl::{Ban, BanPoints, Session as VpnSession, Status};
-use crate::overrides::{self, Form as OverridesForm, Overrides, Owner};
+use crate::overrides::{self, Form as OverridesForm, Overrides, Owner, Section};
 use crate::portal::PortalScope;
 use crate::protocol::{
     AdminChange, AdminSummary, AlertsView, CertificateEntry, ChannelEntry, ChannelView,
-    ClientCertificate, CountryView, IssueHow, Located, LocationView, MailEntry, Place,
-    PortalRequest, PortalResponse, Request as Ask, Response as Answer, Site, SitesView, UserChange,
+    ClientCertificate, CountryView, DeviceView, IssueHow, LimitForm, LimitView, Located,
+    LocationView, MailEntry, PasskeyView, Place, PortalRequest, PortalResponse, Request as Ask,
+    Response as Answer, SettingsEffect, Site, SitesView, UsageView, UserChange,
 };
 use crate::server::Peer;
 use crate::server_settings::{Kind, SPECS, Setting, Source as ServerSource, Spec};
@@ -44,17 +45,25 @@ use crate::sites::End;
 use crate::store::{self, Role};
 use crate::{clock, icons, passkey, qr, units};
 
-/// The cookie that holds a session token.
+mod backups_page;
+mod failover_page;
+mod metrics_page;
+
+/// The cookie that contains a session token.
 pub const SESSION_COOKIE: &str = "__Host-ocpanel";
 
-/// The cookie that holds a sign-in waiting for its second factor.
+/// The cookie that contains a sign-in waiting for its second factor.
 pub const PENDING_COOKIE: &str = "__Host-ocpanel-pending";
 
-/// The cookie that holds a VPN user portal session token.
+/// The cookie that contains a VPN user portal session token.
 pub const PORTAL_COOKIE: &str = "__Host-ocportal";
 
-/// The cookie that holds a portal sign-in waiting for its code.
+/// The cookie that contains a portal sign-in waiting for its code.
 pub const PORTAL_PENDING_COOKIE: &str = "__Host-ocportal-pending";
+
+/// The cookie that contains a portal passkey sign-in's prompt, waiting for
+/// the browser's response.
+pub const PORTAL_PASSKEY_COOKIE: &str = "__Host-ocportal-passkey";
 
 /// The largest form body accepted, in bytes.
 const MAX_FORM: usize = 16 * 1024;
@@ -70,6 +79,9 @@ const PERMISSIONS_POLICY: &str =
 #[derive(Clone)]
 pub struct App {
     pub helper: Helper,
+    /// A second connection to the helper, for making a backup and checking a
+    /// restore, so other requests never wait behind them.
+    pub bulk: Helper,
     /// The host in URL authority form, without a port: the name pages show
     /// and refusals point to.
     pub host: String,
@@ -84,6 +96,9 @@ pub struct App {
     /// The container's host name, which the dashboard names the server by.
     pub instance: String,
     pub min_password_length: usize,
+    /// Whether the user portal's pages offer passkeys, which needs the portal
+    /// at a host name; false for the panel's pages.
+    pub portal_passkeys: bool,
 }
 
 pub fn router(app: App) -> Router {
@@ -111,6 +126,7 @@ pub fn router(app: App) -> Router {
         .route("/bans/countries", post(set_countries))
         .route("/bans/locations", post(set_locations))
         .route("/users/allow-place", post(allow_place))
+        .route("/users/refusals/clear", post(clear_refusals))
         .route("/vacation", post(set_vacation))
         .route("/bans/maxmind", post(set_maxmind_key))
         .route("/bans/maxmind/remove", post(remove_maxmind_key))
@@ -132,6 +148,19 @@ pub fn router(app: App) -> Router {
             "/settings",
             get(server_settings_page).post(save_server_settings),
         )
+        .route("/settings/{tab}", get(server_settings_tab))
+        .route("/settings/metrics/tokens", post(metrics_page::add_token))
+        .route(
+            "/settings/metrics/tokens/revoke",
+            post(metrics_page::revoke_token),
+        )
+        .route("/settings/backups/download", post(backups_page::download))
+        .route(
+            "/settings/backups/restore",
+            post(backups_page::restore).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/settings/backups/cancel", post(backups_page::cancel))
+        .route("/metrics", get(metrics_page::scrape))
         .route("/certificates", get(certificates_page))
         .route("/certificates/issue", post(issue_certificate))
         .route("/certificates/renew", post(renew_certificate))
@@ -148,10 +177,28 @@ pub fn router(app: App) -> Router {
             "/groups/{name}",
             get(group_settings_page).post(save_group_settings),
         )
+        .route("/groups/{name}/{tab}", get(group_settings_tab))
+        .route("/groups/{name}/sign-in", post(set_sign_in_group))
+        .route("/groups/{name}/limit", post(save_group_limit))
+        .route("/failover", get(failover_page::page))
+        .route("/failover/token", post(failover_page::make_token))
+        .route("/failover/token/cancel", post(failover_page::cancel_token))
+        .route("/failover/promote", post(failover_page::promote))
+        .route(
+            "/failover/members/remove",
+            post(failover_page::remove_member),
+        )
         .route(
             "/users/{name}/settings",
             get(user_settings_page).post(save_user_settings),
         )
+        .route("/users/{name}/settings/{tab}", get(user_settings_tab))
+        .route("/users/{name}/limit", post(save_user_limit))
+        .route("/users/{name}/devices/forget", post(forget_device))
+        .route("/users/{name}/passkeys/remove", post(remove_user_passkey))
+        .route("/users/{name}/email", post(save_user_email))
+        .route("/users/{name}/email/remove", post(remove_user_email))
+        .route("/users/kit/email", post(email_kit))
         .route("/api/history", get(history_json))
         .route("/logout", post(logout))
         .route("/assets/{name}", get(asset))
@@ -167,13 +214,21 @@ pub fn portal_router(app: App) -> Router {
     Router::new()
         .route("/", get(portal_home))
         .route("/login", get(portal_login_page).post(portal_login))
+        .route("/login/passkey/start", post(portal_passkey_begin))
+        .route("/login/passkey", post(portal_passkey_sign_in))
         .route("/code", get(portal_code_page).post(portal_code))
         .route("/key", post(portal_key_begin))
         .route("/key/confirm", post(portal_key_confirm))
         .route("/account", get(portal_account))
         .route("/account/password", post(portal_change_password))
         .route("/account/sessions/end", post(portal_end_session))
+        .route("/account/passkeys/start", post(portal_passkey_add_begin))
+        .route("/account/passkeys", post(portal_passkey_add))
+        .route("/account/passkeys/remove", post(portal_passkey_remove))
         .route("/logout", post(portal_logout))
+        .route("/setup/{token}", get(portal_setup_page))
+        .route("/setup", post(portal_setup_begin))
+        .route("/setup/password", post(portal_setup_password))
         .route("/assets/{name}", get(asset))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(MAX_FORM))
@@ -181,7 +236,50 @@ pub fn portal_router(app: App) -> Router {
         .with_state(app)
 }
 
-/// The links every page's head carries.
+/// The plain metrics port: the metrics alone, to the networks
+/// METRICS_NETWORKS lists, which the listener checks before it reads a byte.
+pub fn metrics_router(app: App) -> Router {
+    Router::new()
+        .route("/metrics", get(metrics_page::plain_scrape))
+        .fallback(not_found)
+        .layer(DefaultBodyLimit::max(MAX_FORM))
+        .layer(middleware::from_fn_with_state(app.clone(), metrics_guard))
+        .with_state(app)
+}
+
+/// Refuses a scrape of the plain metrics port that names a host other than
+/// the panel's or an address. A browser that another site's name, rebound
+/// to this server, points here names that site, so a page cannot read the
+/// metrics through a visitor inside the listed networks.
+async fn metrics_guard(State(app): State<App>, request: Request, next: Next) -> Response {
+    let mut response = match header_text(request.headers(), &header::HOST) {
+        Ok(Some(host)) if host_matches(host, &app.host) || names_address(host) => {
+            next.run(request).await
+        }
+        Ok(Some(_) | None) => plain(
+            StatusCode::MISDIRECTED_REQUEST,
+            &format!(
+                "The metrics port replies only at {} or an IP address.",
+                app.host
+            ),
+        ),
+        Err(error) => bad_request(&error),
+    };
+    secure(response.headers_mut(), false);
+    response
+}
+
+/// Whether a Host header names an IP address, with or without a port.
+fn names_address(host: &str) -> bool {
+    host.parse::<std::net::SocketAddr>().is_ok()
+        || host.parse::<std::net::Ipv4Addr>().is_ok()
+        || host
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .is_some_and(|inside| inside.parse::<std::net::Ipv6Addr>().is_ok())
+}
+
+/// The links every page's head includes.
 struct PageLinks {
     css: String,
     js: String,
@@ -349,6 +447,9 @@ struct SessionRow {
     initials: String,
     /// The group and session number under the user's name.
     detail: String,
+    /// How the session signed in, as "Through RADIUS"; empty when no
+    /// connect event named it.
+    method: String,
     client: String,
     vpn: Vec<String>,
     remote: String,
@@ -372,6 +473,18 @@ struct Shell {
     role: &'static str,
     sign_out: &'static str,
     sun: &'static str,
+    /// Why this server takes no changes now, as a sentence every page shows
+    /// above its content with the warning icon; none when it takes them.
+    read_only: Option<String>,
+    warning: &'static str,
+}
+
+impl Shell {
+    /// Whether this server accepts changes now. While it does not, the pages
+    /// leave out the controls it would refuse.
+    fn accepts_changes(&self) -> bool {
+        self.read_only.is_none()
+    }
 }
 
 struct NavGroup {
@@ -396,12 +509,20 @@ struct Who {
     must_change_password: bool,
     /// Whether passkeys can be added and used at the panel's address.
     passkeys: bool,
+    /// Why this server takes no changes now, as on a replica.
+    read_only: Option<String>,
 }
 
 impl Who {
     /// The page this admin must see before any other.
     fn landing(&self) -> &'static str {
         landing(self.must_change_password, self.scope)
+    }
+
+    /// Whether this server accepts the changes its admins make. A replica,
+    /// and a primary out of touch with its cluster, accept none.
+    fn accepts_changes(&self) -> bool {
+        self.read_only.is_none()
     }
 }
 
@@ -456,6 +577,7 @@ fn shell(app: &App, who: &Who, current: &str) -> Shell {
     let mut server = vec![item("Certificates", "/certificates", icons::CERTIFICATE)];
     if owner {
         server.insert(0, item("Settings", "/settings", icons::SLIDERS));
+        server.insert(1, item("Failover", "/failover", icons::HARD_DRIVES));
         nav.push(NavGroup {
             label: "Server",
             items: server,
@@ -482,6 +604,8 @@ fn shell(app: &App, who: &Who, current: &str) -> Shell {
         role: role_name(who.role),
         sign_out: icons::SIGN_OUT,
         sun: icons::SUN,
+        read_only: who.read_only.as_deref().map(sentence),
+        warning: icons::WARNING,
     }
 }
 
@@ -505,7 +629,7 @@ async fn dashboard(State(app): State<App>, headers: HeaderMap) -> Response {
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
-                "the helper answered a status request with {other:?}"
+                "the helper replied to a status request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -522,7 +646,7 @@ async fn dashboard(State(app): State<App>, headers: HeaderMap) -> Response {
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
-                "the helper answered an event list request with {other:?}"
+                "the helper replied to an event list request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -593,8 +717,8 @@ fn stats(server: &Status, now: u64) -> Vec<Stat> {
         ],
         Status::Offline => vec![Stat {
             label: "VPN server",
-            value: "Not answering".to_owned(),
-            note: "occtl cannot reach ocserv; the container log says why".to_owned(),
+            value: "Not responding".to_owned(),
+            note: "occtl cannot reach the VPN server; see the container log".to_owned(),
             icon: icons::POWER,
             tone: "stat-ic stat-ic-bad",
         }],
@@ -622,7 +746,7 @@ async fn sessions_page(
     let notice = query
         .ended
         .is_some()
-        .then(|| Notice::done("The session has ended. The user must sign in again to reconnect."));
+        .then(|| Notice::done("Ended the session."));
     sessions_view(&app, &who, notice).await
 }
 
@@ -640,7 +764,7 @@ async fn sessions_view(app: &App, who: &Who, notice: Option<Notice>) -> Response
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
-                "the helper answered a session list request with {other:?}"
+                "the helper replied to a session list request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -704,6 +828,10 @@ fn session_row(vpn: &VpnSession, now: u64, places: &Places, assets: &Assets) -> 
             Some(group) => format!("Group {group}, session {}", vpn.id),
             None => format!("Session {}", vpn.id),
         },
+        method: match vpn.method.as_deref().and_then(method_label) {
+            Some(label) => label.to_owned(),
+            None => String::new(),
+        },
         client: reported(&vpn.user_agent),
         vpn: [&vpn.vpn_ipv4, &vpn.vpn_ipv6]
             .into_iter()
@@ -755,7 +883,7 @@ async fn end_vpn_session(
             sessions_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
-            "the helper answered a request to end a session with {other:?}"
+            "the helper replied to a request to end a session with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -772,6 +900,8 @@ struct UsersPage {
     rows: Vec<UserRow>,
     /// Whether the VPN asks every user for a code after the password.
     codes: bool,
+    /// Whether a RADIUS server checks the passwords instead of the file.
+    radius: bool,
     can_operate: bool,
     csrf: String,
     /// The shortest password an admin may type for a VPN user.
@@ -784,16 +914,69 @@ struct UsersPage {
     locations_on: bool,
     vacation_from: String,
     vacation_to: String,
+    /// Whether a data allowance or last day applies to any user, which
+    /// shows the Data column.
+    quotas: bool,
+    /// Whether a setup link can be emailed, which adding a user and a new
+    /// password offer.
+    setup_links: bool,
+}
+
+#[derive(Deserialize)]
+struct ClearForm {
+    csrf: String,
+    /// The refusal's event number; none to clear every one.
+    #[serde(default)]
+    number: Option<u64>,
+}
+
+/// Clears one refused sign-in from the VPN users page, or every one.
+async fn clear_refusals(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<ClearForm>,
+) -> Response {
+    let who = match signed_in(&app, &headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let done = match form.number {
+        Some(_) => "/users?done=cleared",
+        None => "/users?done=cleared-all",
+    };
+    let answer = app
+        .helper
+        .call(Ask::ClearRefusals {
+            session: who.session.clone(),
+            csrf: form.csrf,
+            number: form.number,
+        })
+        .await;
+    match answer {
+        Ok(Answer::Done) => see_other(done, &[]),
+        Ok(Answer::Denied) => see_other("/login", &[]),
+        Ok(Answer::Invalid { message }) => {
+            users_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to clearing refusals with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
 }
 
 /// A sign-in the location checks refused, as the VPN users page lists it.
 struct RefusedRow {
+    /// Its event number, which clearing it names.
+    number: u64,
     user: String,
     from: String,
     /// The country of the address.
     place: Option<RowPlace>,
-    /// What it scored and why.
-    why: String,
+    /// What it scored, and why, each reason on its own line.
+    score: ScoreBadge,
+    reasons: Vec<String>,
     /// When, as an RFC 3339 UTC timestamp and as the page shows it before
     /// its script turns it to local time.
     stamp: String,
@@ -830,6 +1013,12 @@ struct KitPage {
     password: Option<String>,
     key: Option<EnrollKey>,
     setup: Setup,
+    notice: Option<Notice>,
+    csrf: String,
+    /// While the kit may be emailed, the user's addresses, their email first.
+    mail_to: Option<Vec<String>>,
+    /// The authenticator key as the Email the kit form sends it back.
+    raw_key: Option<String>,
 }
 
 /// How to set up a client, as the onboarding kit and the portal give it.
@@ -910,25 +1099,33 @@ fn kit_icons() -> KitIcons {
     }
 }
 
-/// The onboarding kit, shown once in answer to the change that made it.
-fn kit_view(app: &App, who: &Who, kit: &Kit) -> Response {
+/// The onboarding kit, shown once after the change that made it, and
+/// again after emailing it, with `notice`. `mail_to` is some while the kit
+/// may be emailed.
+fn kit_view(
+    app: &App,
+    who: &Who,
+    kit: &Kit,
+    mail_to: Option<Vec<String>>,
+    notice: Option<Notice>,
+) -> Response {
     let key = match kit.authenticator.as_ref().map(enroll_key).transpose() {
         Ok(key) => key,
         Err(error) => return failure(&error),
     };
     let warning = match (kit.password.is_some(), key.is_some()) {
         (true, true) => {
-            "The password and the authenticator key are shown on this page once. The panel \
-             does not keep them, so print the page or copy them now. To replace them later, \
-             set a new password or reset the authenticator."
+            "The password and authenticator key are shown only on this page. Print the page or \
+             copy them now. To replace them later, set a new password or reset the \
+             authenticator."
         }
         (true, false) => {
-            "The password is shown on this page once. The panel does not keep it, so print \
-             the page or copy it now. To replace it later, set a new password."
+            "The password is shown only on this page. Print the page or copy it now. To \
+             replace it later, set a new password."
         }
         (false, true | false) => {
-            "The authenticator key is shown on this page once. The panel does not keep it, so \
-             print the page or scan it now. To replace it later, reset the authenticator."
+            "The authenticator key is shown only on this page. Print the page or scan it now. \
+             To replace it later, reset the authenticator."
         }
     };
     let (groups_label, groups) = groups_of(kit);
@@ -946,7 +1143,80 @@ fn kit_view(app: &App, who: &Who, kit: &Kit) -> Response {
         password: kit.password.clone(),
         key,
         setup: setup_of(kit, "the"),
+        notice,
+        csrf: who.csrf.clone(),
+        mail_to,
+        raw_key: kit
+            .authenticator
+            .as_ref()
+            .map(|authenticator| authenticator.key.clone()),
     })
+}
+
+#[derive(Deserialize)]
+struct KitEmailForm {
+    csrf: String,
+    name: String,
+    email: String,
+    /// The password and key the kit's page contains, sent back to rebuild it.
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
+    /// The tick boxes, present when ticked.
+    #[serde(default)]
+    with_password: Option<String>,
+    #[serde(default)]
+    with_key: Option<String>,
+}
+
+/// Emails a VPN user's onboarding kit from its page, and shows the page
+/// again with what became of it.
+async fn email_kit(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<KitEmailForm>,
+) -> Response {
+    let who = match signed_in(&app, &headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let answer = app
+        .helper
+        .call(Ask::EmailKit {
+            session: who.session.clone(),
+            csrf: form.csrf,
+            name: form.name,
+            email: form.email,
+            password: form.password.filter(|password| !password.is_empty()),
+            key: form.key.filter(|key| !key.is_empty()),
+            with_password: form.with_password.is_some(),
+            with_key: form.with_key.is_some(),
+        })
+        .await;
+    match answer {
+        Ok(Answer::Kit {
+            kit,
+            mail_to,
+            mailed,
+        }) => {
+            let notice = match mailed {
+                Some(Ok(address)) => Some(Notice::done(&format!("Emailed the kit to {address}."))),
+                Some(Err(message)) => Some(Notice::refused(sentence(&message))),
+                None => None,
+            };
+            kit_view(&app, &who, &kit, mail_to, notice)
+        }
+        Ok(Answer::Denied) => see_other("/login", &[]),
+        Ok(Answer::Invalid { message }) => {
+            users_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to a kit's email with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
 }
 
 /// The label and the text of a kit's groups.
@@ -968,8 +1238,41 @@ struct UserRow {
     locked: bool,
     otp: bool,
     sessions: String,
+    /// How the user's sessions signed in, as "With a password and through
+    /// RADIUS"; empty when no connect event named it.
+    methods: String,
     /// The last day of the user's vacation, while it lasts.
     vacation: Option<String>,
+    /// What the data allowances and last day make of the user; none when
+    /// neither applies.
+    usage: Option<UsageView>,
+    /// The user's addresses, their email first, which the setup link form
+    /// offers.
+    emails: Vec<String>,
+    /// When the user's setup link stops working, while one does.
+    setup_until: Option<String>,
+}
+
+/// What the helper lists for the VPN users page.
+struct Listed {
+    users: Vec<crate::vpnusers::VpnUser>,
+    codes: bool,
+    radius: bool,
+    refused: Vec<crate::protocol::RefusedSignIn>,
+    places: Places,
+    locations_on: bool,
+    vacations: Vec<(String, u64)>,
+    usage: BTreeMap<String, UsageView>,
+    setup_links: bool,
+    emails: BTreeMap<String, Vec<String>>,
+    links: BTreeMap<String, u64>,
+}
+
+impl UserRow {
+    /// Whether the user's last day has passed.
+    fn expired(&self) -> bool {
+        self.usage.as_ref().is_some_and(|usage| usage.expired)
+    }
 }
 
 #[derive(Deserialize)]
@@ -991,19 +1294,19 @@ async fn users_page(
         return see_other(who.landing(), &[]);
     }
     let notice = match query.done.as_deref() {
-        Some("lock") => Some(Notice::done(
-            "Locked the user. Their sessions have ended, and they cannot sign in until unlocked.",
-        )),
+        Some("lock") => Some(Notice::done("Locked the user and ended their sessions.")),
         Some("unlock") => Some(Notice::done("Unlocked the user.")),
+        Some("usage") => Some(Notice::done("Reset the user's counted data.")),
+        Some("block") => Some(Notice::done("Blocked the address and cleared the refusal.")),
+        Some("cleared") => Some(Notice::done("Cleared the refusal.")),
+        Some("cleared-all") => Some(Notice::done("Cleared every refusal.")),
         Some("groups") => Some(Notice::done(
-            "Changed the user's groups. ocserv uses them from the user's next connection.",
+            "Changed the groups. Applies from the next connection.",
         )),
-        Some("remove") => Some(Notice::done("Removed the user. Their sessions have ended.")),
-        Some("allowed") => Some(Notice::done(
-            "Allowed the place. The user's next sign-in from there goes through, unless a \
-             session of theirs is still open far away.",
-        )),
+        Some("remove") => Some(Notice::done("Removed the user and ended their sessions.")),
+        Some("allowed") => Some(Notice::done("Allowed the place and cleared the refusal.")),
         Some("vacation") => Some(Notice::done("Saved the vacation.")),
+        Some("link") => Some(Notice::done("Emailed the setup link.")),
         Some(_) | None => None,
     };
     users_view(&app, &who, notice).await
@@ -1071,7 +1374,7 @@ async fn set_vacation(
             }
         }
         Ok(other) => failure(&format!(
-            "the helper answered a vacation change with {other:?}"
+            "the helper replied to a vacation change with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -1112,7 +1415,7 @@ async fn allow_place(
             users_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
-            "the helper answered Allow this place with {other:?}"
+            "the helper replied to Allow this place with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -1127,26 +1430,48 @@ async fn users_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
             session: who.session.clone(),
         })
         .await;
-    let (users, codes, refused, places, locations_on, vacations) = match listed {
+    let Listed {
+        users,
+        codes,
+        radius,
+        refused,
+        places,
+        locations_on,
+        vacations,
+        mut usage,
+        setup_links,
+        mut emails,
+        links,
+    } = match listed {
         Ok(Answer::VpnUsers {
             users,
             codes,
+            radius,
             refused,
             places,
             locations_on,
             vacations,
-        }) => (
+            usage,
+            setup_links,
+            emails,
+            links,
+        }) => Listed {
             users,
             codes,
+            radius,
             refused,
-            Places::of(places),
+            places: Places::of(places),
             locations_on,
             vacations,
-        ),
+            usage,
+            setup_links,
+            emails,
+            links,
+        },
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
-                "the helper answered a user list request with {other:?}"
+                "the helper replied to a user list request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -1162,7 +1487,7 @@ async fn users_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
-                "the helper answered a session list request with {other:?}"
+                "the helper replied to a session list request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -1170,7 +1495,10 @@ async fn users_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
     let rows: Vec<UserRow> = users
         .iter()
         .map(|user| {
-            let count = sessions.iter().filter(|vpn| vpn.user == user.name).count();
+            let theirs: Vec<&VpnSession> = sessions
+                .iter()
+                .filter(|vpn| vpn.user == user.name)
+                .collect();
             UserRow {
                 name: user.name.clone(),
                 initials: user.name.chars().take(2).collect::<String>().to_uppercase(),
@@ -1182,18 +1510,25 @@ async fn users_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
                 group_list: user.groups.join(", "),
                 locked: user.locked,
                 otp: user.otp,
-                sessions: match count {
+                sessions: match theirs.len() {
                     0 => "Not connected".to_owned(),
                     1 => "1 session".to_owned(),
                     count => format!("{count} sessions"),
                 },
+                methods: method_labels(theirs.iter().filter_map(|vpn| vpn.method.as_deref())),
                 vacation: vacations
                     .iter()
                     .find(|(name, _until)| *name == user.name)
                     .map(|(_name, until)| vacation_last_day(*until)),
+                usage: usage.remove(&user.name),
+                emails: emails.remove(&user.name).into_iter().flatten().collect(),
+                setup_until: links
+                    .get(&user.name)
+                    .map(|until| crate::onboarding::until(*until)),
             }
         })
         .collect();
+    let quotas = rows.iter().any(|row| row.usage.is_some());
     let (vacation_from, vacation_to) = match clock::now() {
         Ok(now) => vacation_range(now),
         Err(error) => return failure(&error),
@@ -1220,7 +1555,8 @@ async fn users_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
         notice,
         rows,
         codes,
-        can_operate: !matches!(who.role, Role::Viewer),
+        radius,
+        can_operate: !matches!(who.role, Role::Viewer) && who.accepts_changes(),
         csrf: who.csrf.clone(),
         min_length: app.min_password_length,
         refused: refused
@@ -1229,11 +1565,9 @@ async fn users_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
                 let stamp = clock::rfc3339(sign_in.time);
                 RefusedRow {
                     place: places.of_address(&sign_in.from, &app.assets),
-                    why: capitalized(&format!(
-                        "scored {} of 100: {}",
-                        sign_in.score,
-                        sign_in.reasons.join("; ")
-                    )),
+                    number: sign_in.number,
+                    score: score_badge(sign_in.score),
+                    reasons: reason_lines(&sign_in.reasons),
                     text: stamp.replace('T', " ").replace('Z', ""),
                     stamp,
                     known: sign_in.known,
@@ -1246,6 +1580,8 @@ async fn users_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
         locations_on,
         vacation_from,
         vacation_to,
+        quotas,
+        setup_links,
     })
 }
 
@@ -1256,11 +1592,14 @@ struct UserForm {
     name: String,
     #[serde(default)]
     groups: String,
-    /// `generate` for a generated password, `type` for the typed one.
+    /// `generate` for a generated password, `type` for the typed one, and
+    /// `link` for a setup link emailed to `email`.
     #[serde(default)]
     password_choice: String,
     #[serde(default)]
     password: String,
+    #[serde(default)]
+    email: String,
 }
 
 /// The password a user form asks for: none to generate one. A typed
@@ -1295,7 +1634,16 @@ async fn change_vpn_user(
         groups,
         password_choice,
         password,
+        email,
     } = form;
+    if password_choice == "link" {
+        let groups = match change.as_str() {
+            "add" => Some(groups),
+            "password" => None,
+            other => return bad_request(&format!("'{other}' takes no setup link")),
+        };
+        return email_setup_link(&app, &who, csrf, name, groups, email).await;
+    }
     let password = match change.as_str() {
         "add" | "password" => match form_password(&password_choice, password) {
             Ok(password) => password,
@@ -1320,6 +1668,7 @@ async fn change_vpn_user(
         "lock" => (UserChange::Lock { name }, "/users?done=lock"),
         "unlock" => (UserChange::Unlock { name }, "/users?done=unlock"),
         "remove" => (UserChange::Remove { name }, "/users?done=remove"),
+        "reset_usage" => (UserChange::ResetUsage { name }, "/users?done=usage"),
         other => return bad_request(&format!("'{other}' is not a change to a user")),
     };
     let answer = app
@@ -1332,13 +1681,46 @@ async fn change_vpn_user(
         .await;
     match answer {
         Ok(Answer::Done) => see_other(done, &[]),
-        Ok(Answer::Kit { kit }) => kit_view(&app, &who, &kit),
+        Ok(Answer::Kit { kit, mail_to, .. }) => kit_view(&app, &who, &kit, mail_to, None),
         Ok(Answer::Denied) => see_other("/login", &[]),
         Ok(Answer::Invalid { message }) => {
             users_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
-            "the helper answered a change to a user with {other:?}"
+            "the helper replied to a change to a user with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+/// Emails a VPN user a setup link, one added now in `groups` or else an
+/// existing one, and goes back to the VPN users page with what happened.
+async fn email_setup_link(
+    app: &App,
+    who: &Who,
+    csrf: String,
+    name: String,
+    groups: Option<String>,
+    email: String,
+) -> Response {
+    let answer = app
+        .helper
+        .call(Ask::EmailSetupLink {
+            session: who.session.clone(),
+            csrf,
+            name,
+            groups,
+            email,
+        })
+        .await;
+    match answer {
+        Ok(Answer::SetupLinkSent { .. }) => see_other("/users?done=link", &[]),
+        Ok(Answer::Denied) => see_other("/login", &[]),
+        Ok(Answer::Invalid { message }) => {
+            users_view(app, who, Some(Notice::refused(sentence(&message)))).await
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to a setup link with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -1356,7 +1738,12 @@ struct BansPage {
     notice: Option<Notice>,
     banned: Vec<BanRow>,
     points: Vec<PointsRow>,
+    /// Whether this admin can lift ocserv's own bans, which belong to this
+    /// server alone.
     can_operate: bool,
+    /// Whether this admin can change the firewall blocklist. The servers of a
+    /// cluster share it, and only the one that accepts changes can change it.
+    can_block: bool,
     csrf: String,
     ban_icon: &'static str,
     points_icon: &'static str,
@@ -1421,7 +1808,10 @@ fn database_card(view: &CountryView, who: &Who, now: u64) -> DatabaseCard {
         from_env: view.maxmind_from_env,
         busy: view.maxmind_busy,
         last,
-        can_change: matches!(who.role, Role::Owner) && !view.maxmind_from_env && !view.maxmind_busy,
+        can_change: matches!(who.role, Role::Owner)
+            && who.accepts_changes()
+            && !view.maxmind_from_env
+            && !view.maxmind_busy,
         icon: icons::GLOBE_HEMISPHERE_WEST,
     }
 }
@@ -1489,10 +1879,10 @@ fn date_of(seconds: u64) -> String {
 /// The Location checks card for `view`, as `who` may use it at `now`.
 fn locations_card(view: &LocationView, who: &Who, now: u64) -> LocationsCard {
     let data = if !view.on {
-        "While the checks are off, no city or network data is downloaded or read. Turning them \
-         on downloads DB-IP City Lite and ASN Lite, about 65 MB, which take about 140 MB in \
-         /config/geoip and in the helper's memory; while a MaxMind key is set, MaxMind \
-         GeoLite2 City and ASN instead."
+        "While the checks are off, no city or network data is downloaded. Turning them on \
+         downloads DB-IP City Lite and ASN Lite, about 65 MB. They use about 140 MB in \
+         /config/geoip and in the helper's memory. With a MaxMind key, MaxMind GeoLite2 City \
+         and ASN are used instead."
             .to_owned()
     } else {
         match (&view.city, &view.networks) {
@@ -1504,13 +1894,13 @@ fn locations_card(view: &LocationView, who: &Who, now: u64) -> LocationsCard {
                 date_of(networks.built)
             ),
             (Some(city), None) => format!(
-                "Places come from {}, built {}. No network data is read yet, so a new network \
-                 does not count.",
+                "Places come from {}, built {}. No network data is loaded yet, so new networks \
+                 do not count.",
                 edition_name(&city.kind),
                 date_of(city.built)
             ),
-            (None, _networks) => "Until the city and network data are read, sign-ins go through \
-                                  unchecked; the panel downloads and reads them in the \
+            (None, _networks) => "Until the city and network data are loaded, sign-ins go \
+                                  through unchecked. The panel downloads them in the \
                                   background."
                 .to_owned(),
         }
@@ -1528,9 +1918,9 @@ fn locations_card(view: &LocationView, who: &Who, now: u64) -> LocationsCard {
         Some((when, outcome)) if view.on => {
             let ago = span(now.saturating_sub(*when));
             Some(match outcome {
-                Ok(installed) if installed.is_empty() => Notice::done(&format!(
-                    "Looked for newer data {ago} ago: the copies in use are the newest."
-                )),
+                Ok(installed) if installed.is_empty() => {
+                    Notice::done(&format!("Checked {ago} ago: the data is up to date."))
+                }
                 Ok(installed) => Notice::done(&format!(
                     "Downloaded {} {ago} ago.",
                     installed.join(" and ")
@@ -1548,7 +1938,7 @@ fn locations_card(view: &LocationView, who: &Who, now: u64) -> LocationsCard {
         refresh_hours: view.refresh_hours,
         on_locked: view.on_from_env,
         refresh_locked: view.refresh_from_env,
-        can_change: matches!(who.role, Role::Owner),
+        can_change: matches!(who.role, Role::Owner) && who.accepts_changes(),
         data,
         credit,
         last,
@@ -1569,7 +1959,7 @@ struct CountriesCard {
     rule_locked: bool,
     list_locked: bool,
     /// Whether this admin may change the rules here: an owner, while the
-    /// firewall carries them and the country database could be read.
+    /// firewall can apply them and the country database could be read.
     can_change: bool,
     /// What keeps the rules from working or from being changed here.
     problem: Option<String>,
@@ -1661,21 +2051,15 @@ async fn bans_page(
     }
     let notice = query.done.map(|done| {
         Notice::done(match done {
-            5 => "Saved the country rules. The firewall applies them to new connections.",
-            6 => {
-                "Downloading MaxMind GeoLite2 with the key, which is kept once MaxMind accepts it. \
-                 Reload this page in a minute to see how the download ended."
-            }
-            7 => "Removed the MaxMind key and its GeoLite2 copy. Countries come from DB-IP Lite again.",
-            8 => {
-                "Saved the location checks. While they are on, the panel downloads the city and \
-                 network data they lack, which can take a few minutes."
-            }
-            9 => "The location checks are off. No city or network data is read.",
-            2 => "Blocked. The firewall now drops everything from it on every port.",
-            3 => "Lifted the block. The firewall admits it again.",
-            4 => "The block stays until it is lifted.",
-            _ => "Lifted the ban and cleared the address's points. It can connect again.",
+            5 => "Saved the country rules. Applies to new connections.",
+            6 => "Downloading GeoLite2. Reload in a minute to see the result.",
+            7 => "Removed the MaxMind key. Countries come from DB-IP Lite again.",
+            8 => "Saved the location checks. They apply once their data downloads.",
+            9 => "Turned the location checks off.",
+            2 => "Blocked the address.",
+            3 => "Lifted the block.",
+            4 => "Kept the block until it is lifted.",
+            _ => "Lifted the ban and cleared its points.",
         })
     });
     bans_view(&app, &who, notice).await
@@ -1707,7 +2091,7 @@ async fn bans_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
-                "the helper answered a ban list request with {other:?}"
+                "the helper replied to a ban list request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -1725,6 +2109,7 @@ async fn bans_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
         points: points_rows(&points, &banned, &policy),
         banned: ban_rows(banned),
         can_operate: !matches!(who.role, Role::Viewer),
+        can_block: !matches!(who.role, Role::Viewer) && who.accepts_changes(),
         csrf: who.csrf.clone(),
         ban_icon: icons::PROHIBIT,
         points_icon: icons::WARNING,
@@ -1798,15 +2183,14 @@ fn countries_card(view: CountryView, who: &Who, assets: &Assets) -> CountriesCar
         Err(problem) => (
             "",
             Some(format!(
-                "No country database could be read, so countries cannot be named or chosen \
-                 here: {problem}."
+                "No country database could be read: {problem}. Countries cannot be shown or \
+                 chosen here."
             )),
         ),
     };
     if problem.is_none() && !view.enforceable {
         problem = Some(
-            "This firewall is legacy iptables, which cannot carry country rules, so they are \
-             off."
+            "This firewall is legacy iptables. It cannot apply country rules, so they are off."
                 .to_owned(),
         );
     }
@@ -1878,6 +2262,7 @@ fn countries_card(view: CountryView, who: &Who, assets: &Assets) -> CountriesCar
     };
     CountriesCard {
         can_change: matches!(who.role, Role::Owner)
+            && who.accepts_changes()
             && view.enforceable
             && view.database.is_ok()
             && !(view.rule_from_env && view.list_from_env),
@@ -1909,8 +2294,8 @@ fn auto_block_policy(auto: AutoBlock) -> String {
         return "Addresses are blocked only by hand: PANEL_BLOCK_AFTER_BANS is 0.".to_owned();
     }
     format!(
-        "An address ocserv bans {} times within {} is blocked at the firewall for {}, on every \
-         port: the VPN, this panel and the user portal.",
+        "An address the VPN server bans {} times within {} is blocked at the firewall for {}, \
+         on every port: the VPN, this panel and the user portal.",
         auto.bans,
         span(auto.window),
         span(auto.duration),
@@ -1923,6 +2308,13 @@ struct BlockForm {
     network: String,
     /// Hours, or "lifted" for a block that stays until it is lifted.
     duration: String,
+    /// "users" when the form is a refused sign-in's on the VPN users page,
+    /// which the block returns to.
+    #[serde(default)]
+    back: String,
+    /// The refused sign-in the block handles, which it clears.
+    #[serde(default)]
+    refusal: Option<u64>,
 }
 
 async fn block(
@@ -1949,9 +2341,14 @@ async fn block(
             csrf: form.csrf,
             network: form.network,
             hours,
+            refusal: form.refusal,
         })
         .await;
-    block_answer(&app, &who, answer, "/bans?done=2").await
+    let done = match form.back.as_str() {
+        "users" => "/users?done=block",
+        _bans => "/bans?done=2",
+    };
+    block_answer(&app, &who, answer, done).await
 }
 
 #[derive(Deserialize)]
@@ -2009,7 +2406,7 @@ struct MaxmindKeyForm {
     license: String,
 }
 
-/// Hands a MaxMind key to the helper, which downloads GeoLite2 with it and
+/// Sends a MaxMind key to the helper, which downloads GeoLite2 with it and
 /// keeps the key once MaxMind accepts it.
 async fn set_maxmind_key(
     State(app): State<App>,
@@ -2111,7 +2508,7 @@ struct LocationsForm {
     refresh_hours: String,
 }
 
-/// Saves the Location checks card, for an owner. The form carries a value
+/// Saves the Location checks card, for an owner. The form sends a value
 /// the environment sets as it is, which the helper then keeps.
 async fn set_locations(
     State(app): State<App>,
@@ -2156,7 +2553,7 @@ async fn block_answer(
             bans_view(app, who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
-            "the helper answered a blocklist change with {other:?}"
+            "the helper replied to a blocklist change with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -2174,7 +2571,7 @@ fn ban_policy(policy: &BanPolicy) -> String {
     }
     format!(
         "An address is banned for {} when its points reach {}. A wrong password adds {} and \
-         each connection {}; points start over after {}.",
+         each connection {}. Points reset after {}.",
         span(policy.ban_seconds),
         policy.max_score,
         points(policy.wrong_password_points),
@@ -2262,7 +2659,7 @@ async fn unban(
             bans_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
-            "the helper answered a request to lift a ban with {other:?}"
+            "the helper replied to a request to lift a ban with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -2305,7 +2702,7 @@ struct SiteRow {
     name: String,
     /// "VPN user" or "Group".
     kind: &'static str,
-    /// The settings page that holds its networks.
+    /// The settings page that lists its networks.
     settings: String,
     networks: Vec<String>,
     connected: bool,
@@ -2365,13 +2762,10 @@ async fn sites_page(
     }
     let notice = query.done.map(|done| {
         Notice::done(match done {
-            2 => {
-                "Removed the rule. The firewall refuses the new connections it let through; \
-                 open ones last until they end."
-            }
+            2 => "Removed the rule. Open connections last until they end.",
             3 => "Turned on: the site's networks reach beyond the VPN.",
             4 => "Turned off: the site's networks stay inside the VPN.",
-            _ => "Added the rule. The firewall lets its new connections through from now on.",
+            _ => "Added the rule.",
         })
     });
     sites_view(&app, &who, notice, None).await
@@ -2395,7 +2789,7 @@ async fn sites_view(
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
-                "the helper answered a site rules request with {other:?}"
+                "the helper replied to a site rules request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -2450,7 +2844,7 @@ async fn sites_view(
                 user: site.owner == Owner::User,
             })
             .collect(),
-        can_operate: !matches!(who.role, Role::Viewer),
+        can_operate: !matches!(who.role, Role::Viewer) && who.accepts_changes(),
         csrf: who.csrf.clone(),
         site_icon: icons::TREE_STRUCTURE,
         rule_icon: icons::SHIELD_STAR,
@@ -2464,30 +2858,29 @@ fn site_notes(view: &SitesView) -> Vec<SiteNote> {
     if !view.checked {
         notes.push(SiteNote {
             class: "callout-bad",
-            text: "This kernel cannot check where tunnel traffic comes from, so a VPN client \
-                   could send as another, and no rule here opens anything.",
+            text: "This kernel cannot check where tunnel traffic comes from. A VPN client could \
+                   pose as another, so no rule here opens anything.",
         });
     }
     if view.iptables {
         notes.push(SiteNote {
             class: "callout-warn",
-            text: "The firewall is legacy iptables, which carries out the rules between \
-                   networks only, so a rule cannot name a group.",
+            text: "The firewall is legacy iptables. It applies rules between networks only, so \
+                   a rule cannot name a group.",
         });
     }
     if view.client_to_client {
         notes.push(SiteNote {
             class: "callout-warn",
-            text: "CLIENT_TO_CLIENT is on, so every VPN client reaches every other and every \
-                   site's networks, whatever the rules say.",
+            text: "CLIENT_TO_CLIENT is on. Every VPN client can reach every other client and \
+                   every site's networks, whatever the rules say.",
         });
     }
     if view.split {
         notes.push(SiteNote {
             class: "callout-warn",
-            text: "Clients send only the networks the server routes to them through the \
-                   tunnel, so a site's networks are reached only by the users and groups whose \
-                   routes include them.",
+            text: "A client sends only the networks in its routes through the tunnel. To reach \
+                   a site's networks, a user or group needs them in its routes.",
         });
     }
     notes
@@ -2720,7 +3113,7 @@ async fn site_answer(
             sites_view(app, who, Some(Notice::refused(sentence(&message))), kept).await
         }
         Ok(other) => failure(&format!(
-            "the helper answered a site-to-site change with {other:?}"
+            "the helper replied to a site-to-site change with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -2737,16 +3130,72 @@ struct EventRow {
     /// The icon's tone class.
     tone: &'static str,
     icon: &'static str,
-    text: String,
-    /// The details under the text; empty when there are none.
-    meta: String,
+    /// Who or what the event is about, in bold: the user, or a banned
+    /// address, shown in monospace when `name_mono`.
+    name: String,
+    name_mono: bool,
+    /// What happened, as a pill.
+    state: VerdictPill,
+    /// The details line, each part its own element.
+    parts: Vec<RowPart>,
+    /// The lines under it: why a sign-in failed, or what a location check
+    /// found.
+    reasons: Vec<String>,
     /// When it happened, as an RFC 3339 UTC timestamp.
     stamp: String,
     /// The time of day in UTC, hh:mm:ss, which the page's script replaces
     /// with the browser's local time.
     clock: String,
-    /// The country of the address the event names.
-    place: Option<RowPlace>,
+}
+
+/// One part of an event row's details line.
+#[derive(Serialize)]
+struct RowPart {
+    /// "mono" for an address or a device's name, "place" for a country
+    /// with its flag, "score" for a score badge, else "text".
+    kind: &'static str,
+    /// Words before the part, as "VPN"; empty for none.
+    label: &'static str,
+    text: String,
+    /// A place's flag.
+    flag: Option<String>,
+    /// A score's level: "ok", "warn" or "bad"; empty for any other part.
+    level: &'static str,
+}
+
+impl RowPart {
+    fn text(text: impl Into<String>) -> RowPart {
+        RowPart {
+            kind: "text",
+            label: "",
+            text: text.into(),
+            flag: None,
+            level: "",
+        }
+    }
+
+    fn mono(text: impl Into<String>) -> RowPart {
+        RowPart {
+            kind: "mono",
+            ..RowPart::text(text)
+        }
+    }
+
+    fn place(place: RowPlace) -> RowPart {
+        RowPart {
+            kind: "place",
+            flag: Some(place.flag),
+            ..RowPart::text(place.name)
+        }
+    }
+
+    fn score(badge: ScoreBadge) -> RowPart {
+        RowPart {
+            kind: "score",
+            level: badge.level,
+            ..RowPart::text(badge.value.to_string())
+        }
+    }
 }
 
 /// A country as a row shows it: its flag and its name.
@@ -2756,7 +3205,7 @@ struct RowPlace {
     name: String,
 }
 
-/// The countries an answer placed addresses in and whose data placed them,
+/// The countries a response placed addresses in and whose data placed them,
 /// or why it placed none when the helper has no country database.
 struct Places {
     known: Vec<Place>,
@@ -2804,12 +3253,12 @@ impl Places {
     /// Why the page shows no countries, as a sentence.
     fn note(&self) -> Option<String> {
         self.problem.as_ref().map(|problem| {
-            format!("Countries are not shown: no country database could be read: {problem}.")
+            format!("Countries are not shown. No country database could be read: {problem}.")
         })
     }
 }
 
-/// Whose data a country database of the type `database` holds, which a
+/// Whose data a country database of the type `database` contains, which a
 /// page showing countries credits: "maxmind" for GeoLite2, else "dbip".
 fn credit_of(database: &str) -> &'static str {
     if database.starts_with("GeoLite2") {
@@ -2828,19 +3277,97 @@ fn capitalized(text: &str) -> String {
     }
 }
 
+/// The sign-in methods of a user's sessions as labels, each once and in the
+/// order given, as "Password, RADIUS"; empty when none has a label.
+fn method_labels<'a>(methods: impl Iterator<Item = &'a str>) -> String {
+    let mut labels: Vec<&str> = Vec::new();
+    for label in methods.filter_map(method_label) {
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    labels.join(", ")
+}
+
+/// A location check's score as a badge shows it: the number, and its level
+/// by the checks' own thresholds, "ok" below the alert, "warn" from the
+/// alert, "bad" from the refusal.
+#[derive(Serialize)]
+struct ScoreBadge {
+    value: u32,
+    level: &'static str,
+}
+
+fn score_badge(score: u32) -> ScoreBadge {
+    ScoreBadge {
+        value: score,
+        level: match score {
+            score if score >= location::REFUSE_AT => "bad",
+            score if score >= location::ALERT_AT => "warn",
+            _below => "ok",
+        },
+    }
+}
+
+/// A location check's reasons, each as its own sentence.
+fn reason_lines(reasons: &[String]) -> Vec<String> {
+    reasons.iter().map(|reason| capitalized(reason)).collect()
+}
+
+/// A location check's verdict as a pill: its word and its pill class.
+#[derive(Serialize)]
+struct VerdictPill {
+    label: &'static str,
+    class: &'static str,
+}
+
+/// How a session signed in, as an event row labels it, from the
+/// AUTH_METHOD ocserv's patched session script reports; none for a method
+/// it does not name.
+fn method_label(method: &str) -> Option<&'static str> {
+    Some(match method {
+        "plain" => "Password",
+        "radius" => "RADIUS",
+        "oidc" => "Single sign-on",
+        "certificate" => "Certificate",
+        "certificate+plain" => "Certificate and password",
+        "certificate+radius" => "Certificate and RADIUS",
+        "pam" => "PAM",
+        "certificate+pam" => "Certificate and PAM",
+        "gssapi" => "Kerberos",
+        _ => return None,
+    })
+}
+
+/// A length of time in short units, to its two largest: "2 h 3 min", "3 d
+/// 4 h", "12 min", "under 1 min".
+fn short_span(seconds: u64) -> String {
+    let (days, hours, minutes) = (
+        seconds / 86_400,
+        seconds % 86_400 / 3600,
+        seconds % 3600 / 60,
+    );
+    match (days, hours, minutes) {
+        (0, 0, 0) => "under 1 min".to_owned(),
+        (0, 0, minutes) => format!("{minutes} min"),
+        (0, hours, 0) => format!("{hours} h"),
+        (0, hours, minutes) => format!("{hours} h {minutes} min"),
+        (days, 0, _) => format!("{days} d"),
+        (days, hours, _) => format!("{days} d {hours} h"),
+    }
+}
+
 fn event_row(logged: &Logged, places: &Places, assets: &Assets) -> EventRow {
     let of_day = logged.event.time % 86_400;
-    let address = match &logged.event.what {
-        What::Connected { from, .. }
-        | What::Disconnected { from, .. }
-        | What::SignInFailed { from, .. }
-        | What::LocationUnchecked { from, .. } => from.as_deref(),
-        What::Banned { address, .. } => Some(address.as_str()),
-        What::LocationRefused { from, .. } | What::LocationFlagged { from, .. } => {
-            Some(from.as_str())
-        }
+    let pill = |label, class| VerdictPill { label, class };
+    let from_parts = |from: Option<&str>| -> Vec<RowPart> {
+        let Some(from) = from else {
+            return Vec::new();
+        };
+        let place = places.of_address(from, assets).map(RowPart::place);
+        [RowPart::mono(from)].into_iter().chain(place).collect()
     };
-    let (kind, tone, icon, text, details) = match &logged.event.what {
+    let (kind, tone, icon, name, name_mono, state, parts, reasons) = match &logged.event.what {
         What::Connected {
             user,
             group,
@@ -2849,30 +3376,38 @@ fn event_row(logged: &Logged, places: &Places, assets: &Assets) -> EventRow {
             vpn_ipv4,
             vpn_ipv6,
             client,
+            method,
+            device,
         } => {
-            let vpn: Vec<&str> = [vpn_ipv4, vpn_ipv6]
-                .into_iter()
-                .flatten()
-                .map(String::as_str)
-                .collect();
-            let mut details = Vec::new();
-            if let Some(client) = client {
-                details.push(format!("using {client}"));
+            let mut parts = from_parts(from.as_deref());
+            if let Some(device) = device {
+                parts.extend(device.name.as_deref().map(RowPart::mono));
+                parts.extend(device.platform_words().map(RowPart::text));
             }
-            if !vpn.is_empty() {
-                details.push(format!("with the VPN address {}", vpn.join(" and ")));
+            parts.extend(method.as_deref().and_then(method_label).map(RowPart::text));
+            parts.extend(client.as_deref().map(RowPart::text));
+            for (index, address) in [vpn_ipv4, vpn_ipv6].into_iter().flatten().enumerate() {
+                parts.push(RowPart {
+                    label: if index == 0 { "VPN" } else { "" },
+                    ..RowPart::mono(address.as_str())
+                });
             }
-            if let Some(group) = group {
-                details.push(format!("in group {group}"));
-            }
-            if let Some(session) = session {
-                details.push(format!("session {session}"));
-            }
-            let text = match from {
-                Some(from) => format!("{user} connected from {from}"),
-                None => format!("{user} connected"),
-            };
-            ("connection", "ev-ok", icons::PLUGS, text, details)
+            parts.extend(
+                group
+                    .as_ref()
+                    .map(|group| RowPart::text(format!("Group {group}"))),
+            );
+            parts.extend(session.map(|session| RowPart::text(format!("Session {session}"))));
+            (
+                "connection",
+                "ev-ok",
+                icons::PLUGS,
+                user.clone(),
+                false,
+                pill("Connected", "pill-ok"),
+                parts,
+                Vec::new(),
+            )
         }
         What::Disconnected {
             user,
@@ -2882,46 +3417,57 @@ fn event_row(logged: &Logged, places: &Places, assets: &Assets) -> EventRow {
             received,
             sent,
         } => {
-            let mut details = Vec::new();
-            if let Some(received) = received {
-                details.push(format!("received {}", units::amount(*received)));
-            }
-            if let Some(sent) = sent {
-                details.push(format!("sent {}", units::amount(*sent)));
-            }
-            if let Some(from) = from {
-                details.push(format!("connected from {from}"));
-            }
-            if let Some(session) = session {
-                details.push(format!("session {session}"));
-            }
-            let text = match seconds {
-                Some(seconds) => format!("{user} disconnected after {}", span(*seconds)),
-                None => format!("{user} disconnected"),
-            };
-            ("connection", "ev-mute", icons::SIGN_OUT, text, details)
+            let mut parts = from_parts(from.as_deref());
+            parts.extend(seconds.map(|seconds| RowPart::text(short_span(seconds))));
+            parts
+                .extend(received.map(|received| {
+                    RowPart::text(format!("Received {}", units::amount(received)))
+                }));
+            parts.extend(sent.map(|sent| RowPart::text(format!("Sent {}", units::amount(sent)))));
+            parts.extend(session.map(|session| RowPart::text(format!("Session {session}"))));
+            (
+                "connection",
+                "ev-mute",
+                icons::SIGN_OUT,
+                user.clone(),
+                false,
+                pill("Disconnected", "pill-mute"),
+                parts,
+                Vec::new(),
+            )
         }
-        What::SignInFailed { user, from } => {
-            let who = if user.is_empty() {
-                "A sign-in without a user name".to_owned()
+        What::SignInFailed { user, from } => (
+            "failure",
+            "ev-warn",
+            icons::WARNING,
+            if user.is_empty() {
+                "No user name".to_owned()
             } else {
-                format!("A sign-in as {user}")
-            };
-            let text = match &logged.reason {
-                Some(reason) => format!("{who} was refused: {reason}"),
-                None => format!("{who} was refused"),
-            };
-            let details = from.iter().map(|from| format!("from {from}")).collect();
-            ("failure", "ev-warn", icons::WARNING, text, details)
-        }
+                user.clone()
+            },
+            false,
+            pill("Sign-in failed", "pill-warn"),
+            from_parts(from.as_deref()),
+            logged
+                .reason
+                .iter()
+                .map(|reason| capitalized(reason))
+                .collect(),
+        ),
         What::Banned { address, score } => (
             "ban",
             "ev-bad",
             icons::PROHIBIT,
-            format!("Banned {address}"),
-            vec![format!(
-                "its points from wrong passwords and connections reached {score}"
-            )],
+            address.clone(),
+            true,
+            pill("Banned", "pill-bad"),
+            places
+                .of_address(address, assets)
+                .map(RowPart::place)
+                .into_iter()
+                .chain([RowPart::text(format!("{score} ban points"))])
+                .collect(),
+            Vec::new(),
         ),
         What::LocationRefused {
             user,
@@ -2932,11 +3478,14 @@ fn event_row(logged: &Logged, places: &Places, assets: &Assets) -> EventRow {
             "location",
             "ev-bad",
             icons::MAP_PIN,
-            format!(
-                "Refused {user}'s sign-in from {from}, which does not fit where this account \
-                 signs in"
-            ),
-            vec![format!("scored {score} of 100: {}", reasons.join("; "))],
+            user.clone(),
+            false,
+            pill("Refused", "pill-bad"),
+            from_parts(Some(from))
+                .into_iter()
+                .chain([RowPart::score(score_badge(*score))])
+                .collect(),
+            reason_lines(reasons),
         ),
         What::LocationFlagged {
             user,
@@ -2947,8 +3496,14 @@ fn event_row(logged: &Logged, places: &Places, assets: &Assets) -> EventRow {
             "location",
             "ev-warn",
             icons::MAP_PIN,
-            format!("{user} signed in from {from}, which is unusual for this account"),
-            vec![format!("scored {score} of 100: {}", reasons.join("; "))],
+            user.clone(),
+            false,
+            pill("Flagged", "pill-warn"),
+            from_parts(Some(from))
+                .into_iter()
+                .chain([RowPart::score(score_badge(*score))])
+                .collect(),
+            reason_lines(reasons),
         ),
         What::LocationUnchecked {
             user,
@@ -2958,11 +3513,11 @@ fn event_row(logged: &Logged, places: &Places, assets: &Assets) -> EventRow {
             "location",
             "ev-warn",
             icons::WARNING,
-            match from {
-                Some(from) => format!("{user} signed in from {from} without a location check"),
-                None => format!("{user} signed in without a location check"),
-            },
-            vec![format!("the check could not run: {problem}")],
+            user.clone(),
+            false,
+            pill("Check failed", "pill-warn"),
+            from_parts(from.as_deref()),
+            vec![capitalized(problem)],
         ),
     };
     EventRow {
@@ -2970,8 +3525,11 @@ fn event_row(logged: &Logged, places: &Places, assets: &Assets) -> EventRow {
         kind,
         tone,
         icon,
-        text,
-        meta: capitalized(&details.join(", ")),
+        name,
+        name_mono,
+        state,
+        parts,
+        reasons,
         stamp: clock::rfc3339(logged.event.time),
         clock: format!(
             "{:02}:{:02}:{:02}",
@@ -2979,7 +3537,6 @@ fn event_row(logged: &Logged, places: &Places, assets: &Assets) -> EventRow {
             of_day % 3600 / 60,
             of_day % 60
         ),
-        place: address.and_then(|address| places.of_address(address, assets)),
     }
 }
 
@@ -3002,8 +3559,8 @@ struct EventsPage {
     filters: Vec<EventFilter>,
     /// Newest first.
     rows: Vec<EventRow>,
-    /// The number of the newest event, from which the page's script asks
-    /// for more.
+    /// The number of the newest event, from which the page's script
+    /// requests more.
     last: u64,
     /// How long events are kept, in words.
     kept: String,
@@ -3059,7 +3616,7 @@ async fn events_page(
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
-                "the helper answered an event list request with {other:?}"
+                "the helper replied to an event list request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -3128,7 +3685,7 @@ async fn events_json(
         }
         Ok(other) => {
             return failure(&format!(
-                "the helper answered an event list request with {other:?}"
+                "the helper replied to an event list request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -3181,6 +3738,11 @@ struct GroupsPage {
     notice: Option<Notice>,
     cards: Vec<GroupCard>,
     can_operate: bool,
+    /// Whether the admin may offer groups at sign-in: an owner, while
+    /// nothing outside the panel sets the offer.
+    can_offer: bool,
+    /// What sets the groups offered at sign-in, when the panel does not.
+    sign_in_locked: Option<String>,
     csrf: String,
     readable: bool,
     group_icon: &'static str,
@@ -3195,6 +3757,11 @@ struct GroupCard {
     dns: String,
     bandwidth: String,
     restricted: &'static str,
+    /// Whether and under what name the sign-in form offers the group.
+    sign_in: String,
+    offered: bool,
+    /// The name the sign-in form shows for the group; empty for its own.
+    label: String,
 }
 
 #[derive(Template)]
@@ -3225,7 +3792,8 @@ struct AuditRow {
     action: String,
     result: &'static str,
     result_class: &'static str,
-    detail: String,
+    /// The detail's lines, each capitalized.
+    detail: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -3263,7 +3831,7 @@ async fn audit_page(
         }
         Ok(other) => {
             return failure(&format!(
-                "the helper answered an audit log request with {other:?}"
+                "the helper replied to an audit log request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -3302,7 +3870,7 @@ fn audit_row(record: Record) -> AuditRow {
         action: record.action,
         result,
         result_class,
-        detail: capitalized(&record.detail),
+        detail: record.detail.lines().map(capitalized).collect(),
     }
 }
 
@@ -3507,12 +4075,9 @@ async fn admins_page(
         return see_other(who.landing(), &[]);
     }
     let notice = match query.done.as_deref() {
-        Some("role") => Some(Notice::done(
-            "Changed the role. It applies from the admin's next click.",
-        )),
+        Some("role") => Some(Notice::done("Changed the role.")),
         Some("second_factor") => Some(Notice::done(
-            "Removed the admin's authenticator app and passkeys and ended their sessions. Their \
-             password alone now opens a session that can only set up a new second factor.",
+            "Removed their second factors and ended their sessions.",
         )),
         Some("unlock") => Some(Notice::done("Unlocked the admin.")),
         Some("remove") => Some(Notice::done("Removed the admin and ended their sessions.")),
@@ -3547,7 +4112,7 @@ async fn admins_view(
         }
         Ok(other) => {
             return failure(&format!(
-                "the helper answered an admin list request with {other:?}"
+                "the helper replied to an admin list request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -3649,7 +4214,7 @@ async fn change_admin(
             admins_view(&app, &who, Some(Notice::refused(sentence(&message))), None).await
         }
         Ok(other) => failure(&format!(
-            "the helper answered a change to an admin with {other:?}"
+            "the helper replied to a change to an admin with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -3738,7 +4303,7 @@ struct CertificateIssuedPage {
     copy_icon: &'static str,
 }
 
-/// A key file as the page that hands it out once shows it; both are wiped
+/// A key file as the page that offers it once shows it; both are wiped
 /// when the page is dropped.
 struct KeyFileView {
     p12_base64: String,
@@ -3850,7 +4415,7 @@ async fn certificates_page(
     }
     let notice = match query.done.as_deref() {
         Some("revoked") => Some(Notice::done(
-            "The certificate is revoked, and its user's VPN sessions have ended.",
+            "Revoked the certificate and ended its sessions.",
         )),
         Some(_) | None => None,
     };
@@ -3871,7 +4436,7 @@ async fn certificates_view(app: &App, who: &Who, notice: Option<Notice>) -> Resp
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
-                "the helper answered a certificates request with {other:?}"
+                "the helper replied to a certificates request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -3887,12 +4452,12 @@ async fn certificates_view(app: &App, who: &Who, notice: Option<Notice>) -> Resp
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
-                "the helper answered a client certificates request with {other:?}"
+                "the helper replied to a client certificates request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
     };
-    let can_operate = !matches!(who.role, Role::Viewer);
+    let can_operate = !matches!(who.role, Role::Viewer) && who.accepts_changes();
     let users = if can_operate {
         let answer = app
             .helper
@@ -3905,7 +4470,7 @@ async fn certificates_view(app: &App, who: &Who, notice: Option<Notice>) -> Resp
             Ok(Answer::Denied) => return see_other("/login", &[]),
             Ok(other) => {
                 return failure(&format!(
-                    "the helper answered a VPN user list request with {other:?}"
+                    "the helper replied to a VPN user list request with {other:?}"
                 ));
             }
             Err(error) => return failure(&error),
@@ -4030,7 +4595,7 @@ async fn revoke_certificate(
             certificates_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
-            "the helper answered a certificate revocation with {other:?}"
+            "the helper replied to a certificate revocation with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -4047,7 +4612,7 @@ async fn issued_answer(app: &App, who: &Who, answer: Result<Answer, String>) -> 
         }
         Ok(other) => {
             return failure(&format!(
-                "the helper answered a certificate request with {other:?}"
+                "the helper replied to a certificate request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -4082,13 +4647,65 @@ struct ServerSettingsPage {
     page: PageLinks,
     shell: Shell,
     notice: Option<Notice>,
-    /// None when the server runs the operator's own configuration file.
+    /// The section of the tab shown; none when the server runs the
+    /// operator's own configuration file.
     sections: Option<Vec<SettingsSection>>,
+    /// A tab for every section, in the page's order.
+    tabs: Vec<SettingsTab>,
+    /// The tab shown, which its form names so a save comes back to it.
+    tab: String,
+    /// Why single sign-on is off until the next start; none when it is not.
+    sign_on_off: Option<String>,
     /// How many stored values wait for the next start, and that in words.
     pending: usize,
     pending_text: String,
     csrf: String,
     warning_icon: &'static str,
+    /// The metrics tokens, on the Metrics tab for an owner; none elsewhere.
+    metrics_tokens: Option<Vec<metrics_page::TokenRow>>,
+    /// A metrics token made just now, shown only this once.
+    made_token: Option<metrics_page::TokenShown>,
+    copy_icon: &'static str,
+    /// The backup and restore cards, on the Backups tab for an owner; none
+    /// elsewhere.
+    backups: Option<backups_page::BackupsCard>,
+}
+
+/// A tab of the Settings page: a section's icon, its title as the tab's
+/// tooltip and accessible name, and the page that shows it.
+struct SettingsTab {
+    label: &'static str,
+    icon: &'static str,
+    href: String,
+    current: bool,
+}
+
+/// The icon of the Settings tab that shows the section `title`. A section
+/// the page shares a subject with keeps that page's icon from the sidebar:
+/// Connections the Sessions plugs, Bans the Bans sign, Groups at sign-in the
+/// Groups people, and Onboarding the Add user button's icon, whose choices
+/// it sets. A title not listed gets the Settings sliders; a test checks
+/// that every title is listed.
+fn section_icon(title: &str) -> &'static str {
+    match title {
+        "DNS" => icons::ADDRESS_BOOK,
+        "Web proxy" => icons::SIGNPOST,
+        "Messages" => icons::CHAT_CENTERED_TEXT,
+        "Connections" => icons::PLUGS,
+        "Bans" => icons::PROHIBIT,
+        "Load balancer" => icons::ARROWS_SPLIT,
+        "Cisco clients" => icons::DEVICES,
+        "Sign-in" => icons::SIGN_IN,
+        "Groups at sign-in" => icons::USERS_THREE,
+        "Tunnel and firewall" => icons::WALL,
+        "RADIUS" => icons::DATABASE,
+        crate::server_settings::SINGLE_SIGN_ON => icons::KEY,
+        crate::server_settings::METRICS => icons::CHART_LINE,
+        crate::server_settings::BACKUPS => icons::ARCHIVE,
+        crate::server_settings::QUOTAS => icons::CHART_PIE_SLICE,
+        crate::server_settings::ONBOARDING => icons::USER_PLUS,
+        _ => icons::SLIDERS,
+    }
 }
 
 struct SettingsSection {
@@ -4114,7 +4731,13 @@ struct SettingField {
     /// "Mbps", a noun for a count; empty for a field without one.
     unit: &'static str,
     hint: String,
+    /// Whether the caption names ocserv's `%{U}` and `%{G}` placeholders,
+    /// each kept whole on its line.
+    placeholders: bool,
     choices: Option<Vec<SettingChoice>>,
+    /// Whether it is a secret, typed into a password field that never shows
+    /// the stored value.
+    secret: bool,
 }
 
 struct SettingChoice {
@@ -4145,36 +4768,65 @@ fn setting_choices(options: &[(&str, &str)], current: &str) -> Vec<SettingChoice
     choices
 }
 
+/// The tab of the Settings page that shows the section `title`: its words in
+/// lowercase joined by hyphens, as "single-sign-on-oidc".
+fn section_slug(title: &str) -> String {
+    title
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Whether `tab` names a section of the Settings page.
+fn settings_tab_known(tab: &str) -> bool {
+    SPECS.iter().any(|spec| section_slug(spec.section) == tab)
+}
+
 /// What a section of the Settings page tells about when its changes apply.
-fn section_note(title: &str) -> &'static str {
+/// The note in a section's header, from its title and the source of its
+/// first setting.
+fn section_note(title: &str, source: &ServerSource) -> &'static str {
     match title {
-        "Sign-in" | "Tunnel and firewall" => "Changes wait for the next container start",
+        crate::server_settings::SINGLE_SIGN_ON if *source == ServerSource::Image => {
+            "Not in this image; use an -oidc image tag"
+        }
+        "Sign-in" | "Tunnel and firewall" | "RADIUS" | crate::server_settings::SINGLE_SIGN_ON => {
+            "Changes wait for the next container start"
+        }
         "Load balancer" => "Changes apply at once; connected users stay connected",
-        _ => "Changes reach new connections at once",
+        crate::server_settings::METRICS => {
+            "A new port waits for the next container start; other changes apply at the next scrape"
+        }
+        crate::server_settings::BACKUPS => "Changes apply from the next backup or restore",
+        crate::server_settings::QUOTAS => "Changes apply from the next traffic count",
+        crate::server_settings::ONBOARDING => "Changes apply from the next setup link or kit",
+        _ => "Changes apply to new connections at once",
     }
 }
 
 fn setting_field(spec: &'static Spec, setting: &Setting) -> SettingField {
+    let secret = spec.kind == Kind::Secret;
+    // A secret's field starts empty, whatever is stored or running.
     let value = match &setting.stored {
+        _ if secret => String::new(),
         Some(stored) => stored.clone(),
         None => setting.running.clone(),
     };
+    let secret_set = setting.stored.is_some() || !setting.running.is_empty();
     let open = setting.source.is_open();
-    let locked = match &setting.source {
-        ServerSource::Environment => Some("Set by the container's environment".to_owned()),
-        ServerSource::Override(by) => Some(format!("Set by {by}")),
-        ServerSource::Panel | ServerSource::Default => None,
-    };
+    let locked = setting.source.locked_text();
     let mut unreadable = None;
     let (value, unit) = match spec.kind {
-        Kind::Number(unit) => (value, unit),
+        Kind::Number(unit) | Kind::Positive(unit) => (value, unit),
         Kind::Rate if value.is_empty() => (value, "Mbps"),
         Kind::Rate => match value.parse::<u64>() {
             Ok(bytes) => (overrides::megabits(bytes), "Mbps"),
             Err(error) => {
                 unreadable = Some(format!(
-                    "{value} is not a whole number of bytes per second ({error}); type the limit \
-                     in Mbps"
+                    "{value} is not a whole number of bytes per second ({error}). Type the limit \
+                     in Mbps."
                 ));
                 (value, "Mbps")
             }
@@ -4182,10 +4834,20 @@ fn setting_field(spec: &'static Spec, setting: &Setting) -> SettingField {
         Kind::Switch
         | Kind::Choice(_)
         | Kind::Text
+        | Kind::Url
+        | Kind::GroupChoices
+        | Kind::Servers
+        | Kind::Secret
+        | Kind::HostPort
+        | Kind::Https
+        | Kind::Identifier
+        | Kind::ConfigPath
         | Kind::Addresses
         | Kind::Domains
         | Kind::SearchDomains
-        | Kind::Routes => (value, ""),
+        | Kind::Routes
+        | Kind::Port
+        | Kind::Networks => (value, ""),
     };
     let (choices, hint, numeric) = match spec.kind {
         Kind::Switch => (
@@ -4194,27 +4856,84 @@ fn setting_field(spec: &'static Spec, setting: &Setting) -> SettingField {
             false,
         ),
         Kind::Choice(options) => (Some(setting_choices(options, &value)), String::new(), false),
-        Kind::Number(_) => (None, "Empty for the default".to_owned(), true),
+        Kind::Number(_) | Kind::Positive(_) => (None, "Empty for the default.".to_owned(), true),
         Kind::Rate => (
             None,
             match unreadable {
                 Some(problem) => problem,
-                None => "Kept in bytes per second; empty for the default".to_owned(),
+                None => "Empty for the default.".to_owned(),
             },
             false,
         ),
-        Kind::Addresses => (None, "Separate several with commas".to_owned(), false),
+        Kind::Addresses => (None, "Separate several with commas.".to_owned(), false),
+        Kind::Port => (
+            None,
+            "Empty for no plain metrics port. 8447 is next to the image's other ports.".to_owned(),
+            true,
+        ),
+        Kind::Networks => (
+            None,
+            "Addresses or networks with a prefix, separated by commas. Only these can reach the \
+             port."
+                .to_owned(),
+            false,
+        ),
         Kind::Domains | Kind::Routes => (
             None,
-            "Separate several with commas; empty for none".to_owned(),
+            "Separate several with commas. Empty for none.".to_owned(),
             false,
         ),
         Kind::SearchDomains => (
             None,
-            "Separate several with spaces; empty for none".to_owned(),
+            "Separate several with spaces. Empty for none.".to_owned(),
             false,
         ),
-        Kind::Text => (None, "Empty for none".to_owned(), false),
+        Kind::Text => (None, "Empty for none.".to_owned(), false),
+        Kind::Url => (None, String::new(), false),
+        Kind::GroupChoices => (
+            None,
+            "Separate several with commas. After a group, put the name users see in brackets \
+             if it differs. Empty for none."
+                .to_owned(),
+            false,
+        ),
+        Kind::Servers => (
+            None,
+            "Separate several with commas, each an address with an optional port. After one, \
+             put the name users see in brackets if it differs. This server is added if left \
+             out. Empty for none."
+                .to_owned(),
+            false,
+        ),
+        Kind::Secret if secret_set => (
+            None,
+            "Set and never shown. Leave empty to keep it.".to_owned(),
+            false,
+        ),
+        Kind::Secret => (None, "Not set.".to_owned(), false),
+        Kind::HostPort => (
+            None,
+            "A host name or address, with :port if not 1812. Accounting goes to port 1813 on \
+             the same host. Empty for none."
+                .to_owned(),
+            false,
+        ),
+        Kind::Https => (
+            None,
+            "An https:// address. Empty for none.".to_owned(),
+            false,
+        ),
+        Kind::Identifier => (
+            None,
+            "Letters, digits, dots, underscores, colons and hyphens. Empty for the default."
+                .to_owned(),
+            false,
+        ),
+        Kind::ConfigPath => (
+            None,
+            "A file under /config. Empty for none.".to_owned(),
+            false,
+        ),
     };
     SettingField {
         name: spec.name,
@@ -4227,27 +4946,50 @@ fn setting_field(spec: &'static Spec, setting: &Setting) -> SettingField {
         numeric,
         unit,
         hint,
+        placeholders: spec.kind == Kind::Url,
         choices,
+        secret,
     }
 }
 
-/// The Settings page, from the helper's answer.
-async fn server_settings_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
+/// The Settings page's tab `tab`, or its first, from the helper's reply.
+async fn server_settings_view(
+    app: &App,
+    who: &Who,
+    notice: Option<Notice>,
+    tab: Option<&str>,
+) -> Response {
+    server_settings_view_with(app, who, notice, tab, None).await
+}
+
+/// The Settings page's tab `tab`, or its first, from the helper's reply,
+/// with the metrics token made just now when there is one to show.
+async fn server_settings_view_with(
+    app: &App,
+    who: &Who,
+    notice: Option<Notice>,
+    tab: Option<&str>,
+    made_token: Option<metrics_page::TokenShown>,
+) -> Response {
     let answer = app
         .helper
         .call(Ask::ServerSettings {
             session: who.session.clone(),
         })
         .await;
-    let settings = match answer {
-        Ok(Answer::ServerSettings { settings }) => settings,
+    let (settings, servers, sign_on_off) = match answer {
+        Ok(Answer::ServerSettings {
+            settings,
+            servers,
+            sign_on_off,
+        }) => (settings, servers, sign_on_off),
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(Answer::Invalid { message }) => {
             return plain(StatusCode::FORBIDDEN, &sentence(&message));
         }
         Ok(other) => {
             return failure(&format!(
-                "the helper answered a settings request with {other:?}"
+                "the helper replied to a settings request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -4257,12 +4999,103 @@ async fn server_settings_view(app: &App, who: &Who, notice: Option<Notice>) -> R
         None => None,
         Some(settings) => {
             let mut sections: Vec<SettingsSection> = Vec::new();
+            // ocserv keeps select-group-by-url on while cisco-client-compat is.
+            let cisco_compat = settings
+                .iter()
+                .any(|setting| setting.name == "CISCO_COMPAT" && setting.running == "true");
             for spec in SPECS {
                 let Some(setting) = settings.iter().find(|setting| setting.name == spec.name)
                 else {
                     return failure(&format!("the server's record has no {}", spec.name));
                 };
-                let field = setting_field(spec, setting);
+                let mut field = setting_field(spec, setting);
+                if spec.name == "GROUP_BY_URL" && cisco_compat && field.open {
+                    field.open = false;
+                    field.locked = Some("On while Cisco client compatibility is on.".to_owned());
+                    field.choices =
+                        Some(setting_choices(&[("true", "On"), ("false", "Off")], "true"));
+                }
+                if spec.name == "OIDC_REDIRECT_URI" {
+                    field.hint = "Empty for this server's own address with /sso/callback. \
+                                  Register the same address with the provider."
+                        .to_owned();
+                }
+                if spec.name == "OIDC_USER_CLAIM" {
+                    field.hint = "Empty for preferred_username.".to_owned();
+                }
+                if spec.name == "OIDC_CA_FILE" {
+                    field.hint = "A PEM file under /config, for a provider with a certificate \
+                                  from a private CA. Empty for the public CAs only."
+                        .to_owned();
+                }
+                if spec.name == "RADIUS_TIMEOUT" {
+                    field.hint = "Empty for the default. A server that waits for users to \
+                                  approve the sign-in on their phone needs longer."
+                        .to_owned();
+                }
+                if spec.name == "RADIUS_RETRIES" {
+                    field.hint =
+                        "Empty for the default. Each retry waits as long again.".to_owned();
+                }
+                if spec.name == "METRICS_PER_USER" {
+                    field.hint = "Off: server-wide figures only. On: adds each connected user's \
+                                  sessions and bytes, labeled with the user's name."
+                        .to_owned();
+                }
+                if spec.name == "BACKUP_MAX_MB" {
+                    field.hint = "Empty for 256 MB. Larger backups are not made, and a larger \
+                                  one is refused for a restore."
+                        .to_owned();
+                }
+                if spec.name == "BACKUP_UNPACKED_MAX_MB" {
+                    field.hint = "Empty for 1024 MB. A backup that unpacks to more is refused \
+                                  before it fills the disk."
+                        .to_owned();
+                }
+                if spec.name == "BACKUP_PASSPHRASE_MIN_LENGTH" {
+                    field.hint = "Empty for 16. Anyone with a backup can try passphrases without \
+                                  the panel's sign-in limits."
+                        .to_owned();
+                }
+                if spec.name == "BACKUP_WORK_FACTOR" {
+                    field.hint = "How costly each passphrase guess is, and how much memory a \
+                                  backup or restore uses. A restore cannot open a backup made \
+                                  with a higher setting."
+                        .to_owned();
+                }
+                if spec.name == "QUOTA_PERIODS" {
+                    field.hint = "Calendar periods start over at midnight and on the 1st, in the \
+                                  server's time zone. Rolling periods count the last 24 hours or \
+                                  30 days."
+                        .to_owned();
+                }
+                if spec.name == "QUOTA_COUNTS" {
+                    field.hint = "Download: from the server to the user. Upload: from the user \
+                                  to the server."
+                        .to_owned();
+                }
+                if spec.name == "QUOTA_WARN_PERCENT" {
+                    field.hint = "50 to 99. Empty for 80. A user who passes this share of an \
+                                  allowance sets off one alert per period."
+                        .to_owned();
+                }
+                if spec.name == "ONBOARDING_LINK_HOURS" {
+                    field.hint = "1 to 168 hours. Empty for 72. A link works once. Sending a new \
+                                  one cancels the old one."
+                        .to_owned();
+                }
+                if spec.name == "ONBOARDING_EMAIL_KIT" {
+                    field.hint = "Off: printed kit only. On: offers to email it, with the \
+                                  password and authenticator key only when checked."
+                        .to_owned();
+                }
+                if spec.name == "BACKUP_SERVERS" && !servers.is_empty() {
+                    field.hint.push_str(&format!(
+                        " Every server of this cluster uses the list: {}. Give each the address \
+                         clients use to reach it.",
+                        servers.join(", ")
+                    ));
+                }
                 if field.pending {
                     pending += 1;
                 }
@@ -4274,7 +5107,7 @@ async fn server_settings_view(app: &App, who: &Who, notice: Option<Notice>) -> R
                     None => sections.push(SettingsSection {
                         id: format!("section-{}", sections.len()),
                         title: spec.section,
-                        note: section_note(spec.section),
+                        note: section_note(spec.section, &setting.source),
                         fields: vec![field],
                     }),
                 }
@@ -4282,12 +5115,78 @@ async fn server_settings_view(app: &App, who: &Who, notice: Option<Notice>) -> R
             Some(sections)
         }
     };
+    // Every section is a tab; the page shows the one `tab` names, or the
+    // first.
+    let current = match (tab, sections.as_ref().and_then(|sections| sections.first())) {
+        (Some(tab), _) => tab.to_owned(),
+        (None, Some(first)) => section_slug(first.title),
+        (None, None) => String::new(),
+    };
+    let tabs: Vec<SettingsTab> = match &sections {
+        Some(sections) => sections
+            .iter()
+            .map(|section| {
+                let slug = section_slug(section.title);
+                SettingsTab {
+                    label: section.title,
+                    icon: section_icon(section.title),
+                    current: slug == current,
+                    href: format!("/settings/{slug}"),
+                }
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let sections = sections.map(|sections| {
+        sections
+            .into_iter()
+            .filter(|section| section_slug(section.title) == current)
+            .collect::<Vec<_>>()
+    });
+    if tab.is_some() && sections.as_ref().is_some_and(Vec::is_empty) {
+        return plain(StatusCode::NOT_FOUND, "The Settings page has no such tab.");
+    }
+    // The Metrics tab also lists the tokens, which only owners manage.
+    let metrics_tokens = if current == metrics_page::TAB && matches!(who.role, Role::Owner) {
+        let answer = app
+            .helper
+            .call(Ask::MetricsTokens {
+                session: who.session.clone(),
+            })
+            .await;
+        match answer {
+            Ok(Answer::MetricsTokens { tokens }) => Some(metrics_page::rows(tokens)),
+            Ok(Answer::Denied) => return see_other("/login", &[]),
+            Ok(Answer::Invalid { message }) => {
+                return plain(StatusCode::FORBIDDEN, &sentence(&message));
+            }
+            Ok(other) => {
+                return failure(&format!(
+                    "the helper replied to a request for the metrics tokens with {other:?}"
+                ));
+            }
+            Err(error) => return failure(&error),
+        }
+    } else {
+        None
+    };
+    // The Backups tab also makes and restores backups, which only owners do.
+    let backups = if current == backups_page::TAB && matches!(who.role, Role::Owner) {
+        match backups_page::card(app, who).await {
+            Ok(card) => Some(card),
+            Err(response) => return *response,
+        }
+    } else {
+        None
+    };
     html(&ServerSettingsPage {
         title: "Settings - OpenConnect admin",
         page: app.links(),
         shell: shell(app, who, "/settings"),
         notice,
         sections,
+        tabs,
+        tab: current,
         pending,
         pending_text: match pending {
             1 => "1 saved setting waits for the next container start.".to_owned(),
@@ -4295,6 +5194,11 @@ async fn server_settings_view(app: &App, who: &Who, notice: Option<Notice>) -> R
         },
         csrf: who.csrf.clone(),
         warning_icon: icons::WARNING,
+        sign_on_off,
+        metrics_tokens,
+        made_token,
+        copy_icon: icons::COPY,
+        backups,
     })
 }
 
@@ -4303,7 +5207,27 @@ async fn server_settings_page(
     Query(query): Query<DoneQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let who = match signed_in(&app, &headers).await {
+    server_settings_tab_view(&app, query, &headers, None).await
+}
+
+async fn server_settings_tab(
+    State(app): State<App>,
+    Path(tab): Path<String>,
+    Query(query): Query<DoneQuery>,
+    headers: HeaderMap,
+) -> Response {
+    server_settings_tab_view(&app, query, &headers, Some(&tab)).await
+}
+
+/// The Settings page's tab `tab`, or its first, with what `query` says a
+/// save did.
+async fn server_settings_tab_view(
+    app: &App,
+    query: DoneQuery,
+    headers: &HeaderMap,
+    tab: Option<&str>,
+) -> Response {
+    let who = match signed_in(app, headers).await {
         Ok(Some(who)) => who,
         Ok(None) => return see_other("/login", &[]),
         Err(error) => return failure(&error),
@@ -4312,16 +5236,20 @@ async fn server_settings_page(
         return see_other(who.landing(), &[]);
     }
     let notice = match query.done.as_deref() {
-        Some("reloaded") => Some(Notice::done(
-            "Saved. ocserv reloaded, so new connections get the new settings; connected users \
-             keep their sessions.",
+        Some("reloaded") => Some(Notice::done("Saved. Applies to new connections.")),
+        Some("waiting") => Some(Notice::done(
+            "Saved. Waiting settings apply at the next start.",
         )),
-        Some("saved") => Some(Notice::done(
-            "Saved. Settings marked as waiting take effect when the container next starts.",
+        Some("saved") => Some(Notice::done("Saved.")),
+        Some("unchanged") => Some(Notice::done("Nothing changed.")),
+        Some("revoked") => Some(Notice::done("Revoked the token.")),
+        Some("restore-staged") => Some(Notice::done(
+            "Checked. Restart the container to restore it.",
         )),
+        Some("restore-cancelled") => Some(Notice::done("Cancelled the restore.")),
         Some(_) | None => None,
     };
-    server_settings_view(&app, &who, notice).await
+    server_settings_view(app, &who, notice, tab).await
 }
 
 async fn save_server_settings(
@@ -4335,16 +5263,30 @@ async fn save_server_settings(
         Err(error) => return failure(&error),
     };
     let mut csrf = None;
+    let mut tab = None;
+    let mut next = None;
     let mut values = Vec::new();
     for (name, value) in form {
-        if name == "csrf" {
-            csrf = Some(value);
-        } else {
-            values.push((name, value));
+        match name.as_str() {
+            "csrf" => csrf = Some(value),
+            "tab" => tab = Some(value),
+            "next" => next = Some(value),
+            _ => values.push((name, value)),
         }
     }
     let Some(csrf) = csrf else {
         return bad_request("the form carried no CSRF token");
+    };
+    // A saved change goes on to the tab the admin chose when the page asked
+    // to save before switching, else back to the tab the form came from; a
+    // refused one stays on that tab, the one with the refused setting.
+    let page = match [next.as_deref(), tab.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|tab| !tab.is_empty() && settings_tab_known(tab))
+    {
+        Some(tab) => format!("/settings/{tab}"),
+        None => "/settings".to_owned(),
     };
     let answer = app
         .helper
@@ -4355,18 +5297,22 @@ async fn save_server_settings(
         })
         .await;
     match answer {
-        Ok(Answer::ServerSettingsSaved { reloaded: true }) => {
-            see_other("/settings?done=reloaded", &[])
-        }
-        Ok(Answer::ServerSettingsSaved { reloaded: false }) => {
-            see_other("/settings?done=saved", &[])
+        Ok(Answer::ServerSettingsSaved { effect }) => {
+            let done = match effect {
+                SettingsEffect::Reloaded => "reloaded",
+                SettingsEffect::NextStart => "waiting",
+                SettingsEffect::AtOnce => "saved",
+                SettingsEffect::Unchanged => "unchanged",
+            };
+            see_other_to(&format!("{page}?done={done}"))
         }
         Ok(Answer::Denied) => see_other("/login", &[]),
         Ok(Answer::Invalid { message }) => {
-            server_settings_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
+            let notice = Some(Notice::refused(sentence(&message)));
+            server_settings_view(&app, &who, notice, tab.as_deref()).await
         }
         Ok(other) => failure(&format!(
-            "the helper answered a settings change with {other:?}"
+            "the helper replied to a settings change with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -4476,10 +5422,23 @@ fn topic_choice(topic: Topic, view: &AlertsView) -> TopicChoice {
         ),
         Topic::Locations => (
             "Location checks",
-            "A sign-in to the VPN or this panel that the location checks refused, or let in \
-             but found unusual, as it happens, with the reasons; and a VPN sign-in let in \
-             because its check could not run."
+            "Each sign-in to the VPN or this panel that the location checks refused or found \
+             unusual, as it happens, with the reasons. Also each VPN sign-in that went through \
+             unchecked because its check could not run."
                 .to_owned(),
+        ),
+        Topic::Quotas => (
+            "Data allowances and last days",
+            match view.owner {
+                true => "When a VPN user passes the alert percentage of a data allowance, set \
+                         on the Quotas tab, or uses one up, once per period. Also when a user's \
+                         last day passes. Owners with a channel get these until they choose here."
+                    .to_owned(),
+                false => "When a VPN user passes the alert percentage of a data allowance, set \
+                          on the Quotas tab, or uses one up, once per period. Also when a user's \
+                          last day passes."
+                    .to_owned(),
+            },
         ),
     };
     TopicChoice {
@@ -4622,8 +5581,8 @@ fn alerts_page_of(app: &App, who: &Who, notice: Option<Notice>, view: AlertsView
     };
     let email_note = match (view.mail_set, view.owner) {
         (true, _) => None,
-        (false, true) => Some("Email needs a mail server; set one on the card below."),
-        (false, false) => Some("Email needs a mail server, which an owner sets on this page."),
+        (false, true) => Some("Email needs a mail server. Set one on the card below."),
+        (false, false) => Some("Email needs a mail server. An owner sets it on this page."),
     };
     AlertsPage {
         title: "Alerts - OpenConnect admin",
@@ -4664,16 +5623,10 @@ async fn alerts_page(
     }
     let notice = match query.done.as_deref() {
         Some("topics") => Some(Notice::done("Saved what alerts you.")),
-        Some("added") => Some(Notice::done(
-            "Added the channel. Send a test to check that it works.",
-        )),
-        Some("test") => Some(Notice::done(
-            "A test message is on its way. Reload this page to see how it went.",
-        )),
+        Some("added") => Some(Notice::done("Added the channel.")),
+        Some("test") => Some(Notice::done("Sent a test. Reload to see the result.")),
         Some("removed") => Some(Notice::done("Removed the channel.")),
-        Some("mail") => Some(Notice::done(
-            "Saved the mail server. Send a test to an email channel to check it.",
-        )),
+        Some("mail") => Some(Notice::done("Saved the mail server.")),
         Some("mail_removed") => Some(Notice::done("Removed the mail server.")),
         Some(_) | None => None,
     };
@@ -4691,7 +5644,7 @@ async fn alerts_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
         Ok(Answer::Alerts { view }) => html(&alerts_page_of(app, who, notice, *view)),
         Ok(Answer::Denied) => see_other("/login", &[]),
         Ok(other) => failure(&format!(
-            "the helper answered an alerts request with {other:?}"
+            "the helper replied to an alerts request with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -4712,7 +5665,7 @@ async fn alerts_answer(
             alerts_view(app, who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
-            "the helper answered a change to alerts with {other:?}"
+            "the helper replied to a change to alerts with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -4965,11 +5918,23 @@ struct AccountPage {
     location_icon: &'static str,
 }
 
-/// One of the admin's passkeys as the Account page lists it.
+/// A passkey as an Account page, the portal's included, or a VPN user's
+/// settings page lists it.
 struct PasskeyRow {
     name: String,
     added: Stamp,
     last_used: Option<Stamp>,
+}
+
+fn passkey_rows(views: Vec<PasskeyView>) -> Vec<PasskeyRow> {
+    views
+        .into_iter()
+        .map(|view| PasskeyRow {
+            name: view.name,
+            added: stamp(view.created),
+            last_used: view.last_used.map(stamp),
+        })
+        .collect()
 }
 
 fn role_scope(role: Role) -> &'static str {
@@ -4995,7 +5960,7 @@ async fn account_page(
     }
     let notice = match query.done.as_deref() {
         Some("password") => Some(Notice::done(
-            "Changed your password. Your other sessions have ended.",
+            "Changed your password and ended your other sessions.",
         )),
         Some("app") => Some(Notice::done("Your authenticator app is on.")),
         Some("passkey") => Some(Notice::done("Added your passkey.")),
@@ -5032,7 +5997,7 @@ async fn account_view(app: &App, who: &Who, notice: Option<Notice>) -> Response 
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
-                "the helper answered an account request with {other:?}"
+                "the helper replied to an account request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -5057,14 +6022,7 @@ async fn account_view(app: &App, who: &Who, notice: Option<Notice>) -> Response 
         last_login: admin.last_login.map(stamp),
         authenticator_app: admin.authenticator_app,
         passkey_room: passkeys.len() < passkey::MAX_PASSKEYS,
-        passkeys: passkeys
-            .into_iter()
-            .map(|view| PasskeyRow {
-                name: view.name,
-                added: stamp(view.created),
-                last_used: view.last_used.map(stamp),
-            })
-            .collect(),
+        passkeys: passkey_rows(passkeys),
         passkeys_unavailable: passkeys_unavailable
             .map(|reason| sentence(&format!("passkeys cannot be used here: {reason}"))),
         max_passkeys: passkey::MAX_PASSKEYS,
@@ -5124,7 +6082,7 @@ async fn add_passkey_begin(
         }
         Ok(Answer::Denied) => json_error(StatusCode::UNAUTHORIZED, SESSION_ENDED, &[]),
         Ok(other) => failure(&format!(
-            "the helper answered the start of a passkey with {other:?}"
+            "the helper replied to the start of a passkey with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -5167,7 +6125,9 @@ async fn add_passkey_finish(
             json_error(StatusCode::BAD_REQUEST, &sentence(&message), &[])
         }
         Ok(Answer::Denied) => json_error(StatusCode::UNAUTHORIZED, SESSION_ENDED, &[]),
-        Ok(other) => failure(&format!("the helper answered a new passkey with {other:?}")),
+        Ok(other) => failure(&format!(
+            "the helper replied to a new passkey with {other:?}"
+        )),
         Err(error) => failure(&error),
     }
 }
@@ -5197,7 +6157,7 @@ async fn remove_passkey(
         }
         Ok(Answer::Denied) => see_other("/login", &[]),
         Ok(other) => failure(&format!(
-            "the helper answered a passkey removal with {other:?}"
+            "the helper replied to a passkey removal with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -5229,7 +6189,7 @@ async fn end_other_sessions(
         Ok(Answer::Done) => see_other("/account?done=signed_out", &[]),
         Ok(Answer::Denied) => see_other("/login", &[]),
         Ok(other) => failure(&format!(
-            "the helper answered a sign-out elsewhere with {other:?}"
+            "the helper replied to a sign-out elsewhere with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -5255,7 +6215,10 @@ async fn groups_page(
     }
     let notice = match query.done.as_deref() {
         Some("removed") => Some(Notice::done(
-            "Removed the group's settings. Its members take the server's settings from their next connection.",
+            "Removed the group's settings. Applies from the next connection.",
+        )),
+        Some("sign-in") => Some(Notice::done(
+            "Saved the sign-in groups. Shown from the next sign-in.",
         )),
         Some(_) | None => None,
     };
@@ -5271,16 +6234,17 @@ async fn groups_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
             session: who.session.clone(),
         })
         .await;
-    let (groups, server, readable) = match answer {
+    let (groups, server, readable, sign_in) = match answer {
         Ok(Answer::Groups {
             groups,
             server,
             readable,
-        }) => (groups, server, readable),
+            sign_in,
+        }) => (groups, server, readable, sign_in),
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
-                "the helper answered a group list request with {other:?}"
+                "the helper replied to a group list request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -5292,7 +6256,23 @@ async fn groups_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
                 Some(settings) => settings.over(&server),
                 None => server.clone(),
             };
+            let offer = sign_in
+                .groups
+                .iter()
+                .find(|(name, _)| *name == group.name)
+                .map(|(_, label)| label.clone());
             GroupCard {
+                sign_in: match (sign_in.known, &offer) {
+                    (false, _) => "Set outside the panel".to_owned(),
+                    (true, Some(Some(label))) => format!("Offered as {label}"),
+                    (true, Some(None)) => "Offered".to_owned(),
+                    (true, None) => "Not offered".to_owned(),
+                },
+                offered: offer.is_some(),
+                label: match offer {
+                    Some(Some(label)) => label,
+                    Some(None) | None => String::new(),
+                },
                 members: match group.members.as_slice() {
                     [] => "No members yet".to_owned(),
                     [one] => format!("1 member: {one}"),
@@ -5320,11 +6300,63 @@ async fn groups_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
         shell: shell(app, who, "/groups"),
         notice,
         cards,
-        can_operate: !matches!(who.role, Role::Viewer),
+        can_operate: !matches!(who.role, Role::Viewer) && who.accepts_changes(),
+        can_offer: matches!(who.role, Role::Owner)
+            && who.accepts_changes()
+            && sign_in.locked.is_none(),
+        sign_in_locked: sign_in.locked,
         csrf: who.csrf.clone(),
         readable,
         group_icon: icons::USERS_THREE,
     })
+}
+
+#[derive(Deserialize)]
+struct SignInGroupForm {
+    csrf: String,
+    offered: String,
+    label: String,
+}
+
+/// Offers a group at sign-in under the name typed, or stops offering it,
+/// from the group's dialog on the Groups page.
+async fn set_sign_in_group(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<SignInGroupForm>,
+) -> Response {
+    let who = match signed_in(&app, &headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let offered = match form.offered.as_str() {
+        "yes" => true,
+        "no" => false,
+        other => return bad_request(&format!("'{other}' is not yes or no")),
+    };
+    let answer = app
+        .helper
+        .call(Ask::SetSignInGroup {
+            session: who.session.clone(),
+            csrf: form.csrf,
+            group: name,
+            offered,
+            label: form.label,
+        })
+        .await;
+    match answer {
+        Ok(Answer::ServerSettingsSaved { .. }) => see_other("/groups?done=sign-in", &[]),
+        Ok(Answer::Denied) => see_other("/login", &[]),
+        Ok(Answer::Invalid { message }) => {
+            groups_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to a change to the groups offered at sign-in with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
 }
 
 #[derive(Deserialize)]
@@ -5372,7 +6404,7 @@ async fn create_group(
         }
         Ok(other) => {
             return failure(&format!(
-                "the helper answered a settings request with {other:?}"
+                "the helper replied to a settings request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -5385,6 +6417,7 @@ async fn create_group(
             owner: Owner::Group,
             name: name.clone(),
             form: Some(OverridesForm::default()),
+            section: None,
         })
         .await;
     match answer {
@@ -5393,7 +6426,7 @@ async fn create_group(
         Ok(Answer::Invalid { message }) => {
             groups_view(&app, &who, Some(Notice::refused(sentence(&message)))).await
         }
-        Ok(other) => failure(&format!("the helper answered a new group with {other:?}")),
+        Ok(other) => failure(&format!("the helper replied to a new group with {other:?}")),
         Err(error) => failure(&error),
     }
 }
@@ -5421,10 +6454,97 @@ struct SettingsPage {
     values: OverridesForm,
     /// What each empty field takes instead, in words.
     inherits: Inherits,
-    /// The further options this owner takes, and whether any is set, which
-    /// opens their section.
+    /// The tabs the options are in, and the one shown: its name in the form
+    /// and its title.
+    tabs: Vec<SettingsTab>,
+    section: &'static str,
+    section_title: &'static str,
+    /// The further options on the shown tab that this owner takes.
     extras: Vec<ExtraField>,
-    extras_open: bool,
+    /// The user's or group's name.
+    name: String,
+    /// The data allowance and last day: the owner's own, as the form shows
+    /// them, and for a user the ones that apply to them.
+    limit: LimitView,
+    /// The allowance form's address.
+    limit_action: String,
+    /// For a user, the kept events naming them, newest first, and how long
+    /// events are kept, in words.
+    sign_ins: Vec<EventRow>,
+    kept: String,
+    /// Why the sign-ins show no countries, and whose data names them.
+    countries_note: Option<String>,
+    country_credit: &'static str,
+    /// For a user, the devices the location checks recorded them signing in
+    /// from, latest first, and the Forget form's address.
+    devices: Vec<DeviceRow>,
+    forget_action: String,
+    /// For a user, the email their onboarding goes to, empty for none, and
+    /// the Email form's address.
+    email: String,
+    email_action: String,
+    /// For a user, the other emails a setup link went to, and the address of
+    /// the form that removes one.
+    others: Vec<String>,
+    remove_email_action: String,
+    /// For a user, the passkeys they added on the user portal; whether the
+    /// page shows them, while the portal offers passkeys or the user has
+    /// some; and the Remove form's address.
+    portal_passkeys: Vec<PasskeyRow>,
+    show_portal_passkeys: bool,
+    portal_passkey_action: String,
+}
+
+/// A device a VPN user signed in from, as their settings page lists it.
+struct DeviceRow {
+    /// What the Forget form names.
+    fingerprint: String,
+    /// The device's name, or what else its client reported when it gave
+    /// none; whether it is the name, shown in monospace.
+    title: String,
+    named: bool,
+    /// The rest of what its client reported at the latest sign-in.
+    details: String,
+    icon: &'static str,
+    /// When it was first and last seen, as RFC 3339 UTC timestamps and as
+    /// dates and times in UTC, which the page's script shows in local time.
+    first_stamp: String,
+    first_text: String,
+    last_stamp: String,
+    last_text: String,
+}
+
+fn device_row(view: &DeviceView) -> DeviceRow {
+    let device = &view.device;
+    let platform = device.platform_words();
+    let (title, named) = match (&device.name, &platform, &device.agent) {
+        (Some(name), _, _) => (name.clone(), true),
+        (None, Some(platform), _) => (platform.clone(), false),
+        (None, None, Some(agent)) => (agent.clone(), false),
+        (None, None, None) => ("Unnamed device".to_owned(), false),
+    };
+    let details: Vec<String> = [platform, device.agent.clone()]
+        .into_iter()
+        .flatten()
+        .filter(|part| *part != title)
+        .collect();
+    let icon = match device.platform.as_deref() {
+        Some("apple-ios" | "android") => icons::PHONE,
+        Some(_) | None => icons::LAPTOP,
+    };
+    let first_stamp = clock::rfc3339(view.first_seen);
+    let last_stamp = clock::rfc3339(view.last_seen);
+    DeviceRow {
+        fingerprint: view.fingerprint.clone(),
+        title,
+        named,
+        details: details.join(" · "),
+        icon,
+        first_text: first_stamp.replace('T', " ").replace('Z', ""),
+        first_stamp,
+        last_text: last_stamp.replace('T', " ").replace('Z', ""),
+        last_stamp,
+    }
 }
 
 /// One of the further options as the settings page asks for it.
@@ -5438,16 +6558,21 @@ struct ExtraField {
     input: &'static str,
     /// What an empty field takes, in words.
     inherits: String,
+    /// [`ADDS_TO_THE_GROUPS`] when the user's group sets this list, else
+    /// empty.
+    adds: &'static str,
     hint: &'static str,
     /// The unit symbol shown beside a measured number, as "s"; empty for
     /// other fields.
     unit: &'static str,
 }
 
-/// The further options `owner` takes, with their values in `values` and
-/// what each takes when empty: the group's value, else the server's.
+/// The further options on `section`'s tab that `owner` takes, with their
+/// values in `values` and what each takes when empty: the group's value,
+/// else the server's. Under a list the group sets, it adds that the user's
+/// entries add to it.
 fn extra_fields_of(
-    owner: Owner,
+    (owner, section): (Owner, Section),
     values: &BTreeMap<String, String>,
     group: Option<&str>,
     group_settings: Option<&Overrides>,
@@ -5466,38 +6591,44 @@ fn extra_fields_of(
     };
     extras::EXTRAS
         .iter()
-        .filter(|extra| extra.only.is_none_or(|only| only == owner))
+        .filter(|extra| extra.section == section && extra.only.is_none_or(|only| only == owner))
         .map(|extra| {
             let from_group = group_settings.and_then(|settings| settings.extra.get(extra.option));
             let inherits = match (from_group, group, server.extra.get(extra.option)) {
                 (Some(found), Some(group), _) => {
-                    format!("{} from the group {group}", shown(extra, found))
+                    format!("{}, from the group {group}", shown(extra, found))
                 }
-                (_, _, Some(found)) => format!("{} from the server", shown(extra, found)),
+                (_, _, Some(found)) => format!("{}, from the server", shown(extra, found)),
                 _ => "not set".to_owned(),
+            };
+            let adds = match (from_group, group) {
+                (Some(_), Some(_)) if overrides::ADDED_UP.contains(&extra.option) => {
+                    ADDS_TO_THE_GROUPS
+                }
+                (Some(_) | None, _) => "",
             };
             let (input, hint) = match extra.kind {
                 ExtraKind::Switch => ("switch", ""),
                 ExtraKind::Domains => ("list", "One domain per line."),
-                ExtraKind::Networks => ("list", "One network per line, as 10.0.0.0/8."),
+                ExtraKind::Networks => ("list", "One network per line, such as 10.0.0.0/8."),
                 ExtraKind::Seconds => ("line", ""),
                 ExtraKind::Number { .. } => ("line", "A whole number."),
                 ExtraKind::Address => ("line", "An IP address."),
                 ExtraKind::Address6 => ("line", "An IPv6 address inside the VPN's IPv6 pool."),
                 ExtraKind::Pool => (
                     "line",
-                    "A private network of this group's own, as 10.20.0.0/24, overlapping no \
-                     other pool. The firewall takes it at the next container start.",
+                    "A private network for this group only, such as 10.20.0.0/24. It must not \
+                     overlap another pool. The firewall uses it from the next container start.",
                 ),
                 ExtraKind::Ports => (
                     "line",
-                    "Rules like tcp(443), udp(53); put them inside !( ) to block those ports \
+                    "Rules such as tcp(443), udp(53). Put them inside !( ) to block those ports \
                      instead.",
                 ),
                 ExtraKind::Published => (
                     "list",
-                    "One network per line, as 10.10.0.0/24, reached through this user's \
-                     sessions. Site-to-site rules decide who reaches them.",
+                    "One network per line, such as 10.10.0.0/24, reached through this user's \
+                     VPN connection. Rules on the Sites page decide who can reach them.",
                 ),
             };
             ExtraField {
@@ -5510,6 +6641,7 @@ fn extra_fields_of(
                 },
                 input,
                 inherits,
+                adds,
                 hint,
                 unit: if matches!(extra.kind, ExtraKind::Seconds) {
                     "s"
@@ -5521,9 +6653,19 @@ fn extra_fields_of(
         .collect()
 }
 
+/// What a user's settings page says under a list their group's file sets:
+/// ocserv adds the user's entries to the group's.
+const ADDS_TO_THE_GROUPS: &str =
+    "Values set here are added to the group's. The group's values always apply.";
+
 struct Inherits {
     routes: String,
+    /// [`ADDS_TO_THE_GROUPS`] when the user's group sets routes, else empty.
+    routes_add: &'static str,
     dns: String,
+    /// [`ADDS_TO_THE_GROUPS`] when the user's group sets DNS servers, else
+    /// empty.
+    dns_add: &'static str,
     download: String,
     upload: String,
     restrict: String,
@@ -5534,6 +6676,10 @@ struct SettingsForm {
     csrf: String,
     /// "save" or "remove".
     action: String,
+    /// The tab the form is on, whose fields alone it saves; empty for a form
+    /// with every field.
+    #[serde(default)]
+    section: String,
     #[serde(default)]
     fixed_ipv4: String,
     #[serde(default)]
@@ -5563,58 +6709,38 @@ fn extra_fields(fields: BTreeMap<String, String>) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// A user's or group's settings as the form shows them: an unset value is
-/// an empty field.
-fn form_values(settings: &Overrides) -> OverridesForm {
-    let limit = |limit: Option<u64>| match limit {
-        Some(bytes) => overrides::megabits(bytes),
-        None => String::new(),
-    };
-    OverridesForm {
-        fixed_ipv4: match &settings.fixed_ipv4 {
-            Some(address) => address.clone(),
-            None => String::new(),
-        },
-        routes: settings.routes.join("\n"),
-        dns: settings.dns.join("\n"),
-        download: limit(settings.download),
-        upload: limit(settings.upload),
-        restrict: match settings.restrict {
-            Some(true) => "yes".to_owned(),
-            Some(false) => "no".to_owned(),
-            None => "inherit".to_owned(),
-        },
-        extra: extra_values(&settings.extra),
+/// The icon of a settings page's tab. A tab that shares its subject with a
+/// tab of the server's Settings page takes that tab's icon: the routes the
+/// Tunnel and firewall wall, DNS the address book, and Sessions the
+/// Connections plugs.
+fn settings_section_icon(section: Section) -> &'static str {
+    match section {
+        Section::Addresses => icons::WALL,
+        Section::Dns => icons::ADDRESS_BOOK,
+        Section::Speed => icons::GAUGE,
+        Section::Sessions => icons::PLUGS,
     }
 }
 
-/// The further options as their form fields show them: a switch as on or
-/// off, a list one value per line.
-fn extra_values(extra: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, String> {
-    extra
-        .iter()
-        .map(|(option, values)| {
-            let switch =
-                extras::extra_of(option).is_some_and(|extra| extra.kind == ExtraKind::Switch);
-            let text = match (switch, values.as_slice()) {
-                (true, [value]) if value == "true" => "on".to_owned(),
-                (true, [value]) if value == "false" => "off".to_owned(),
-                _ => values.join("\n"),
-            };
-            (option.clone(), text)
-        })
-        .collect()
+/// The address of `section`'s tab on the settings page of `owner` `name`.
+fn settings_section_href(owner: Owner, name: &str, section: Section) -> String {
+    match owner {
+        Owner::User => format!("/users/{name}/settings/{}", section.slug()),
+        Owner::Group => format!("/groups/{name}/{}", section.slug()),
+    }
 }
 
-/// The settings page of a user or group. `typed` is a refused form's
-/// values, shown again instead of the saved ones.
+/// The settings page of a user or group, showing `section`'s tab.
+/// `typed` and `typed_limit` are a refused form's values, shown again
+/// instead of the saved ones.
 async fn settings_view(
     app: &App,
     who: &Who,
-    owner: Owner,
-    name: &str,
+    (owner, name): (Owner, &str),
+    section: Section,
     notice: Option<Notice>,
     typed: Option<OverridesForm>,
+    typed_limit: Option<LimitForm>,
 ) -> Response {
     let answer = app
         .helper
@@ -5638,24 +6764,136 @@ async fn settings_view(
         }
         Ok(other) => {
             return failure(&format!(
-                "the helper answered a settings request with {other:?}"
+                "the helper replied to a settings request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
     };
+    let answer = app
+        .helper
+        .call(Ask::GetLimit {
+            session: who.session.clone(),
+            owner,
+            name: name.to_owned(),
+        })
+        .await;
+    let mut limit = match answer {
+        Ok(Answer::Limit { view }) => *view,
+        Ok(Answer::Denied) => return see_other("/login", &[]),
+        Ok(Answer::Invalid { message }) => {
+            return plain(StatusCode::NOT_FOUND, &sentence(&message));
+        }
+        Ok(other) => {
+            return failure(&format!(
+                "the helper replied to a request for a data allowance with {other:?}"
+            ));
+        }
+        Err(error) => return failure(&error),
+    };
+    if let Some(typed) = typed_limit {
+        limit.own = typed;
+    }
+    let limit_action = match owner {
+        Owner::User => format!("/users/{name}/limit"),
+        Owner::Group => format!("/groups/{name}/limit"),
+    };
+    let (events, keep_hours, places) = match owner {
+        Owner::User => {
+            let answer = app
+                .helper
+                .call(Ask::UserEvents {
+                    session: who.session.clone(),
+                    name: name.to_owned(),
+                })
+                .await;
+            match answer {
+                Ok(Answer::Events {
+                    events,
+                    hours,
+                    places,
+                }) => (events, hours, Places::of(places)),
+                Ok(Answer::Denied) => return see_other("/login", &[]),
+                Ok(other) => {
+                    return failure(&format!(
+                        "the helper replied to a request for a user's events with {other:?}"
+                    ));
+                }
+                Err(error) => return failure(&error),
+            }
+        }
+        Owner::Group => (Vec::new(), 0, Places::none()),
+    };
+    let sign_ins = events
+        .iter()
+        .map(|logged| event_row(logged, &places, &app.assets))
+        .collect();
+    let devices = match owner {
+        Owner::User => {
+            let answer = app
+                .helper
+                .call(Ask::UserDevices {
+                    session: who.session.clone(),
+                    name: name.to_owned(),
+                })
+                .await;
+            match answer {
+                Ok(Answer::Devices { devices }) => devices.iter().map(device_row).collect(),
+                Ok(Answer::Denied) => return see_other("/login", &[]),
+                Ok(other) => {
+                    return failure(&format!(
+                        "the helper replied to a request for a user's devices with {other:?}"
+                    ));
+                }
+                Err(error) => return failure(&error),
+            }
+        }
+        Owner::Group => Vec::new(),
+    };
+    let (email, others, portal_passkeys, passkeys_offered) = match owner {
+        Owner::User => {
+            let answer = app
+                .helper
+                .call(Ask::UserProfile {
+                    session: who.session.clone(),
+                    name: name.to_owned(),
+                })
+                .await;
+            match answer {
+                Ok(Answer::Profile {
+                    email,
+                    others,
+                    passkeys,
+                    passkeys_offered,
+                }) => (
+                    email.into_iter().collect::<String>(),
+                    others,
+                    passkey_rows(passkeys),
+                    passkeys_offered,
+                ),
+                Ok(Answer::Denied) => return see_other("/login", &[]),
+                Ok(other) => {
+                    return failure(&format!(
+                        "the helper replied to a request for a user's profile with {other:?}"
+                    ));
+                }
+                Err(error) => return failure(&error),
+            }
+        }
+        Owner::Group => (String::new(), Vec::new(), Vec::new(), false),
+    };
+    let show_portal_passkeys = passkeys_offered || !portal_passkeys.is_empty();
     let (heading, intro, action, back, back_label) = match owner {
         Owner::User => (
             format!("Settings for {name}"),
             match &group {
                 Some(group) => format!(
-                    "These settings apply to {name} only and win over those of the group \
-                     {group} and of the server. Each empty field takes the value shown under \
-                     it. ocserv reads them when {name} next connects."
+                    "Applies to {name} only, over the group {group} and the server. Lists such \
+                     as routes and DNS servers are added to the group's. Empty fields use the \
+                     value shown. Changes apply at the next connection."
                 ),
                 None => format!(
-                    "These settings apply to {name} only and win over the server's. Each \
-                     empty field takes the value shown under it. ocserv reads them when {name} \
-                     next connects."
+                    "Applies to {name} only, over the server. Empty fields use the value shown. \
+                     Changes apply at the next connection."
                 ),
             },
             format!("/users/{name}/settings"),
@@ -5665,9 +6903,9 @@ async fn settings_view(
         Owner::Group => (
             format!("Settings for the group {name}"),
             format!(
-                "These settings apply to every member of {name} and win over the server's; \
-                 a member's own settings win over them. Each empty field takes the server's \
-                 value, shown under it. ocserv reads them when a member next connects."
+                "Applies to every member of {name}, over the server. A member's own settings \
+                 override these, and lists are combined. Empty fields use the server's value, \
+                 shown. Changes apply at a member's next connection."
             ),
             format!("/groups/{name}"),
             "/groups",
@@ -5677,16 +6915,25 @@ async fn settings_view(
     let inherits = inherits(group.as_deref(), group_settings.as_deref(), &server);
     let values = match (typed, &own) {
         (Some(typed), _) => typed,
-        (None, Some(own)) => form_values(own),
-        (None, None) => form_values(&Overrides::default()),
+        (None, Some(own)) => own.form(),
+        (None, None) => Overrides::default().form(),
     };
     let extras = extra_fields_of(
-        owner,
+        (owner, section),
         &values.extra,
         group.as_deref(),
         group_settings.as_deref(),
         &server,
     );
+    let tabs = Section::ALL
+        .into_iter()
+        .map(|tab| SettingsTab {
+            label: tab.title(),
+            icon: settings_section_icon(tab),
+            href: settings_section_href(owner, name, tab),
+            current: tab == section,
+        })
+        .collect();
     html(&SettingsPage {
         title: "Settings - OpenConnect admin",
         page: app.links(),
@@ -5700,17 +6947,37 @@ async fn settings_view(
         is_user: owner == Owner::User,
         has_file: own.is_some(),
         readable,
-        can_operate: !matches!(who.role, Role::Viewer),
+        can_operate: !matches!(who.role, Role::Viewer) && who.accepts_changes(),
         csrf: who.csrf.clone(),
         values,
         inherits,
-        extras_open: extras.iter().any(|field| !field.value.is_empty()),
+        tabs,
+        section: section.slug(),
+        section_title: section.title(),
         extras,
+        name: name.to_owned(),
+        limit,
+        limit_action,
+        sign_ins,
+        kept: span(keep_hours.saturating_mul(3600)),
+        countries_note: places.note(),
+        country_credit: places.credit,
+        devices,
+        forget_action: format!("/users/{name}/devices/forget"),
+        email,
+        email_action: format!("/users/{name}/email"),
+        others,
+        remove_email_action: format!("/users/{name}/email/remove"),
+        portal_passkeys,
+        show_portal_passkeys,
+        portal_passkey_action: format!("/users/{name}/passkeys/remove"),
     })
 }
 
 /// What each empty field takes, with where it comes from: the group's own
-/// value when `group` sets one, the server's otherwise.
+/// value when `group` sets one, the server's otherwise. Under routes and
+/// DNS servers the group sets, it adds that the user's entries add to
+/// them, as ocserv adds them up.
 fn inherits(
     group: Option<&str>,
     group_settings: Option<&Overrides>,
@@ -5724,6 +6991,10 @@ fn inherits(
     let from = |group_sets: bool| match (group, group_sets) {
         (Some(group), true) => format!("from the group {group}"),
         (Some(_) | None, _) => "from the server".to_owned(),
+    };
+    let adds = |list: &[String]| match (group, list.is_empty()) {
+        (Some(_), false) => ADDS_TO_THE_GROUPS,
+        (Some(_), true) | (None, _) => "",
     };
     let (routes, routes_from) = if set.routes.is_empty() {
         (&server.routes, from(false))
@@ -5749,6 +7020,8 @@ fn inherits(
     };
     Inherits {
         routes: format!("{}, {routes_from}", routes_text(routes)),
+        routes_add: adds(&set.routes),
+        dns_add: adds(&set.dns),
         dns: if dns.is_empty() {
             format!("none, {dns_from}")
         } else {
@@ -5759,8 +7032,8 @@ fn inherits(
         restrict: format!(
             "{}, {restrict_from}",
             match restrict {
-                Some(true) => "held to its routes",
-                Some(false) | None => "not held to its routes",
+                Some(true) => "restricted to its routes",
+                Some(false) | None => "not restricted to its routes",
             }
         ),
     }
@@ -5773,16 +7046,101 @@ struct SavedQuery {
 
 fn saved_notice(done: Option<&str>) -> Option<Notice> {
     match done {
-        Some("saved") => Some(Notice::done(
-            "Saved. ocserv applies the settings from the next connection.",
-        )),
-        Some("created") => Some(Notice::done(
-            "Created the group. Set what its members get below, and add members on the VPN users page.",
-        )),
+        Some("saved") => Some(Notice::done("Saved. Applies from the next connection.")),
+        Some("created") => Some(Notice::done("Created the group.")),
         Some("removed") => Some(Notice::done(
-            "Removed the settings. The values now come from the group or the server.",
+            "Removed the settings. Applies from the next connection.",
         )),
+        Some("limit") => Some(Notice::done("Saved the data allowance and last day.")),
+        Some("forgot") => Some(Notice::done("Forgot the device.")),
+        Some("email") => Some(Notice::done("Saved the email.")),
+        Some("email-removed") => Some(Notice::done("Removed the email.")),
+        Some("passkey-removed") => Some(Notice::done("Removed the passkey.")),
         Some(_) | None => None,
+    }
+}
+
+#[derive(Deserialize)]
+struct ForgetForm {
+    csrf: String,
+    fingerprint: String,
+}
+
+/// Forgets one of a VPN user's devices, from their settings page.
+async fn forget_device(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<ForgetForm>,
+) -> Response {
+    let who = match signed_in(&app, &headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let answer = app
+        .helper
+        .call(Ask::ForgetDevice {
+            session: who.session.clone(),
+            csrf: form.csrf,
+            name: name.clone(),
+            fingerprint: form.fingerprint,
+        })
+        .await;
+    match answer {
+        Ok(Answer::Done) => see_other_to(&format!("/users/{name}/settings?done=forgot")),
+        Ok(Answer::Denied) => see_other("/login", &[]),
+        Ok(Answer::Invalid { message }) => {
+            let notice = Some(Notice::refused(sentence(&message)));
+            let page = (Owner::User, name.as_str());
+            settings_view(&app, &who, page, Section::Addresses, notice, None, None).await
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to forgetting a device with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+#[derive(Deserialize)]
+struct RemovePasskeyForm {
+    csrf: String,
+    passkey: String,
+}
+
+/// Removes one of a VPN user's portal passkeys, from their settings page.
+async fn remove_user_passkey(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<RemovePasskeyForm>,
+) -> Response {
+    let who = match signed_in(&app, &headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let answer = app
+        .helper
+        .call(Ask::RemovePortalPasskey {
+            session: who.session.clone(),
+            csrf: form.csrf,
+            name: name.clone(),
+            passkey: form.passkey,
+        })
+        .await;
+    match answer {
+        Ok(Answer::Done) => see_other_to(&format!("/users/{name}/settings?done=passkey-removed")),
+        Ok(Answer::Denied) => see_other("/login", &[]),
+        Ok(Answer::Invalid { message }) => {
+            let notice = Some(Notice::refused(sentence(&message)));
+            let page = (Owner::User, name.as_str());
+            settings_view(&app, &who, page, Section::Addresses, notice, None, None).await
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to removing a portal passkey with {other:?}"
+        )),
+        Err(error) => failure(&error),
     }
 }
 
@@ -5792,7 +7150,24 @@ async fn group_settings_page(
     Query(query): Query<SavedQuery>,
     headers: HeaderMap,
 ) -> Response {
-    settings_page(&app, &headers, Owner::Group, &name, query.done.as_deref()).await
+    let page = (Owner::Group, name.as_str(), Section::Addresses);
+    settings_page(&app, &headers, page, query.done.as_deref()).await
+}
+
+/// A tab of a group's settings page.
+async fn group_settings_tab(
+    State(app): State<App>,
+    Path((name, tab)): Path<(String, String)>,
+    Query(query): Query<SavedQuery>,
+    headers: HeaderMap,
+) -> Response {
+    match Section::from_slug(&tab) {
+        Some(section) => {
+            let page = (Owner::Group, name.as_str(), section);
+            settings_page(&app, &headers, page, query.done.as_deref()).await
+        }
+        None => not_found().await,
+    }
 }
 
 async fn user_settings_page(
@@ -5801,14 +7176,30 @@ async fn user_settings_page(
     Query(query): Query<SavedQuery>,
     headers: HeaderMap,
 ) -> Response {
-    settings_page(&app, &headers, Owner::User, &name, query.done.as_deref()).await
+    let page = (Owner::User, name.as_str(), Section::Addresses);
+    settings_page(&app, &headers, page, query.done.as_deref()).await
+}
+
+/// A tab of a user's settings page.
+async fn user_settings_tab(
+    State(app): State<App>,
+    Path((name, tab)): Path<(String, String)>,
+    Query(query): Query<SavedQuery>,
+    headers: HeaderMap,
+) -> Response {
+    match Section::from_slug(&tab) {
+        Some(section) => {
+            let page = (Owner::User, name.as_str(), section);
+            settings_page(&app, &headers, page, query.done.as_deref()).await
+        }
+        None => not_found().await,
+    }
 }
 
 async fn settings_page(
     app: &App,
     headers: &HeaderMap,
-    owner: Owner,
-    name: &str,
+    (owner, name, section): (Owner, &str, Section),
     done: Option<&str>,
 ) -> Response {
     let who = match signed_in(app, headers).await {
@@ -5819,7 +7210,8 @@ async fn settings_page(
     if who.landing() != "/" {
         return see_other(who.landing(), &[]);
     }
-    settings_view(app, &who, owner, name, saved_notice(done), None).await
+    let notice = saved_notice(done);
+    settings_view(app, &who, (owner, name), section, notice, None, None).await
 }
 
 async fn save_group_settings(
@@ -5857,6 +7249,7 @@ async fn save_settings(
     let SettingsForm {
         csrf,
         action,
+        section,
         fixed_ipv4,
         routes,
         dns,
@@ -5874,6 +7267,13 @@ async fn save_settings(
         restrict,
         extra: extra_fields(extra),
     };
+    let section = match section.as_str() {
+        "" => None,
+        slug => match Section::from_slug(slug) {
+            Some(section) => Some(section),
+            None => return bad_request(&format!("'{slug}' is not a tab of the settings")),
+        },
+    };
     let (sent, done) = match action.as_str() {
         "save" => (Some(typed.clone()), "saved"),
         "remove" => (None, "removed"),
@@ -5887,28 +7287,228 @@ async fn save_settings(
             owner,
             name: name.to_owned(),
             form: sent,
+            section,
         })
         .await;
+    let shown = match section {
+        Some(section) => section,
+        None => Section::Addresses,
+    };
     match answer {
-        Ok(Answer::Done) => match (owner, done) {
-            (Owner::Group, "removed") => see_other("/groups?done=removed", &[]),
-            (Owner::Group, _) => see_other_to(&format!("/groups/{name}?done={done}")),
-            (Owner::User, _) => see_other_to(&format!("/users/{name}/settings?done={done}")),
+        Ok(Answer::Done) => match (owner, done, section) {
+            (Owner::Group, "removed", _) => see_other("/groups?done=removed", &[]),
+            (Owner::Group, _, None) => see_other_to(&format!("/groups/{name}?done={done}")),
+            (Owner::User, _, None) | (Owner::User, "removed", _) => {
+                see_other_to(&format!("/users/{name}/settings?done={done}"))
+            }
+            (Owner::Group | Owner::User, _, Some(section)) => see_other_to(&format!(
+                "{}?done={done}",
+                settings_section_href(owner, name, section)
+            )),
         },
         Ok(Answer::Denied) => see_other("/login", &[]),
         Ok(Answer::Invalid { message }) => {
             settings_view(
                 app,
                 &who,
-                owner,
-                name,
+                (owner, name),
+                shown,
                 Some(Notice::refused(sentence(&message))),
+                Some(typed),
+                None,
+            )
+            .await
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to a change to settings with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+/// The data allowance form of a user's or group's settings page.
+#[derive(Deserialize)]
+struct LimitFields {
+    csrf: String,
+    #[serde(default)]
+    allowance: String,
+    #[serde(default)]
+    per: String,
+    #[serde(default)]
+    last_day: String,
+}
+
+async fn save_group_limit(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<LimitFields>,
+) -> Response {
+    save_limit(&app, &headers, Owner::Group, &name, form).await
+}
+
+#[derive(Deserialize)]
+struct EmailForm {
+    csrf: String,
+    email: String,
+}
+
+/// Saves the email a VPN user's onboarding goes to, and shows their
+/// settings page again with what the helper refused.
+async fn save_user_email(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<EmailForm>,
+) -> Response {
+    let who = match signed_in(&app, &headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let answer = app
+        .helper
+        .call(Ask::ChangeVpnUser {
+            session: who.session.clone(),
+            csrf: form.csrf,
+            change: UserChange::SetEmail {
+                name: name.clone(),
+                email: form.email,
+            },
+        })
+        .await;
+    match answer {
+        Ok(Answer::Done) => see_other_to(&format!("/users/{name}/settings?done=email")),
+        Ok(Answer::Denied) => see_other("/login", &[]),
+        Ok(Answer::Invalid { message }) => {
+            settings_view(
+                &app,
+                &who,
+                (Owner::User, &name),
+                Section::Addresses,
+                Some(Notice::refused(sentence(&message))),
+                None,
+                None,
+            )
+            .await
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to a change to a user's email with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+/// Takes an address off a VPN user's other emails, and shows their
+/// settings page again with what the helper refused.
+async fn remove_user_email(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<EmailForm>,
+) -> Response {
+    let who = match signed_in(&app, &headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let answer = app
+        .helper
+        .call(Ask::ChangeVpnUser {
+            session: who.session.clone(),
+            csrf: form.csrf,
+            change: UserChange::RemoveOtherEmail {
+                name: name.clone(),
+                email: form.email,
+            },
+        })
+        .await;
+    match answer {
+        Ok(Answer::Done) => see_other_to(&format!("/users/{name}/settings?done=email-removed")),
+        Ok(Answer::Denied) => see_other("/login", &[]),
+        Ok(Answer::Invalid { message }) => {
+            settings_view(
+                &app,
+                &who,
+                (Owner::User, &name),
+                Section::Addresses,
+                Some(Notice::refused(sentence(&message))),
+                None,
+                None,
+            )
+            .await
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to the removal of a user's other email with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+async fn save_user_limit(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<LimitFields>,
+) -> Response {
+    save_limit(&app, &headers, Owner::User, &name, form).await
+}
+
+/// Saves a user's or group's data allowance and last day, and shows the
+/// page again with what the helper refused.
+async fn save_limit(
+    app: &App,
+    headers: &HeaderMap,
+    owner: Owner,
+    name: &str,
+    form: LimitFields,
+) -> Response {
+    let who = match signed_in(app, headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let LimitFields {
+        csrf,
+        allowance,
+        per,
+        last_day,
+    } = form;
+    let typed = LimitForm {
+        allowance,
+        per,
+        last_day,
+    };
+    let answer = app
+        .helper
+        .call(Ask::SetLimit {
+            session: who.session.clone(),
+            csrf,
+            owner,
+            name: name.to_owned(),
+            form: typed.clone(),
+        })
+        .await;
+    match answer {
+        Ok(Answer::Done) => match owner {
+            Owner::Group => see_other_to(&format!("/groups/{name}?done=limit")),
+            Owner::User => see_other_to(&format!("/users/{name}/settings?done=limit")),
+        },
+        Ok(Answer::Denied) => see_other("/login", &[]),
+        Ok(Answer::Invalid { message }) => {
+            settings_view(
+                app,
+                &who,
+                (owner, name),
+                Section::Addresses,
+                Some(Notice::refused(sentence(&message))),
+                None,
                 Some(typed),
             )
             .await
         }
         Ok(other) => failure(&format!(
-            "the helper answered a change to settings with {other:?}"
+            "the helper replied to a change to a data allowance with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -5959,7 +7559,7 @@ async fn history_json(
         }
         Ok(other) => {
             return failure(&format!(
-                "the helper answered a history request with {other:?}"
+                "the helper replied to a history request with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -6055,14 +7655,13 @@ async fn login(
             }
         }
         Ok(Answer::SecondFactorNotEnrolled) => refused(
-            "Outside the local networks this panel trusts, a second factor is required, and \
-             this account has none yet. Sign in from a trusted network to set one up, or ask an \
-             owner for help."
+            "A second factor is required outside the trusted networks, and this account has none \
+             yet. Sign in from a trusted network to set one up, or ask an owner for help."
                 .to_owned(),
         ),
         Ok(Answer::LocationRefused) => refused(
-            "This sign-in was refused because it does not fit where this account usually signs \
-             in from. An admin has been alerted."
+            "This sign-in was refused: it does not match where this account usually signs in. \
+             An admin has been alerted."
                 .to_owned(),
         ),
         Ok(Answer::SecondFactorUnavailable { reason }) => refused(format!(
@@ -6073,7 +7672,7 @@ async fn login(
         Ok(Answer::Denied) => refused("The admin name or password is wrong.".to_owned()),
         Ok(Answer::Locked { retry_after }) => refused(locked(retry_after)),
         Ok(Answer::Invalid { message }) => refused(sentence(&message)),
-        Ok(other) => failure(&format!("the helper answered a sign-in with {other:?}")),
+        Ok(other) => failure(&format!("the helper replied to a sign-in with {other:?}")),
         Err(error) => failure(&error),
     }
 }
@@ -6140,7 +7739,7 @@ async fn second_factor_form(app: &App, pending: &str) -> Response {
         Ok(Answer::Denied) => return see_other("/login", &[cleared(PENDING_COOKIE)]),
         Ok(other) => {
             return failure(&format!(
-                "the helper answered a second-factor check with {other:?}"
+                "the helper replied to a second-factor check with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -6213,7 +7812,7 @@ async fn second_factor(
         Ok(Answer::Locked { retry_after }) => start_over(&app, locked(retry_after)),
         Ok(Answer::Invalid { message }) => start_over(&app, sentence(&message)),
         Ok(other) => failure(&format!(
-            "the helper answered a second factor with {other:?}"
+            "the helper replied to a second factor with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -6222,7 +7821,7 @@ async fn second_factor(
 /// What the page's script shows when the waiting sign-in is gone.
 const SIGN_IN_AGAIN: &str = "This sign-in has ended. Sign in again.";
 
-/// A JSON answer for a page's script, setting `cookies`.
+/// A JSON response for a page's script, setting `cookies`.
 fn json_body(status: StatusCode, body: String, cookies: &[HeaderValue]) -> Response {
     let mut response = (status, [(header::CONTENT_TYPE, "application/json")], body).into_response();
     for cookie in cookies {
@@ -6271,7 +7870,7 @@ async fn passkey_sign_in_begin(State(app): State<App>, headers: HeaderMap) -> Re
             json_error(StatusCode::BAD_REQUEST, &sentence(&message), &[])
         }
         Ok(other) => failure(&format!(
-            "the helper answered a passkey prompt for a sign-in with {other:?}"
+            "the helper replied to a passkey prompt for a sign-in with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -6282,7 +7881,7 @@ struct PasskeySignInForm {
     credential: String,
 }
 
-/// Completes the waiting sign-in with the browser's answer to the passkey
+/// Completes the waiting sign-in with the browser's response to the passkey
 /// prompt, and tells the page's script where to go.
 async fn passkey_sign_in(
     State(app): State<App>,
@@ -6325,7 +7924,7 @@ async fn passkey_sign_in(
             &[cleared(PENDING_COOKIE)],
         ),
         Ok(other) => failure(&format!(
-            "the helper answered a passkey sign-in with {other:?}"
+            "the helper replied to a passkey sign-in with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -6413,7 +8012,7 @@ async fn change_password(
         Ok(Answer::Locked { retry_after }) => password_form(&app, &who, Some(locked(retry_after))),
         Ok(Answer::Invalid { message }) => password_form(&app, &who, Some(sentence(&message))),
         Ok(other) => failure(&format!(
-            "the helper answered a password change with {other:?}"
+            "the helper replied to a password change with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -6450,7 +8049,7 @@ async fn enroll_form(app: &App, who: &Who, error: Option<String>) -> Response {
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
-                "the helper answered an enrollment check with {other:?}"
+                "the helper replied to an enrollment check with {other:?}"
             ));
         }
         Err(error) => return failure(&error),
@@ -6461,22 +8060,22 @@ async fn enroll_form(app: &App, who: &Who, error: Option<String>) -> Response {
         (
             "Second factor - OpenConnect admin",
             "Set up a second factor",
-            "Outside the networks this panel trusts, signing in takes your password and then a \
-             second factor. Set up an authenticator app or add a passkey to finish signing in.",
+            "Outside the trusted networks, you sign in with your password and a second factor. \
+             Set up an authenticator app or add a passkey to finish signing in.",
         )
     } else if setting_up {
         (
             "Authenticator app - OpenConnect admin",
             "Set up your authenticator app",
-            "Outside the networks this panel trusts, signing in takes your password and a \
-             six-digit code from an authenticator app. Set one up to finish signing in.",
+            "Outside the trusted networks, you sign in with your password and an authenticator \
+             code. Set up an authenticator app to finish signing in.",
         )
     } else {
         (
             "Authenticator app - OpenConnect admin",
             "Set up your authenticator app",
-            "Signing in from outside the networks this panel trusts takes your password and a \
-             six-digit code from an authenticator app.",
+            "Outside the trusted networks, you sign in with your password and an authenticator \
+             code.",
         )
     };
     html(&EnrollPage {
@@ -6524,7 +8123,7 @@ async fn start_enrollment(
         Ok(Answer::Denied) => see_other("/login", &[]),
         Ok(Answer::Invalid { message }) => enroll_form(&app, &who, Some(sentence(&message))).await,
         Ok(other) => failure(&format!(
-            "the helper answered an enrollment start with {other:?}"
+            "the helper replied to an enrollment start with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -6560,7 +8159,7 @@ async fn confirm_enrollment(
         Ok(Answer::Denied) => see_other("/login", &[]),
         Ok(Answer::Invalid { message }) => enroll_form(&app, &who, Some(sentence(&message))).await,
         Ok(other) => failure(&format!(
-            "the helper answered an enrollment confirmation with {other:?}"
+            "the helper replied to an enrollment confirmation with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -6570,7 +8169,9 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Response {
     match cookie(&headers, SESSION_COOKIE) {
         Ok(Some(session)) => match app.helper.call(Ask::Logout { session }).await {
             Ok(Answer::Done | Answer::Denied) => {}
-            Ok(other) => return failure(&format!("the helper answered a sign-out with {other:?}")),
+            Ok(other) => {
+                return failure(&format!("the helper replied to a sign-out with {other:?}"));
+            }
             Err(error) => return failure(&error),
         },
         Ok(None) => {}
@@ -6593,6 +8194,10 @@ struct PortalLoginPage {
     warning: &'static str,
     /// Whether the page asks for the code rather than the password.
     code_step: bool,
+    /// Whether the page offers a passkey, which needs the portal at a host
+    /// name.
+    passkeys: bool,
+    passkey_icon: &'static str,
 }
 
 /// The header above every page of a signed-in portal session.
@@ -6632,6 +8237,10 @@ struct PortalHomePage {
     groups_label: &'static str,
     groups: String,
     setup: Setup,
+    /// The user's data allowances and last day; none when neither applies.
+    usage: Option<UsageView>,
+    /// Whether the user has used all of an allowance.
+    used_up: bool,
 }
 
 #[derive(Template)]
@@ -6666,9 +8275,18 @@ struct PortalAccountPage {
     codes: bool,
     has_key: bool,
     rows: Vec<PortalSessionRow>,
+    /// The user's portal passkeys; why the portal offers none, when it
+    /// offers none; and whether there is room for another.
+    passkeys: Vec<PasskeyRow>,
+    passkeys_unavailable: Option<String>,
+    passkey_room: bool,
+    max_passkeys: usize,
+    name_chars: usize,
     key_icon: &'static str,
     phone_icon: &'static str,
     plugs_icon: &'static str,
+    passkey_icon: &'static str,
+    warning: &'static str,
 }
 
 /// One of the user's own VPN sessions, as the account page shows it.
@@ -6688,7 +8306,7 @@ struct PortalWho {
     scope: PortalScope,
 }
 
-/// Asks the helper a portal request. A failure inside the helper comes back
+/// Sends the helper a portal request. A failure inside the helper comes back
 /// as an error.
 async fn portal_call(app: &App, request: PortalRequest) -> Result<PortalResponse, String> {
     match app.helper.call(Ask::Portal { request }).await? {
@@ -6697,7 +8315,7 @@ async fn portal_call(app: &App, request: PortalRequest) -> Result<PortalResponse
         } => Err(message),
         Answer::Portal { response } => Ok(response),
         other => Err(format!(
-            "the helper answered a portal request with {other:?}"
+            "the helper replied to a portal request with {other:?}"
         )),
     }
 }
@@ -6719,7 +8337,7 @@ async fn portal_who(app: &App, headers: &HeaderMap) -> Result<Option<PortalWho>,
         PortalResponse::User { scope, .. } => Ok(Some(PortalWho { session, scope })),
         PortalResponse::Denied => Ok(None),
         other => Err(format!(
-            "the helper answered a portal session check with {other:?}"
+            "the helper replied to a portal session check with {other:?}"
         )),
     }
 }
@@ -6733,6 +8351,8 @@ fn portal_login_form(app: &App, name: String, error: Option<String>, code_step: 
         name,
         warning: icons::WARNING,
         code_step,
+        passkeys: app.portal_passkeys,
+        passkey_icon: icons::FINGERPRINT,
     })
 }
 
@@ -6784,7 +8404,7 @@ async fn portal_login(
         Ok(PortalResponse::Locked { retry_after }) => refused(locked(retry_after)),
         Ok(PortalResponse::Invalid { message }) => refused(sentence(&message)),
         Ok(other) => failure(&format!(
-            "the helper answered a portal sign-in with {other:?}"
+            "the helper replied to a portal sign-in with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -6832,7 +8452,9 @@ async fn portal_code(
         }
         Ok(PortalResponse::Locked { retry_after }) => restart(locked(retry_after)),
         Ok(PortalResponse::Invalid { message }) => restart(sentence(&message)),
-        Ok(other) => failure(&format!("the helper answered a portal code with {other:?}")),
+        Ok(other) => failure(&format!(
+            "the helper replied to a portal code with {other:?}"
+        )),
         Err(error) => failure(&error),
     }
 }
@@ -6851,6 +8473,21 @@ async fn portal_home(
     };
     match portal_call(&app, PortalRequest::Home { session }).await {
         Ok(PortalResponse::Home {
+            scope: PortalScope::Setup,
+            user,
+            csrf,
+            needs_key,
+            ..
+        }) => portal_setup_view(
+            &app,
+            SetupStep::Password {
+                user,
+                csrf,
+                needs_key,
+            },
+            None,
+        ),
+        Ok(PortalResponse::Home {
             scope: PortalScope::EnrollKey,
             csrf,
             ..
@@ -6860,14 +8497,29 @@ async fn portal_home(
             csrf,
             kit: Some(kit),
             needs_key,
+            usage,
             ..
         }) => {
-            let notice = (query.done.as_deref() == Some("key")).then(|| {
-                Notice::done(
-                    "Your authenticator app is set up. The VPN asks for its code after your \
-                     password.",
-                )
+            let usage = usage.map(|usage| *usage);
+            let used_up = usage.as_ref().is_some_and(|usage| {
+                usage
+                    .allowances
+                    .iter()
+                    .any(|allowance| allowance.level == "over")
             });
+            let notice = match (query.done.as_deref(), app.portal_passkeys) {
+                (Some("key"), true) => Some(Notice::done(
+                    "Your authenticator app is set up. To sign in here without your password \
+                     next time, add a passkey under Account.",
+                )),
+                (Some("key"), false) => Some(Notice::done("Your authenticator app is set up.")),
+                (Some("password"), true) => Some(Notice::done(
+                    "Your password is set. To sign in here without it next time, add a passkey \
+                     under Account.",
+                )),
+                (Some("password"), false) => Some(Notice::done("Your password is set.")),
+                (Some(_) | None, _) => None,
+            };
             let (groups_label, groups) = groups_of(&kit);
             html(&PortalHomePage {
                 title: "Connect - OpenConnect VPN",
@@ -6883,11 +8535,13 @@ async fn portal_home(
                 groups_label,
                 groups,
                 setup: setup_of(&kit, "your"),
+                usage,
+                used_up,
             })
         }
         Ok(PortalResponse::Denied) => see_other("/login", &[cleared(PORTAL_COOKIE)]),
         Ok(other) => failure(&format!(
-            "the helper answered the portal's home page with {other:?}"
+            "the helper replied to the portal's home page with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -6908,13 +8562,13 @@ fn portal_key_view(
         Err(error) => return failure(&error),
     };
     let intro = match scope {
-        PortalScope::EnrollKey => {
-            "The VPN asks for a six-digit code from an authenticator app after your password, \
-             and you have no authenticator key yet. Set one up to connect."
+        PortalScope::EnrollKey | PortalScope::Setup => {
+            "The VPN asks for a code from an authenticator app after your password. You have \
+             no key yet. Set one up to connect."
         }
         PortalScope::Full => {
-            "The VPN asks for a six-digit code from an authenticator app after your password. \
-             Set one up before you connect."
+            "The VPN asks for a code from an authenticator app after your password. Set one \
+             up before you connect."
         }
     };
     html(&PortalKeyPage {
@@ -6982,7 +8636,7 @@ async fn portal_key_begin(
             false,
         ),
         Ok(other) => failure(&format!(
-            "the helper answered a portal key request with {other:?}"
+            "the helper replied to a portal key request with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -7009,7 +8663,7 @@ async fn portal_key_confirm(
     .await;
     match answer {
         Ok(PortalResponse::Done) => match who.scope {
-            PortalScope::EnrollKey => see_other("/?done=key", &[]),
+            PortalScope::EnrollKey | PortalScope::Setup => see_other("/?done=key", &[]),
             PortalScope::Full => see_other("/account?done=key", &[]),
         },
         Ok(PortalResponse::Key { authenticator, .. }) => portal_key_view(
@@ -7034,7 +8688,235 @@ async fn portal_key_confirm(
             true,
         ),
         Ok(other) => failure(&format!(
-            "the helper answered a portal key confirmation with {other:?}"
+            "the helper replied to a portal key confirmation with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+#[derive(Template)]
+#[template(path = "portal_setup.html")]
+struct PortalSetupPage {
+    title: &'static str,
+    page: PageLinks,
+    heading: &'static str,
+    intro: String,
+    error: Option<String>,
+    warning: &'static str,
+    /// The link's token, on the page that asks to continue.
+    token: Option<String>,
+    /// The session's CSRF token, on the page that sets the password.
+    csrf: Option<String>,
+    min_length: usize,
+    /// What the page says below its form; empty for nothing.
+    foot: &'static str,
+}
+
+/// Where a setup link's visit is.
+enum SetupStep {
+    /// The link works: who it is for and until when, with its token.
+    Continue {
+        token: String,
+        user: String,
+        expires: u64,
+    },
+    /// The link is unknown, used or expired.
+    Gone,
+    /// The link was used, and the session sets the user's password, then an
+    /// authenticator key when `needs_key`.
+    Password {
+        user: String,
+        csrf: String,
+        needs_key: bool,
+    },
+}
+
+/// The setup visit's page at `step`, with `error` above its form.
+fn portal_setup_view(app: &App, step: SetupStep, error: Option<String>) -> Response {
+    let (heading, intro, token, csrf, foot) = match step {
+        SetupStep::Continue {
+            token,
+            user,
+            expires,
+        } => (
+            "Set up your VPN account",
+            format!(
+                "Your user name is {user}. This link works once, until {}.",
+                crate::onboarding::until(expires)
+            ),
+            Some(token),
+            None,
+            "Continue to choose your password.",
+        ),
+        SetupStep::Gone => (
+            "This link does not work",
+            "It was used already, or it expired. Ask your administrator to send a new one."
+                .to_owned(),
+            None,
+            None,
+            "",
+        ),
+        SetupStep::Password {
+            user,
+            csrf,
+            needs_key,
+        } => (
+            "Choose your password",
+            format!(
+                "Your user name is {user}. The VPN asks for this password each time you connect."
+            ),
+            None,
+            Some(csrf),
+            if needs_key {
+                "Next, set up the authenticator app. The VPN asks for its code after your \
+                 password."
+            } else {
+                ""
+            },
+        ),
+    };
+    html(&PortalSetupPage {
+        title: "Set up - OpenConnect VPN",
+        page: app.links(),
+        heading,
+        intro,
+        error,
+        warning: icons::WARNING,
+        token,
+        csrf,
+        min_length: app.min_password_length,
+        foot,
+    })
+}
+
+/// The page a setup link opens: whose it is and until when, with the
+/// button that uses it, or that it does not work. Opening the page uses
+/// nothing, so a mail scanner that follows the link leaves it working.
+async fn portal_setup_page(State(app): State<App>, Path(token): Path<String>) -> Response {
+    let answer = portal_call(
+        &app,
+        PortalRequest::SetupLink {
+            token: token.clone(),
+        },
+    )
+    .await;
+    match answer {
+        Ok(PortalResponse::SetupLink { user, expires }) => portal_setup_view(
+            &app,
+            SetupStep::Continue {
+                token,
+                user,
+                expires,
+            },
+            None,
+        ),
+        Ok(PortalResponse::Denied) => portal_setup_view(&app, SetupStep::Gone, None),
+        Ok(other) => failure(&format!(
+            "the helper replied to a setup link check with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetupForm {
+    token: String,
+}
+
+/// Uses a setup link, once: opens the session that sets the user's
+/// password, and goes to it.
+async fn portal_setup_begin(
+    State(app): State<App>,
+    Extension(Peer(address)): Extension<Peer>,
+    Form(form): Form<SetupForm>,
+) -> Response {
+    let answer = portal_call(
+        &app,
+        PortalRequest::SetupBegin {
+            token: form.token,
+            from: address.to_string(),
+        },
+    )
+    .await;
+    match answer {
+        Ok(PortalResponse::SignedIn { session, .. }) => portal_signed_in(&session),
+        Ok(PortalResponse::Denied) => portal_setup_view(&app, SetupStep::Gone, None),
+        Ok(PortalResponse::Locked { retry_after }) => portal_locked_out(&app, retry_after),
+        Ok(other) => failure(&format!(
+            "the helper replied to the use of a setup link with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetupPasswordForm {
+    csrf: String,
+    new: String,
+    repeat: String,
+}
+
+/// Sets the password of a setup session's user, then goes on to what
+/// follows it: the authenticator app while the VPN asks for codes and they
+/// have no key, or else the portal's home page.
+async fn portal_setup_password(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<SetupPasswordForm>,
+) -> Response {
+    let session = match cookie(&headers, PORTAL_COOKIE) {
+        Ok(Some(session)) => session,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return bad_request(&error),
+    };
+    if form.new != form.repeat {
+        let different = "The two passwords are different.".to_owned();
+        return portal_setup_again(&app, session, different).await;
+    }
+    let answer = portal_call(
+        &app,
+        PortalRequest::SetupPassword {
+            session: session.clone(),
+            csrf: form.csrf,
+            new: form.new,
+        },
+    )
+    .await;
+    match answer {
+        Ok(PortalResponse::Done) => see_other("/?done=password", &[]),
+        Ok(PortalResponse::Invalid { message }) => {
+            portal_setup_again(&app, session, sentence(&message)).await
+        }
+        Ok(PortalResponse::Denied) => see_other("/login", &[cleared(PORTAL_COOKIE)]),
+        Ok(other) => failure(&format!(
+            "the helper replied to a setup password with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+/// The setup session's password page again, with `error` above its form.
+async fn portal_setup_again(app: &App, session: String, error: String) -> Response {
+    match portal_call(app, PortalRequest::Home { session }).await {
+        Ok(PortalResponse::Home {
+            scope: PortalScope::Setup,
+            user,
+            csrf,
+            needs_key,
+            ..
+        }) => portal_setup_view(
+            app,
+            SetupStep::Password {
+                user,
+                csrf,
+                needs_key,
+            },
+            Some(error),
+        ),
+        Ok(PortalResponse::Home { .. }) => see_other("/", &[]),
+        Ok(PortalResponse::Denied) => see_other("/login", &[cleared(PORTAL_COOKIE)]),
+        Ok(other) => failure(&format!(
+            "the helper replied to the setup page with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -7066,6 +8948,8 @@ async fn portal_account_page(app: &App, session: String, notice: Option<Notice>)
             recent,
             sessions,
             this_session,
+            passkeys,
+            passkeys_unavailable,
         }) => {
             let rows = sessions
                 .iter()
@@ -7092,15 +8976,23 @@ async fn portal_account_page(app: &App, session: String, notice: Option<Notice>)
                 codes,
                 has_key,
                 rows,
+                passkey_room: passkeys.len() < passkey::MAX_PASSKEYS,
+                passkeys: passkey_rows(passkeys),
+                passkeys_unavailable: passkeys_unavailable
+                    .map(|reason| sentence(&format!("passkeys cannot be used here: {reason}"))),
+                max_passkeys: passkey::MAX_PASSKEYS,
+                name_chars: passkey::MAX_NAME_CHARS,
                 key_icon: icons::SHIELD_STAR,
                 phone_icon: icons::PHONE,
                 plugs_icon: icons::PLUGS,
+                passkey_icon: icons::FINGERPRINT,
+                warning: icons::WARNING,
             })
         }
         Ok(PortalResponse::Invalid { .. }) => see_other("/", &[]),
         Ok(PortalResponse::Denied) => see_other("/login", &[cleared(PORTAL_COOKIE)]),
         Ok(other) => failure(&format!(
-            "the helper answered the portal's account page with {other:?}"
+            "the helper replied to the portal's account page with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -7118,16 +9010,229 @@ async fn portal_account(
     };
     let notice = match query.done.as_deref() {
         Some("password") => Some(Notice::done(
-            "Your password is changed. Your other VPN connections are disconnected; connect them \
-             again with the new password.",
+            "Changed your password and disconnected your other VPN connections.",
         )),
-        Some("ended") => Some(Notice::done("That VPN connection is disconnected.")),
-        Some("key") => Some(Notice::done(
-            "Your new authenticator key is on. The VPN asks for its codes from now on.",
+        Some("ended") => Some(Notice::done("Disconnected the VPN connection.")),
+        Some("key") => Some(Notice::done("Your new authenticator key is on.")),
+        Some("passkey-added") => Some(Notice::done(
+            "Added the passkey. Use it to sign in to this portal.",
+        )),
+        Some("passkey-removed") => Some(Notice::done(
+            "Removed the passkey and signed out your other portal sessions.",
         )),
         Some(_) | None => None,
     };
     portal_account_page(&app, session, notice).await
+}
+
+/// What the portal page's script shows when the user's session is gone.
+const PORTAL_SESSION_ENDED: &str = "Your session has ended. Sign in again.";
+
+/// What the portal sign-in page's script shows when the passkey prompt it
+/// responded to is gone.
+const PORTAL_PASSKEY_AGAIN: &str = "This passkey sign-in has ended. Try again.";
+
+#[derive(Deserialize)]
+struct PortalPasskeyStartForm {
+    name: String,
+}
+
+/// The options for the browser's passkey prompt that signs the named VPN
+/// user in to the portal, the same for every name, for the sign-in page's
+/// script; the prompt's token goes in a cookie.
+async fn portal_passkey_begin(
+    State(app): State<App>,
+    Extension(Peer(address)): Extension<Peer>,
+    Form(form): Form<PortalPasskeyStartForm>,
+) -> Response {
+    let answer = portal_call(
+        &app,
+        PortalRequest::PasskeyBegin {
+            name: form.name,
+            from: address.to_string(),
+        },
+    )
+    .await;
+    match answer {
+        Ok(PortalResponse::PasskeyOptions {
+            options,
+            pending: Some(pending),
+        }) => match cookie_header(PORTAL_PASSKEY_COOKIE, &pending) {
+            Ok(cookie) => json_body(StatusCode::OK, options, &[cookie]),
+            Err(error) => failure(&error),
+        },
+        Ok(PortalResponse::Locked { retry_after }) => {
+            json_error(StatusCode::TOO_MANY_REQUESTS, &locked(retry_after), &[])
+        }
+        Ok(PortalResponse::Invalid { message }) => {
+            json_error(StatusCode::BAD_REQUEST, &sentence(&message), &[])
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to a portal passkey prompt with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+/// Completes a portal passkey sign-in with the browser's response to its
+/// prompt, and tells the page's script where to go.
+async fn portal_passkey_sign_in(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<PasskeySignInForm>,
+) -> Response {
+    let pending = match cookie(&headers, PORTAL_PASSKEY_COOKIE) {
+        Ok(Some(pending)) => pending,
+        Ok(None) => return json_error(StatusCode::UNAUTHORIZED, PORTAL_PASSKEY_AGAIN, &[]),
+        Err(error) => return bad_request(&error),
+    };
+    let answer = portal_call(
+        &app,
+        PortalRequest::PasskeySignIn {
+            pending,
+            credential: form.credential,
+        },
+    )
+    .await;
+    match answer {
+        Ok(PortalResponse::SignedIn { session, .. }) => {
+            match cookie_header(PORTAL_COOKIE, &session) {
+                Ok(cookie) => json_next(
+                    "/",
+                    &[
+                        cookie,
+                        cleared(PORTAL_PASSKEY_COOKIE),
+                        cleared(PORTAL_PENDING_COOKIE),
+                    ],
+                ),
+                Err(error) => failure(&error),
+            }
+        }
+        Ok(PortalResponse::Denied) => json_error(
+            StatusCode::UNAUTHORIZED,
+            "That passkey did not sign in. Try again, or sign in with your password.",
+            &[cleared(PORTAL_PASSKEY_COOKIE)],
+        ),
+        Ok(PortalResponse::Locked { retry_after }) => json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            &locked(retry_after),
+            &[cleared(PORTAL_PASSKEY_COOKIE)],
+        ),
+        Ok(other) => failure(&format!(
+            "the helper replied to a portal passkey sign-in with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+/// The options for the browser's passkey prompt that adds a passkey for
+/// the portal session's user, for the Account page's script.
+async fn portal_passkey_add_begin(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<PasskeyNameForm>,
+) -> Response {
+    let session = match cookie(&headers, PORTAL_COOKIE) {
+        Ok(Some(session)) => session,
+        Ok(None) => return json_error(StatusCode::UNAUTHORIZED, PORTAL_SESSION_ENDED, &[]),
+        Err(error) => return bad_request(&error),
+    };
+    let answer = portal_call(
+        &app,
+        PortalRequest::PasskeyAddBegin {
+            session,
+            csrf: form.csrf,
+            name: form.name,
+        },
+    )
+    .await;
+    match answer {
+        Ok(PortalResponse::PasskeyOptions {
+            options,
+            pending: None,
+        }) => json_body(StatusCode::OK, options, &[]),
+        Ok(PortalResponse::Denied) => {
+            json_error(StatusCode::UNAUTHORIZED, PORTAL_SESSION_ENDED, &[])
+        }
+        Ok(PortalResponse::Invalid { message }) => {
+            json_error(StatusCode::BAD_REQUEST, &sentence(&message), &[])
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to a portal passkey registration with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+/// Adds the passkey the browser registered for the portal session's user,
+/// and tells the Account page's script where to go.
+async fn portal_passkey_add(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<PasskeyAddForm>,
+) -> Response {
+    let session = match cookie(&headers, PORTAL_COOKIE) {
+        Ok(Some(session)) => session,
+        Ok(None) => return json_error(StatusCode::UNAUTHORIZED, PORTAL_SESSION_ENDED, &[]),
+        Err(error) => return bad_request(&error),
+    };
+    let answer = portal_call(
+        &app,
+        PortalRequest::PasskeyAdd {
+            session,
+            csrf: form.csrf,
+            credential: form.credential,
+        },
+    )
+    .await;
+    match answer {
+        Ok(PortalResponse::Done) => json_next("/account?done=passkey-added", &[]),
+        Ok(PortalResponse::Denied) => {
+            json_error(StatusCode::UNAUTHORIZED, PORTAL_SESSION_ENDED, &[])
+        }
+        Ok(PortalResponse::Invalid { message }) => {
+            json_error(StatusCode::BAD_REQUEST, &sentence(&message), &[])
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to a new portal passkey with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
+}
+
+/// Removes one of the portal session's user's passkeys, from the Account
+/// page.
+async fn portal_passkey_remove(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<PasskeyNameForm>,
+) -> Response {
+    let session = match cookie(&headers, PORTAL_COOKIE) {
+        Ok(Some(session)) => session,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return bad_request(&error),
+    };
+    let answer = portal_call(
+        &app,
+        PortalRequest::PasskeyRemove {
+            session: session.clone(),
+            csrf: form.csrf,
+            name: form.name,
+        },
+    )
+    .await;
+    match answer {
+        Ok(PortalResponse::Done) => see_other("/account?done=passkey-removed", &[]),
+        Ok(PortalResponse::Denied) => see_other("/login", &[cleared(PORTAL_COOKIE)]),
+        Ok(PortalResponse::Invalid { message }) => {
+            let notice = Some(Notice::refused(sentence(&message)));
+            portal_account_page(&app, session, notice).await
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to removing a portal passkey with {other:?}"
+        )),
+        Err(error) => failure(&error),
+    }
 }
 
 #[derive(Deserialize)]
@@ -7170,7 +9275,7 @@ async fn portal_change_password(
         Ok(PortalResponse::Locked { retry_after }) => portal_locked_out(&app, retry_after),
         Ok(PortalResponse::Denied) => see_other("/login", &[cleared(PORTAL_COOKIE)]),
         Ok(other) => failure(&format!(
-            "the helper answered a portal password change with {other:?}"
+            "the helper replied to a portal password change with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -7202,7 +9307,7 @@ async fn portal_end_session(
         }
         Ok(PortalResponse::Denied) => see_other("/login", &[cleared(PORTAL_COOKIE)]),
         Ok(other) => failure(&format!(
-            "the helper answered a portal disconnect with {other:?}"
+            "the helper replied to a portal disconnect with {other:?}"
         )),
         Err(error) => failure(&error),
     }
@@ -7214,7 +9319,7 @@ async fn portal_logout(State(app): State<App>, headers: HeaderMap) -> Response {
             Ok(PortalResponse::Done | PortalResponse::Denied) => {}
             Ok(other) => {
                 return failure(&format!(
-                    "the helper answered a portal sign-out with {other:?}"
+                    "the helper replied to a portal sign-out with {other:?}"
                 ));
             }
             Err(error) => return failure(&error),
@@ -7269,6 +9374,7 @@ async fn signed_in(app: &App, headers: &HeaderMap) -> Result<Option<Who>, String
             csrf,
             must_change_password,
             passkeys,
+            read_only,
             ..
         } => Ok(Some(Who {
             session,
@@ -7278,10 +9384,11 @@ async fn signed_in(app: &App, headers: &HeaderMap) -> Result<Option<Who>, String
             csrf,
             must_change_password,
             passkeys,
+            read_only,
         })),
         Answer::Denied => Ok(None),
         other => Err(format!(
-            "the helper answered a session check with {other:?}"
+            "the helper replied to a session check with {other:?}"
         )),
     }
 }
@@ -7297,8 +9404,8 @@ async fn guard(State(app): State<App>, request: Request, next: Next) -> Response
     response
 }
 
-/// The answer to a request for another host or a form from another origin,
-/// or none for a request the pages may answer.
+/// The response to a request for another host or a form from another
+/// origin, or none for a request the pages may serve.
 fn refusal(app: &App, method: &Method, headers: &HeaderMap) -> Option<Response> {
     let host = match header_text(headers, &header::HOST) {
         Ok(Some(host)) => host,
@@ -7311,7 +9418,7 @@ fn refusal(app: &App, method: &Method, headers: &HeaderMap) -> Option<Response> 
     if !known {
         return Some(plain(
             StatusCode::MISDIRECTED_REQUEST,
-            &format!("This {} answers only at {}.", app.site, app.host),
+            &format!("This {} replies only at {}.", app.site, app.host),
         ));
     }
     if method == Method::POST {
@@ -7442,7 +9549,7 @@ fn cleared(name: &'static str) -> HeaderValue {
     }
 }
 
-/// A redirect to a location built from a user or group name, which holds
+/// A redirect to a location built from a user or group name, which contains
 /// only letters, digits and `._@+-`.
 fn see_other_to(location: &str) -> Response {
     match HeaderValue::from_str(location) {
@@ -7514,6 +9621,27 @@ mod tests {
     }
 
     #[test]
+    fn the_metrics_port_takes_an_address_for_a_host() {
+        for host in [
+            "192.0.2.7",
+            "192.0.2.7:8447",
+            "[2001:db8::7]",
+            "[2001:db8::7]:8447",
+        ] {
+            assert!(names_address(host), "{host}");
+        }
+        for host in [
+            "vpn.example.com",
+            "evil.example:8447",
+            "2001:db8::7",
+            "192.0.2.7:",
+            "[2001:db8::7]x",
+        ] {
+            assert!(!names_address(host), "{host}");
+        }
+    }
+
+    #[test]
     fn cookies_are_read_from_every_header() {
         let mut headers = HeaderMap::new();
         headers.append(
@@ -7539,6 +9667,135 @@ mod tests {
         assert_eq!(sentence(""), ".");
     }
 
+    /// Reads the names ocserv's patch gives AUTH_METHOD from the repository
+    /// around the crate, which the panel checks mount whole.
+    #[test]
+    fn every_sign_in_method_the_patch_names_has_a_label() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../patches/ocserv-session-auth-method.patch");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let body = text
+            .split("auth_method_name(unsigned int type)")
+            .nth(1)
+            .and_then(|rest| rest.split("\n+}").next())
+            .unwrap();
+        let names: Vec<&str> = body.split('"').skip(1).step_by(2).collect();
+        assert_eq!(names.first(), Some(&"oidc"), "{names:?}");
+        assert_eq!(names.last(), Some(&"unknown"), "{names:?}");
+        for name in names {
+            assert_eq!(method_label(name).is_some(), name != "unknown", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_users_sign_in_methods_are_named_once_each_in_order() {
+        assert_eq!(method_labels(["plain"].into_iter()), "Password");
+        assert_eq!(
+            method_labels(["plain", "oidc", "plain", "unknown", "radius"].into_iter()),
+            "Password, Single sign-on, RADIUS"
+        );
+        assert_eq!(method_labels(["unknown"].into_iter()), "");
+        assert_eq!(method_labels(std::iter::empty()), "");
+    }
+
+    #[test]
+    fn every_settings_section_has_an_icon_of_its_own() {
+        let mut seen: Vec<(&str, &str)> = Vec::new();
+        for spec in SPECS {
+            if seen.iter().any(|(title, _)| *title == spec.section) {
+                continue;
+            }
+            let icon = section_icon(spec.section);
+            assert_ne!(icon, icons::SLIDERS, "{} has no icon", spec.section);
+            if let Some((other, _)) = seen.iter().find(|(_, used)| *used == icon) {
+                panic!("{other} and {} share an icon", spec.section);
+            }
+            seen.push((spec.section, icon));
+        }
+    }
+
+    /// Every button, button-styled link and button-styled summary outside a
+    /// dialog is an icon: its words in aria-label and in data-tip for the
+    /// panel's tooltip, no title for the browser's own, and an SVG as its
+    /// only content. Tabs, the sidebar's items and buttons styled as links
+    /// keep their words.
+    #[test]
+    fn every_button_outside_a_dialog_is_an_icon_with_its_words_in_the_tooltip() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        paths.sort();
+        let mut problems = Vec::new();
+        let mut checked = 0;
+        for path in paths {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            for (at, _) in text.match_indices('<') {
+                let rest = &text[at..];
+                let tag = if rest.starts_with("<button") {
+                    "button"
+                } else if rest.starts_with("<summary class=\"btn") {
+                    "summary"
+                } else if rest.starts_with("<a class=\"btn") {
+                    "a"
+                } else {
+                    continue;
+                };
+                let before = &text[..at];
+                if before.matches("<dialog").count() > before.matches("</dialog>").count() {
+                    continue;
+                }
+                let open = &rest[..=rest.find('>').unwrap()];
+                if ["role=\"tab\"", "nav-item", "link-btn"]
+                    .iter()
+                    .any(|kept| open.contains(kept))
+                {
+                    continue;
+                }
+                checked += 1;
+                let inner = &rest[open.len()..rest.find(&format!("</{tag}>")).unwrap()];
+                let icon_only = inner.starts_with("<svg") && inner.ends_with("</svg>");
+                if !open.contains(" aria-label=\"")
+                    || !open.contains(" data-tip=\"")
+                    || open.contains(" title=\"")
+                    || !icon_only
+                {
+                    let line = before.matches('\n').count() + 1;
+                    problems.push(format!("{name}:{line}: {open}"));
+                }
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "buttons that are not icons with tooltips:\n{}",
+            problems.join("\n")
+        );
+        assert!(checked >= 100, "only {checked} buttons were found to check");
+    }
+
+    #[test]
+    fn every_settings_section_has_a_tab_of_its_own() {
+        assert_eq!(section_slug("Single sign-on (OIDC)"), "single-sign-on-oidc");
+        assert_eq!(section_slug("Groups at sign-in"), "groups-at-sign-in");
+        let mut titles: Vec<&str> = Vec::new();
+        let mut slugs: Vec<String> = Vec::new();
+        for spec in SPECS {
+            let slug = section_slug(spec.section);
+            assert!(settings_tab_known(&slug), "{slug}");
+            if !titles.contains(&spec.section) {
+                titles.push(spec.section);
+            }
+            if !slugs.contains(&slug) {
+                slugs.push(slug);
+            }
+        }
+        assert_eq!(titles.len(), slugs.len(), "{titles:?} {slugs:?}");
+        assert!(!settings_tab_known("no-such-tab"));
+        assert!(!settings_tab_known(""));
+    }
+
     #[test]
     fn audit_rows_show_the_time_in_utc_until_the_script_runs() {
         let row = audit_row(Record {
@@ -7548,12 +9805,36 @@ mod tests {
             action: "vpn.user.lock".to_owned(),
             result: Outcome::Denied,
             detail: "viewers cannot change the server".to_owned(),
+            server: None,
         });
         assert_eq!(row.clock, "2026-11-26 12:30:05");
         assert_eq!(row.stamp, "2026-11-26T12:30:05Z");
         assert_eq!((row.result, row.result_class), ("Denied", "pill-bad"));
-        assert_eq!(row.detail, "Viewers cannot change the server");
+        assert_eq!(row.detail, ["Viewers cannot change the server"]);
         assert_eq!(row.actor_note, None);
+    }
+
+    #[test]
+    fn a_location_entry_shows_its_score_line_and_a_line_for_each_reason() {
+        let row = audit_row(Record {
+            time: "2026-11-26T12:30:05Z".to_owned(),
+            actor: "alex".to_owned(),
+            from: "192.0.2.9".to_owned(),
+            action: "login.location".to_owned(),
+            result: Outcome::Denied,
+            detail: "China · Score 85\nA country not used before (CN)\nA device not used before: \
+                     alex-laptop, Windows, Edge"
+                .to_owned(),
+            server: None,
+        });
+        assert_eq!(
+            row.detail,
+            [
+                "China · Score 85",
+                "A country not used before (CN)",
+                "A device not used before: alex-laptop, Windows, Edge",
+            ]
+        );
     }
 
     #[test]
@@ -7565,6 +9846,7 @@ mod tests {
             action: "login".to_owned(),
             result: Outcome::Denied,
             detail: "not an admin name".to_owned(),
+            server: None,
         });
         assert_eq!(row.actor.chars().count(), store::MAX_NAME_LEN + 1);
         assert!(row.actor.ends_with('\u{2026}'));
@@ -7705,7 +9987,7 @@ mod tests {
         assert_eq!(
             ban_policy(&policy),
             "An address is banned for 5 minutes when its points reach 80. A wrong password adds \
-             10 points and each connection 1 point; points start over after 20 minutes."
+             10 points and each connection 1 point. Points reset after 20 minutes."
         );
         let off = BanPolicy {
             max_score: 0,
@@ -7765,12 +10047,15 @@ mod tests {
         assert_eq!(from_staff.upload, "no limit, from the server");
         assert_eq!(
             from_staff.restrict,
-            "not held to its routes, from the server"
+            "not restricted to its routes, from the server"
         );
+        assert_eq!(from_staff.routes_add, ADDS_TO_THE_GROUPS);
+        assert_eq!(from_staff.dns_add, "");
         assert_eq!(
             inherits(None, None, &server).routes,
             "every network, from the server"
         );
+        assert_eq!(inherits(None, None, &server).routes_add, "");
         assert_eq!(
             inherits(Some("staff"), None, &server).dns,
             "9.9.9.9, from the server"
@@ -7778,7 +10063,66 @@ mod tests {
     }
 
     #[test]
-    fn bandwidth_carries_its_unit_symbol() {
+    fn a_users_page_says_their_entries_add_to_a_list_their_group_sets() {
+        let staff = Overrides {
+            extra: BTreeMap::from([
+                ("no-route".to_owned(), vec!["10.20.9.0/24".to_owned()]),
+                ("idle-timeout".to_owned(), vec!["600".to_owned()]),
+            ]),
+            ..Overrides::default()
+        };
+        let adds = |fields: &[ExtraField], option: &str| match fields
+            .iter()
+            .find(|field| field.name == format!("extra-{option}"))
+        {
+            Some(field) => field.adds,
+            None => panic!("no field for {option}"),
+        };
+        let none = BTreeMap::new();
+        let server = Overrides::default();
+        let every_tab = |owner: Owner, group: Option<&str>, set: Option<&Overrides>, server| {
+            Section::ALL
+                .into_iter()
+                .flat_map(|section| extra_fields_of((owner, section), &none, group, set, server))
+                .collect::<Vec<ExtraField>>()
+        };
+        let user = every_tab(Owner::User, Some("staff"), Some(&staff), &server);
+        assert_eq!(adds(&user, "no-route"), ADDS_TO_THE_GROUPS);
+        assert_eq!(adds(&user, "split-dns"), "");
+        assert_eq!(adds(&user, "idle-timeout"), "");
+        let group = every_tab(Owner::Group, None, None, &staff);
+        assert_eq!(adds(&group, "no-route"), "");
+    }
+
+    #[test]
+    fn each_further_option_shows_on_one_tab() {
+        let none = BTreeMap::new();
+        let server = Overrides::default();
+        for owner in [Owner::User, Owner::Group] {
+            let mut shown: Vec<String> = Section::ALL
+                .into_iter()
+                .flat_map(|section| extra_fields_of((owner, section), &none, None, None, &server))
+                .map(|field| field.name)
+                .collect();
+            let count = shown.len();
+            shown.sort();
+            shown.dedup();
+            assert_eq!(shown.len(), count, "an option shows on two tabs");
+            let taken = extras::EXTRAS
+                .iter()
+                .filter(|extra| extra.only.is_none_or(|only| only == owner))
+                .count();
+            assert_eq!(
+                count,
+                taken,
+                "an option a {} takes shows on no tab",
+                owner.noun()
+            );
+        }
+    }
+
+    #[test]
+    fn bandwidth_shows_its_unit_symbol() {
         assert_eq!(bandwidth_text(None, None), "No limit");
         assert_eq!(
             bandwidth_text(Some(6_250_000), Some(1_250_000)),

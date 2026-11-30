@@ -1,4 +1,4 @@
-//! Site-to-site access: the rules that decide who reaches the networks VPN
+//! Site-to-site access: the rules that set who reaches the networks VPN
 //! users publish behind them, and which of those networks reach beyond the
 //! VPN.
 //!
@@ -11,9 +11,9 @@
 //! site's networks reach beyond the VPN only while its egress is on.
 //!
 //! The panel keeps the rules in its data directory. The container firewall
-//! carries them out in the `site_rules` chain and the `site_*` sets of its
+//! applies them in the `site_rules` chain and the `site_*` sets of its
 //! nftables table, or with legacy iptables in its VPN_SITES chains, which
-//! hold the rules between networks only. `ocpanel site-sync` brings that
+//! contain the rules between networks only. `ocpanel site-sync` brings that
 //! part up to date at start and at every connect and disconnect, and the
 //! helper does whenever the rules, the published networks or the pools
 //! change.
@@ -104,7 +104,7 @@ pub struct Sites {
 }
 
 impl Sites {
-    /// Reads the file at `path`; a missing file holds no rule and lets no
+    /// Reads the file at `path`; a missing file means no rule and lets no
     /// site out.
     pub fn open(path: &Path) -> Result<Sites, String> {
         let saved: Saved = match fs::read_to_string(path) {
@@ -316,7 +316,7 @@ impl Member {
     }
 }
 
-/// What the firewall's site part holds at one moment.
+/// What the firewall's site part contains at one moment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
     /// Each rule's source and destination.
@@ -417,7 +417,7 @@ pub fn clients(config: &ServerConfig, directories: &Directories) -> Result<Vec<N
 }
 
 /// The name of the set of the VPN addresses of the `index`th group the
-/// rules name, of IPv4 or IPv6. A group's name can hold characters a set's
+/// rules name, of IPv4 or IPv6. A group's name can contain characters a set's
 /// name cannot, so the sets are numbered.
 fn group_set(index: usize, v4: bool) -> String {
     format!("site_g{index}_{}", if v4 { 4 } else { 6 })
@@ -436,7 +436,7 @@ fn of_family(networks: &[Network], v4: bool) -> Vec<String> {
 /// transaction: the rules chain emptied, the group sets the plan no longer
 /// needs deleted and the others made and filled, the sets of published
 /// networks filled, and the rules added. `sets` names the sets the
-/// firewall's table holds now; `nat4` and `nat6` say whether firewall.sh
+/// firewall's table has now; `nat4` and `nat6` say whether firewall.sh
 /// loaded the address translation table of each family, whose
 /// `site_egress` set lets the open networks out.
 pub fn nft_commands(plan: &Plan, sets: &[String], nat4: bool, nat6: bool) -> String {
@@ -898,7 +898,7 @@ mod tests {
     }
 
     #[test]
-    fn iptables_holds_the_rules_between_networks() {
+    fn iptables_applies_the_rules_between_networks() {
         let dir = TestDir::new();
         let plan = sample_plan(&sample(&dir), None, true);
         assert_eq!(

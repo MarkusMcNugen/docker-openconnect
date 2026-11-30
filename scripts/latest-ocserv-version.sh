@@ -6,7 +6,7 @@ set -eu
 
 url="${OCSERV_DOWNLOAD_URL:-https://www.infradead.org/ocserv/download/}"
 
-listing="$(curl -fsSL --retry 3 --retry-delay 2 "$url")"
+listing="$(curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$url")"
 
 version="$(printf '%s\n' "$listing" \
     | grep -oE 'ocserv-[0-9]+\.[0-9]+\.[0-9]+\.tar\.xz' \

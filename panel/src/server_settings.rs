@@ -16,8 +16,8 @@ use crate::files;
 use crate::net::Network;
 use crate::serverconf::ServerConfig;
 
-/// What a setting holds, which decides how its value is checked and how
-/// the page asks for it.
+/// The kind of value a setting takes, which sets how a value is checked
+/// and how the page asks for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// `true` or `false`.
@@ -25,11 +25,38 @@ pub enum Kind {
     /// A whole number of the unit named: a unit symbol for a measure, as
     /// "s", or a noun for a count, as "clients".
     Number(&'static str),
+    /// A whole number of at least 1 of the unit named, as for `Number`.
+    Positive(&'static str),
     /// A bandwidth limit, typed in Mbps and stored in bytes per second, the
     /// variable's own unit.
     Rate,
     /// One line of text without double quotes or backslashes.
     Text,
+    /// An `http://` or `https://` address without spaces, double quotes or
+    /// backslashes, in which ocserv puts the user's name for `%{U}` and the
+    /// group's for `%{G}`.
+    Url,
+    /// Groups separated by commas, each optionally followed straight away by
+    /// the name the sign-in form shows, in brackets.
+    GroupChoices,
+    /// Servers separated by commas, each a host name or address with an
+    /// optional port, optionally followed straight away by the name users
+    /// see, in brackets; see anyconnect.rs.
+    Servers,
+    /// A secret, without spaces or control characters, which the page never
+    /// shows: an empty field keeps the stored one.
+    Secret,
+    /// A host name or address with an optional port; an IPv6 address goes in
+    /// brackets.
+    HostPort,
+    /// An `https://` address with a host, without spaces, double quotes or
+    /// backslashes.
+    Https,
+    /// Letters, digits, dots, underscores, colons and hyphens.
+    Identifier,
+    /// The path of a file under /config, without `..`, spaces, double quotes
+    /// or backslashes; the entrypoint reads the file at start.
+    ConfigPath,
     /// IP addresses separated by commas; at least one.
     Addresses,
     /// Domain names separated by commas.
@@ -39,13 +66,17 @@ pub enum Kind {
     /// Networks separated by commas, as `address/prefix` or
     /// `address/netmask`.
     Routes,
-    /// One of the values listed.
+    /// A TCP port, from 1 to 65535.
+    Port,
+    /// Networks separated by commas, each an address or `address/prefix`,
+    /// as the panel's own network settings take them.
+    Networks,
     /// One of the values listed, each with the label the page shows.
     Choice(&'static [(&'static str, &'static str)]),
 }
 
 /// A setting the Settings page offers: the variable the entrypoint reads,
-/// what it holds, the section of the page and its label there.
+/// the kind of value it takes, the section of the page and its label there.
 pub struct Spec {
     pub name: &'static str,
     pub kind: Kind,
@@ -86,6 +117,12 @@ pub const SPECS: &[Spec] = &[
         "DNS",
         "Send every DNS query through the tunnel",
     ),
+    spec(
+        "PROXY_PAC_URL",
+        Kind::Url,
+        "Web proxy",
+        "Proxy auto-config (PAC) URL",
+    ),
     spec("BANNER", Kind::Text, "Messages", "Message after connecting"),
     spec(
         "PRE_LOGIN_BANNER",
@@ -124,6 +161,12 @@ pub const SPECS: &[Spec] = &[
         SECONDS,
         "Connections",
         "Time to reconnect without signing in",
+    ),
+    spec(
+        "DYNAMIC_DNS",
+        Kind::Switch,
+        "Connections",
+        "Look up the server's name on every reconnect (dynamic DNS)",
     ),
     spec("KEEPALIVE", SECONDS, "Connections", "Keepalive"),
     spec("DPD", SECONDS, "Connections", "Dead peer detection"),
@@ -185,6 +228,12 @@ pub const SPECS: &[Spec] = &[
         "On stop, refuse new connections and wait",
     ),
     spec(
+        "BACKUP_SERVERS",
+        Kind::Servers,
+        "Cisco clients",
+        "Backup servers",
+    ),
+    spec(
         "AUTH_MODE",
         Kind::Choice(&[
             ("password", "Password"),
@@ -194,6 +243,18 @@ pub const SPECS: &[Spec] = &[
         ]),
         "Sign-in",
         "How VPN users sign in",
+    ),
+    spec(
+        "SIGN_IN_GROUPS",
+        Kind::GroupChoices,
+        "Groups at sign-in",
+        "Groups offered at sign-in",
+    ),
+    spec(
+        "GROUP_BY_URL",
+        Kind::Switch,
+        "Groups at sign-in",
+        "Reach a group at the server's address plus its name",
     ),
     spec(
         "DTLS",
@@ -230,7 +291,7 @@ pub const SPECS: &[Spec] = &[
             ("false", "Never"),
         ]),
         "Tunnel and firewall",
-        "Hold clients to their routes",
+        "Restrict clients to their routes",
     ),
     spec(
         "NAT",
@@ -264,7 +325,188 @@ pub const SPECS: &[Spec] = &[
         "Tunnel and firewall",
         "Log level",
     ),
+    spec("RADIUS_SERVER", Kind::HostPort, "RADIUS", "RADIUS server"),
+    spec("RADIUS_SECRET", Kind::Secret, "RADIUS", "Shared secret"),
+    spec(
+        "RADIUS_SIGN_IN",
+        Kind::Switch,
+        "RADIUS",
+        "Check VPN users' passwords with it",
+    ),
+    spec(
+        "RADIUS_ACCOUNTING",
+        Kind::Switch,
+        "RADIUS",
+        "Send it each session's accounting",
+    ),
+    spec(
+        "RADIUS_NAS_IDENTIFIER",
+        Kind::Identifier,
+        "RADIUS",
+        "NAS identifier",
+    ),
+    spec(
+        "RADIUS_TIMEOUT",
+        Kind::Positive("s"),
+        "RADIUS",
+        "Wait for each reply",
+    ),
+    spec(
+        "RADIUS_RETRIES",
+        Kind::Number("times"),
+        "RADIUS",
+        "Send a request again",
+    ),
+    spec(
+        "OIDC_ISSUER",
+        Kind::Https,
+        SINGLE_SIGN_ON,
+        "Provider's issuer",
+    ),
+    spec("OIDC_CLIENT_ID", Kind::Text, SINGLE_SIGN_ON, "Client ID"),
+    spec(
+        "OIDC_CLIENT_SECRET",
+        Kind::Secret,
+        SINGLE_SIGN_ON,
+        "Client secret",
+    ),
+    spec(
+        "OIDC_REDIRECT_URI",
+        Kind::Https,
+        SINGLE_SIGN_ON,
+        "Redirect URI",
+    ),
+    spec(
+        "OIDC_USER_CLAIM",
+        Kind::Identifier,
+        SINGLE_SIGN_ON,
+        "Claim that names the user",
+    ),
+    spec(
+        "OIDC_GROUPS_CLAIM",
+        Kind::Identifier,
+        SINGLE_SIGN_ON,
+        "Claim that lists the groups",
+    ),
+    spec(
+        "OIDC_CA_FILE",
+        Kind::ConfigPath,
+        SINGLE_SIGN_ON,
+        "Provider's CA certificate file",
+    ),
+    spec(
+        "OIDC_UNREACHABLE",
+        Kind::Choice(&[
+            ("passwords", "Start with passwords only"),
+            ("wait", "Wait for the provider"),
+            ("stop", "Stop the container"),
+        ]),
+        SINGLE_SIGN_ON,
+        "When the provider cannot be reached at start",
+    ),
+    spec("METRICS_PORT", Kind::Port, METRICS, "Plain metrics port"),
+    spec(
+        "METRICS_NETWORKS",
+        Kind::Networks,
+        METRICS,
+        "Networks that may reach it",
+    ),
+    spec(
+        "METRICS_PER_USER",
+        Kind::Switch,
+        METRICS,
+        "Each user's sessions and bytes",
+    ),
+    spec(
+        "BACKUP_MAX_MB",
+        Kind::Positive("MB"),
+        BACKUPS,
+        "Largest backup",
+    ),
+    spec(
+        "BACKUP_UNPACKED_MAX_MB",
+        Kind::Positive("MB"),
+        BACKUPS,
+        "Most a backup unpacks to",
+    ),
+    spec(
+        "BACKUP_PASSPHRASE_MIN_LENGTH",
+        Kind::Positive("characters"),
+        BACKUPS,
+        "Shortest passphrase",
+    ),
+    spec(
+        "BACKUP_WORK_FACTOR",
+        Kind::Choice(&[
+            ("15", "2¹⁵, 32 MB of memory"),
+            ("16", "2¹⁶, 64 MB of memory"),
+            ("17", "2¹⁷, 128 MB of memory"),
+            ("18", "2¹⁸, 256 MB of memory"),
+            ("19", "2¹⁹, 512 MB of memory"),
+            ("20", "2²⁰, 1 GB of memory"),
+            ("21", "2²¹, 2 GB of memory"),
+            ("22", "2²², 4 GB of memory"),
+        ]),
+        BACKUPS,
+        "Passphrase work factor",
+    ),
+    spec(
+        "QUOTA_PERIODS",
+        Kind::Choice(&[
+            ("calendar", "Calendar days and months"),
+            ("rolling", "The last 24 hours and 30 days"),
+        ]),
+        QUOTAS,
+        "Periods",
+    ),
+    spec(
+        "QUOTA_COUNTS",
+        Kind::Choice(&[
+            ("both", "Download and upload"),
+            ("download", "Download only"),
+            ("upload", "Upload only"),
+        ]),
+        QUOTAS,
+        "What counts",
+    ),
+    spec(
+        "QUOTA_WARN_PERCENT",
+        Kind::Positive("%"),
+        QUOTAS,
+        "Alert at",
+    ),
+    spec(
+        "ONBOARDING_LINK_HOURS",
+        Kind::Positive("h"),
+        ONBOARDING,
+        "Setup links last",
+    ),
+    spec(
+        "ONBOARDING_EMAIL_KIT",
+        Kind::Switch,
+        ONBOARDING,
+        "Email the kit while the user portal is off",
+    ),
 ];
+
+/// The Settings page's section for data allowances and last days, which
+/// each user's and group's settings page sets.
+pub const QUOTAS: &str = "Quotas";
+
+/// The Settings page's section for onboarding VPN users by email, which
+/// adding a user and resetting a password offer.
+pub const ONBOARDING: &str = "Onboarding";
+
+/// The Settings page's section for backups, whose tab also makes and
+/// restores them.
+pub const BACKUPS: &str = "Backups";
+
+/// The Settings page's section for the OIDC browser login.
+pub const SINGLE_SIGN_ON: &str = "Single sign-on (OIDC)";
+
+/// The Settings page's section for the Prometheus metrics, whose tab also
+/// lists the tokens that let a scraper read them.
+pub const METRICS: &str = "Metrics";
 
 /// The setting named `name`, if the page offers it.
 pub fn spec_of(name: &str) -> Option<&'static Spec> {
@@ -291,12 +533,26 @@ pub enum Source {
     /// The file or OCSERV_CONF_* variable that sets the ocserv option the
     /// setting becomes.
     Override(String),
+    /// The image's ocserv was built without the module the setting needs,
+    /// as the default image's without single sign-on.
+    Image,
 }
 
 impl Source {
     /// Whether the panel may change the setting.
     pub fn is_open(&self) -> bool {
         matches!(self, Source::Panel | Source::Default)
+    }
+
+    /// Why the panel may not change the setting, as the Settings page says
+    /// it; none when it may.
+    pub fn locked_text(&self) -> Option<String> {
+        match self {
+            Source::Environment => Some("Set by the container's environment.".to_owned()),
+            Source::Override(by) => Some(format!("Set by {by}.")),
+            Source::Image => Some("Not in this image.".to_owned()),
+            Source::Panel | Source::Default => None,
+        }
     }
 }
 
@@ -359,6 +615,7 @@ pub fn read_state(path: &Path) -> Result<Option<Vec<StateLine>>, String> {
             "environment" => Source::Environment,
             "panel" => Source::Panel,
             "default" => Source::Default,
+            "image" => Source::Image,
             other => Source::Override(other.to_owned()),
         };
         state.push((name.to_owned(), apply, source, value.to_owned()));
@@ -395,7 +652,7 @@ pub fn read_stored(path: &Path) -> Result<BTreeMap<String, String>, String> {
 /// Replaces the stored values, readable by root only.
 pub fn write_stored(path: &Path, stored: &BTreeMap<String, String>) -> Result<(), String> {
     let mut text =
-        String::from("# Written by the admin panel; the environment wins over every line.\n");
+        String::from("# Written by the admin panel; the environment overrides every line.\n");
     for (name, value) in stored {
         text.push_str(&format!("{name}={value}\n"));
     }
@@ -422,13 +679,16 @@ pub fn check(spec: &Spec, value: &str) -> Result<Option<String>, String> {
             "false" => "false".to_owned(),
             _ => return Err(format!("{name} must be true or false")),
         },
-        Kind::Number(_) => {
+        Kind::Number(_) | Kind::Positive(_) => {
             if !value.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(format!("{name} must be a whole number"));
             }
-            value
+            let number = value
                 .parse::<u64>()
                 .map_err(|error| format!("{name} must be a whole number: {error}"))?;
+            if number == 0 && matches!(spec.kind, Kind::Positive(_)) {
+                return Err(format!("{name} must be at least 1"));
+            }
             value.to_owned()
         }
         Kind::Rate => match crate::overrides::limit(value, name)? {
@@ -439,6 +699,91 @@ pub fn check(spec: &Spec, value: &str) -> Result<Option<String>, String> {
             if value.contains(['"', '\\', '\n', '\r', '\t']) {
                 return Err(format!(
                     "{name} must not contain double quotes, backslashes, tabs or line breaks"
+                ));
+            }
+            value.to_owned()
+        }
+        Kind::Url => {
+            let rest = value
+                .strip_prefix("http://")
+                .or_else(|| value.strip_prefix("https://"));
+            match rest {
+                Some(rest)
+                    if !rest.is_empty()
+                        && !value
+                            .contains(|c: char| c.is_whitespace() || c == '"' || c == '\\') =>
+                {
+                    value.to_owned()
+                }
+                Some(_) | None => {
+                    return Err(format!(
+                        "{name} must be an http:// or https:// address without spaces, double \
+                         quotes or backslashes"
+                    ));
+                }
+            }
+        }
+        Kind::GroupChoices => {
+            let groups = sign_in_groups(value)?;
+            if groups.is_empty() {
+                return Ok(None);
+            }
+            sign_in_groups_text(&groups)
+        }
+        Kind::Servers => {
+            let servers = crate::anyconnect::parse(value)?;
+            if servers.is_empty() {
+                return Ok(None);
+            }
+            crate::anyconnect::text(&servers)
+        }
+        Kind::Secret => {
+            if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(format!(
+                    "{name} must not contain spaces, tabs or line breaks"
+                ));
+            }
+            value.to_owned()
+        }
+        Kind::HostPort => {
+            crate::config::VpnAddress::parse(value)
+                .map_err(|problem| format!("{name}: {problem}"))?;
+            value.to_owned()
+        }
+        Kind::Https => match value.strip_prefix("https://") {
+            Some(rest)
+                if !rest.is_empty()
+                    && !rest.starts_with('/')
+                    && !value.contains(|c: char| c.is_whitespace() || c == '"' || c == '\\') =>
+            {
+                value.to_owned()
+            }
+            Some(_) | None => {
+                return Err(format!(
+                    "{name} must be an https:// address with a host and without spaces, \
+                     double quotes or backslashes"
+                ));
+            }
+        },
+        Kind::Identifier => {
+            if !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+            {
+                return Err(format!(
+                    "{name} must be letters, digits, dots, underscores, colons and hyphens"
+                ));
+            }
+            value.to_owned()
+        }
+        Kind::ConfigPath => {
+            let inside = value.strip_prefix("/config/").is_some_and(|rest| {
+                !rest.is_empty() && !rest.split('/').any(|part| part.is_empty() || part == "..")
+            });
+            if !inside || value.contains(|c: char| c.is_whitespace() || c == '"' || c == '\\') {
+                return Err(format!(
+                    "{name} must be the path of a file under /config, without .., spaces, \
+                     double quotes or backslashes"
                 ));
             }
             value.to_owned()
@@ -476,6 +821,21 @@ pub fn check(spec: &Spec, value: &str) -> Result<Option<String>, String> {
             }
             items.join(",")
         }
+        Kind::Port => {
+            let port = value
+                .parse::<u16>()
+                .map_err(|error| format!("{name} must be a port from 1 to 65535: {error}"))?;
+            if port == 0 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(format!("{name} must be a port from 1 to 65535"));
+            }
+            port.to_string()
+        }
+        Kind::Networks => {
+            for item in &items {
+                Network::parse(item).map_err(|reason| format!("{name}: {reason}"))?;
+            }
+            items.join(",")
+        }
         Kind::Choice(choices) => {
             let lower = value.to_ascii_lowercase();
             if !choices.iter().any(|(choice, _)| *choice == lower) {
@@ -486,6 +846,86 @@ pub fn check(spec: &Spec, value: &str) -> Result<Option<String>, String> {
         }
     };
     Ok((!checked.is_empty()).then_some(checked))
+}
+
+/// The bytes ocserv leaves a group's name and the name users see together:
+/// it writes each offered group into a 128-byte buffer as
+/// `<option value="group">label</option>` and a newline, and cuts off a
+/// longer one, which breaks the sign-in form for every user.
+const SIGN_IN_OPTION_BYTES: usize = 100;
+
+/// The groups SIGN_IN_GROUPS offers at sign-in, in order, each with the
+/// name the sign-in form shows when one is given in brackets. The same
+/// entries the entrypoint accepts: a group name the password file can store,
+/// with no space before its brackets once trimmed, and no group twice.
+pub fn sign_in_groups(text: &str) -> Result<Vec<(String, Option<String>)>, String> {
+    let mut groups: Vec<(String, Option<String>)> = Vec::new();
+    for entry in text
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let not_an_entry = || {
+            format!(
+                "SIGN_IN_GROUPS: '{entry}' is not a group name followed by a name in brackets; \
+                 commas separate the groups"
+            )
+        };
+        let (name, label) = match entry.split_once('[') {
+            Some((name, rest)) => match rest.strip_suffix(']') {
+                Some(label) if !label.contains(['[', ']']) => {
+                    let label = label.trim();
+                    if label.is_empty() {
+                        return Err(format!(
+                            "SIGN_IN_GROUPS: '{entry}' has no name in its brackets"
+                        ));
+                    }
+                    if label.contains(['"', '\\', '\n', '\r', '\t']) {
+                        return Err(format!(
+                            "SIGN_IN_GROUPS: the name in '{entry}' must not contain double \
+                             quotes, backslashes, tabs or line breaks"
+                        ));
+                    }
+                    (name.trim_end(), Some(label.to_owned()))
+                }
+                Some(_) | None => return Err(not_an_entry()),
+            },
+            None if entry.contains(']') => return Err(not_an_entry()),
+            None => (entry, None),
+        };
+        crate::vpnusers::check_name(name, "group name").map_err(|problem| {
+            format!("SIGN_IN_GROUPS: '{name}' is not a group name: {problem}")
+        })?;
+        if groups.iter().any(|(known, _)| known == name) {
+            return Err(format!("SIGN_IN_GROUPS names the group '{name}' twice"));
+        }
+        let shown = match &label {
+            Some(label) => label.len(),
+            None => name.len(),
+        };
+        let bytes = name.len() + shown;
+        if bytes > SIGN_IN_OPTION_BYTES {
+            return Err(format!(
+                "SIGN_IN_GROUPS: '{entry}' is too long for ocserv's sign-in form: a group's name \
+                 and the name users see may take {SIGN_IN_OPTION_BYTES} bytes together, a group \
+                 shown by its own name counting it twice, and these take {bytes}"
+            ));
+        }
+        groups.push((name.to_owned(), label));
+    }
+    Ok(groups)
+}
+
+/// The groups in the form SIGN_IN_GROUPS takes.
+pub fn sign_in_groups_text(groups: &[(String, Option<String>)]) -> String {
+    groups
+        .iter()
+        .map(|(name, label)| match label {
+            Some(label) => format!("{name}[{label}]"),
+            None => name.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Checks a route given as `address/prefix` or IPv4 `address/netmask`.
@@ -585,6 +1025,7 @@ impl Renderer for Fake {
                     Source::Environment => "environment",
                     Source::Panel => "panel",
                     Source::Default => "default",
+                    Source::Image => "image",
                     Source::Override(by) => by.as_str(),
                 },
             );
@@ -665,6 +1106,41 @@ mod tests {
         assert_eq!(checked("NAT", "False").unwrap(), Some("false".to_owned()));
         assert!(checked("NAT", "maybe").is_err());
         assert!(checked("BANNER", "say \"hi\"").is_err());
+        assert_eq!(
+            checked("PROXY_PAC_URL", " https://proxy.example.com/%{U}.pac ").unwrap(),
+            Some("https://proxy.example.com/%{U}.pac".to_owned())
+        );
+        assert!(checked("PROXY_PAC_URL", "proxy.example.com/proxy.pac").is_err());
+        assert!(checked("PROXY_PAC_URL", "http://").is_err());
+        assert!(checked("PROXY_PAC_URL", "http://proxy example.com/").is_err());
+        assert!(checked("PROXY_PAC_URL", "http://proxy.example.com/\"x\"").is_err());
+        assert_eq!(
+            checked("SIGN_IN_GROUPS", " staff [Staff network] , guests").unwrap(),
+            Some("staff[Staff network],guests".to_owned())
+        );
+        assert_eq!(checked("SIGN_IN_GROUPS", " , ").unwrap(), None);
+        assert!(checked("SIGN_IN_GROUPS", "-staff").is_err());
+        assert!(checked("SIGN_IN_GROUPS", "staff[Staff").is_err());
+        assert!(checked("SIGN_IN_GROUPS", "staff]").is_err());
+        assert!(checked("SIGN_IN_GROUPS", "staff[]").is_err());
+        assert!(checked("SIGN_IN_GROUPS", "staff,staff[Staff]").is_err());
+        assert!(checked("SIGN_IN_GROUPS", "staff[say \"hi\"]").is_err());
+        let fifty = "g".repeat(50);
+        assert_eq!(
+            checked("SIGN_IN_GROUPS", &fifty).unwrap(),
+            Some(fifty.clone())
+        );
+        assert!(checked("SIGN_IN_GROUPS", &"g".repeat(51)).is_err());
+        let labelled = format!("{fifty}[{}]", "l".repeat(50));
+        assert_eq!(
+            checked("SIGN_IN_GROUPS", &labelled).unwrap(),
+            Some(labelled.clone())
+        );
+        assert!(checked("SIGN_IN_GROUPS", &format!("{fifty}[{}]", "l".repeat(51))).is_err());
+        assert_eq!(
+            checked("GROUP_BY_URL", "TRUE").unwrap(),
+            Some("true".to_owned())
+        );
         assert!(checked("BANNER", "one\ttwo").is_err());
         assert_eq!(
             checked("TUNNEL_ROUTES", "10.0.0.0/255.0.0.0, 192.168.1.0/24").unwrap(),
@@ -679,6 +1155,56 @@ mod tests {
         );
         assert!(checked("TUNNEL_MODE", "split").is_err());
         assert!(checked("LOG_LEVEL", "5").is_err());
+        assert_eq!(
+            checked("RADIUS_SERVER", " radius.example.com:1812 ").unwrap(),
+            Some("radius.example.com:1812".to_owned())
+        );
+        assert!(checked("RADIUS_SERVER", "[2001:db8::5]").is_ok());
+        assert!(checked("RADIUS_SERVER", "radius.example.com:0").is_err());
+        assert!(checked("RADIUS_SECRET", "two words").is_err());
+        assert_eq!(
+            checked("RADIUS_SECRET", "s3cret").unwrap(),
+            Some("s3cret".to_owned())
+        );
+        assert_eq!(
+            checked("RADIUS_NAS_IDENTIFIER", "vpn:1").unwrap(),
+            Some("vpn:1".to_owned())
+        );
+        assert!(checked("RADIUS_TIMEOUT", "0").is_err());
+        assert_eq!(
+            checked("RADIUS_TIMEOUT", "60").unwrap(),
+            Some("60".to_owned())
+        );
+        assert_eq!(
+            checked("RADIUS_RETRIES", "0").unwrap(),
+            Some("0".to_owned())
+        );
+        assert!(checked("RADIUS_NAS_IDENTIFIER", "a,b").is_err());
+        assert!(checked("OIDC_ISSUER", "https://id.example.com/realms/vpn").is_ok());
+        assert!(checked("OIDC_ISSUER", "http://id.example.com").is_err());
+        assert!(checked("OIDC_REDIRECT_URI", "https:///sso/callback").is_err());
+        assert!(checked("OIDC_GROUPS_CLAIM", "group names").is_err());
+        assert_eq!(
+            checked("OIDC_CA_FILE", "/config/certs/oidc-ca.pem").unwrap(),
+            Some("/config/certs/oidc-ca.pem".to_owned())
+        );
+        assert!(checked("OIDC_CA_FILE", "/etc/ssl/ca.pem").is_err());
+        assert!(checked("OIDC_CA_FILE", "/config/../etc/shadow").is_err());
+        assert!(checked("OIDC_CA_FILE", "/config/").is_err());
+        assert!(checked("OIDC_UNREACHABLE", "wait").is_ok());
+        assert!(checked("OIDC_UNREACHABLE", "retry").is_err());
+        assert_eq!(
+            checked("METRICS_PORT", "8447").unwrap(),
+            Some("8447".to_owned())
+        );
+        for port in ["0", "+80", "70000", "84 47"] {
+            assert!(checked("METRICS_PORT", port).is_err(), "{port}");
+        }
+        assert_eq!(
+            checked("METRICS_NETWORKS", "10.0.0.0/8 , 192.0.2.7").unwrap(),
+            Some("10.0.0.0/8,192.0.2.7".to_owned())
+        );
+        assert!(checked("METRICS_NETWORKS", "10.0.0.0/255.0.0.0").is_err());
         assert_eq!(checked("LOG_LEVEL", "3").unwrap(), Some("3".to_owned()));
         assert_eq!(
             checked("RESTRICT_TO_ROUTES", "Auto").unwrap(),

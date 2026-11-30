@@ -1,5 +1,5 @@
 //! Admin alerts: the events each admin wants to hear about and the channels
-//! that carry them, the panel's mail server for email, the outbox that
+//! that deliver them, the panel's mail server for email, the outbox that
 //! combines a minute's alerts into one message per channel and tries each
 //! message three times, and the country rules' drops counted toward the
 //! daily summary. What admins chose and the mail server live in alerts.json
@@ -46,7 +46,7 @@ pub const TRY_TIMEOUT: Duration = Duration::from_secs(30);
 /// smallest of the services alerts go to.
 pub const MAX_TEXT: usize = 2000;
 
-/// The most alerts one message holds; those after them are only counted.
+/// The most alerts one message contains; those after them are only counted.
 const MAX_LINES: usize = 50;
 
 /// The longest URL an admin may enter.
@@ -83,14 +83,18 @@ pub enum Topic {
     /// A sign-in the location checks refused or flagged, or a VPN sign-in
     /// they could not check.
     Locations,
+    /// A VPN user who passed QUOTA_WARN_PERCENT of a data allowance, used
+    /// all of one, or whose last day passed.
+    Quotas,
 }
 
 impl Topic {
-    pub const ALL: [Topic; 4] = [
+    pub const ALL: [Topic; 5] = [
         Topic::Blocks,
         Topic::SignIns,
         Topic::CountryDrops,
         Topic::Locations,
+        Topic::Quotas,
     ];
 
     /// The topic's name in forms and the audit log.
@@ -100,7 +104,14 @@ impl Topic {
             Topic::SignIns => "sign_ins",
             Topic::CountryDrops => "country_drops",
             Topic::Locations => "locations",
+            Topic::Quotas => "quotas",
         }
+    }
+
+    /// Whether an owner with a channel hears of the topic until they decide
+    /// on it on the Alerts page.
+    pub fn owners_by_default(self) -> bool {
+        matches!(self, Topic::Quotas)
     }
 
     pub fn parse(key: &str) -> Option<Topic> {
@@ -114,16 +125,18 @@ impl Topic {
             Topic::SignIns => "sign-ins from outside the trusted networks",
             Topic::CountryDrops => "the country rules' daily drops",
             Topic::Locations => "sign-ins the location checks refused, flagged or could not check",
+            Topic::Quotas => "data allowances and last days",
         }
     }
 
-    /// What a message holding one alert of the topic is titled.
+    /// What a message with one alert of the topic is titled.
     fn heading(self) -> &'static str {
         match self {
             Topic::Blocks => "automatic block",
             Topic::SignIns => "sign-in from outside",
             Topic::CountryDrops => "country rule drops",
             Topic::Locations => "location check",
+            Topic::Quotas => "data allowance",
         }
     }
 }
@@ -183,7 +196,7 @@ pub enum Target {
     /// A Telegram chat, through the admin's own bot.
     Telegram { token: Secret, chat: String },
     /// A URL alerts are posted to: Discord, Slack, Gotify, Home Assistant
-    /// and the like. Its path or query usually holds a token.
+    /// and the like. Its path or query usually contains a token.
     Webhook { url: Secret },
     /// An email address, through the panel's mail server.
     Email { address: String },
@@ -270,6 +283,24 @@ pub struct Channel {
 pub struct Choice {
     pub topics: BTreeSet<Topic>,
     pub channels: Vec<Channel>,
+    /// The topics the admin has decided on, ticked or not, on the Alerts
+    /// page; a topic owners hear of by default reaches an owner only when
+    /// chosen, once decided on.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub decided: BTreeSet<Topic>,
+}
+
+impl Choice {
+    /// Whether `topic` reaches the admin, who is an owner when `owner`:
+    /// they chose it, or it is a topic owners hear of by default and they
+    /// are an owner with a channel who has not decided on it.
+    pub fn takes(&self, topic: Topic, owner: bool) -> bool {
+        self.topics.contains(&topic)
+            || (owner
+                && topic.owners_by_default()
+                && !self.channels.is_empty()
+                && !self.decided.contains(&topic))
+    }
 }
 
 /// How the panel's mail server is reached.
@@ -326,7 +357,7 @@ pub struct MailServer {
     pub host: String,
     pub port: u16,
     pub security: Security,
-    /// The sign-in, which a plain connection never carries.
+    /// The sign-in, which a plain connection never sends.
     pub user: Option<String>,
     pub password: Option<Secret>,
     /// The address alerts come from.
@@ -364,8 +395,8 @@ pub fn check_mail(server: &MailServer) -> Result<(), String> {
             if server.security == Security::Plain {
                 return Err(
                     "a plain connection would send the password unencrypted; use TLS or \
-                     STARTTLS, or leave the user name and password out for a relay that takes \
-                     none"
+                     STARTTLS, or leave out the user name and password for a relay that needs \
+                     no sign-in"
                         .to_owned(),
                 );
             }
@@ -405,7 +436,7 @@ pub fn check_address(address: &str) -> Result<(), String> {
 }
 
 /// The mail server PANEL_SMTP_HOST and the variables beside it give, which
-/// wins over the one the panel saved. PANEL_SMTP_SECURITY is `tls`,
+/// overrides the one the panel saved. PANEL_SMTP_SECURITY is `tls`,
 /// `starttls` or `plain`, and `starttls` when unset; PANEL_SMTP_PORT is the
 /// usual port of that security when unset.
 pub fn environment_mail<F>(get: &F) -> Result<Option<MailServer>, String>
@@ -558,8 +589,8 @@ pub fn parse_url(text: &str) -> Result<Url, String> {
         && !is_private(*address)?
     {
         return Err(format!(
-            "an http:// URL sends alerts unencrypted, so it may only reach private addresses, \
-             and {address} is not one; use an https:// URL"
+            "an http:// URL sends alerts unencrypted, so it may only reach private addresses; \
+             {address} is not private, so use an https:// URL"
         ));
     }
     Ok(Url { secure, host, port })
@@ -733,7 +764,7 @@ impl Attempt {
     }
 }
 
-/// What the outbox holds for one channel.
+/// What the outbox keeps for one channel.
 #[derive(Debug, Default)]
 struct Queue {
     trying: Option<Attempt>,
@@ -754,7 +785,7 @@ impl Queue {
     }
 
     /// Moves the alerts waiting into the message being tried, as far as it
-    /// holds them.
+    /// has room for them.
     fn absorb(&mut self) {
         let Some(attempt) = &mut self.trying else {
             return;
@@ -855,10 +886,39 @@ pub struct Alerts {
     queues: BTreeMap<u32, Queue>,
     drops_path: PathBuf,
     drops: Drops,
+    /// Packets and bytes the readings of the country rules' counter took
+    /// since the helper started, for the metrics, which add what the counter
+    /// shows now.
+    drops_since_start: (u64, u64),
     /// When the country rules' counter is next read: the next whole hour.
     next_fold: u64,
     /// Wakes the sender when an alert is raised.
     wake: Option<Sender<()>>,
+}
+
+/// The choices in alerts.json at `path`; none when there is no file. A file
+/// of another format version, with unknown fields, an admin name that is not
+/// canonical, a channel ID used twice or a target the panel would not write
+/// is refused, never repaired.
+fn read_file(path: &Path) -> Result<AlertFile, String> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let mut bytes = bytes;
+            let parsed: Result<AlertFile, String> = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("{}: {error}", path.display()));
+            bytes.zeroize();
+            let file = parsed?;
+            check_file(&file).map_err(|error| format!("{}: {error}", path.display()))?;
+            Ok(file)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(AlertFile {
+            version: FORMAT_VERSION,
+            next_id: 1,
+            admins: BTreeMap::new(),
+            mail: None,
+        }),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
 }
 
 impl Alerts {
@@ -875,24 +935,7 @@ impl Alerts {
         wake: Option<Sender<()>>,
         now: u64,
     ) -> Result<Alerts, String> {
-        let file = match fs::read(path) {
-            Ok(bytes) => {
-                let mut bytes = bytes;
-                let parsed: Result<AlertFile, String> = serde_json::from_slice(&bytes)
-                    .map_err(|error| format!("{}: {error}", path.display()));
-                bytes.zeroize();
-                let file = parsed?;
-                check_file(&file).map_err(|error| format!("{}: {error}", path.display()))?;
-                file
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => AlertFile {
-                version: FORMAT_VERSION,
-                next_id: 1,
-                admins: BTreeMap::new(),
-                mail: None,
-            },
-            Err(error) => return Err(format!("{}: {error}", path.display())),
-        };
+        let file = read_file(path)?;
         let drops = match fs::read(drops_path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|error| format!("{}: {error}", drops_path.display()))?,
@@ -911,9 +954,23 @@ impl Alerts {
             queues: BTreeMap::new(),
             drops_path: drops_path.to_owned(),
             drops,
+            drops_since_start: (0, 0),
             next_fold: (now / HOUR + 1) * HOUR,
             wake,
         })
+    }
+
+    /// Packets and bytes the readings of the country rules' counter took
+    /// since the helper started.
+    pub fn drops_since_start(&self) -> (u64, u64) {
+        self.drops_since_start
+    }
+
+    /// Reads alerts.json again, after a primary's copy replaced it; the
+    /// alerts waiting to go and the day's drops stay as they are.
+    pub fn reread(&mut self) -> Result<(), String> {
+        self.file = read_file(&self.path)?;
+        Ok(())
     }
 
     fn save(&self) -> Result<(), String> {
@@ -929,9 +986,12 @@ impl Alerts {
         self.file.admins.get(admin)
     }
 
-    /// Replaces the topics that reach `admin`.
+    /// Replaces the topics that reach `admin`, who has then decided on
+    /// every topic.
     pub fn set_topics(&mut self, admin: &str, topics: BTreeSet<Topic>) -> Result<(), String> {
-        self.file.admins.entry(admin.to_owned()).or_default().topics = topics;
+        let choice = self.file.admins.entry(admin.to_owned()).or_default();
+        choice.topics = topics;
+        choice.decided = Topic::ALL.into_iter().collect();
         self.save()
     }
 
@@ -947,7 +1007,7 @@ impl Alerts {
         let choice = self.file.admins.entry(admin.to_owned()).or_default();
         if choice.channels.len() >= MAX_CHANNELS {
             return Ok(Err(format!(
-                "you have {MAX_CHANNELS} channels, the most an admin may have; remove one first"
+                "you have {MAX_CHANNELS} channels, the most allowed; remove one first"
             )));
         }
         if choice
@@ -1019,19 +1079,21 @@ impl Alerts {
         self.save()
     }
 
-    /// Queues `text` about `topic` for each channel of every admin who
-    /// chose the topic and whom `reaches` lets hear of it, and wakes the
-    /// sender; how many channels it went to.
+    /// Queues `text` about `topic` for each channel of every admin the
+    /// topic reaches, as [`Choice::takes`] says with `owner` telling the
+    /// owners, and whom `reaches` lets hear of it, and wakes the sender;
+    /// how many channels it went to.
     pub fn raise(
         &mut self,
         now: u64,
         topic: Topic,
         text: &str,
         reaches: &dyn Fn(&str) -> bool,
+        owner: &dyn Fn(&str) -> bool,
     ) -> usize {
         let mut queued = 0;
         for (admin, choice) in &self.file.admins {
-            if !choice.topics.contains(&topic) || !reaches(admin) {
+            if !choice.takes(topic, owner(admin)) || !reaches(admin) {
                 continue;
             }
             for channel in &choice.channels {
@@ -1061,8 +1123,7 @@ impl Alerts {
             return false;
         }
         let text = format!(
-            "A test message from the admin panel at {}, sent when you asked for it on the Alerts \
-             page.",
+            "A test message from the admin panel at {}, sent from the Alerts page.",
             self.server
         );
         self.queues.entry(id).or_default().push(Line {
@@ -1249,6 +1310,11 @@ impl Alerts {
             Counter::Read { packets, bytes } => {
                 self.drops.packets = self.drops.packets.saturating_add(packets);
                 self.drops.bytes = self.drops.bytes.saturating_add(bytes);
+                let (total_packets, total_bytes) = self.drops_since_start;
+                self.drops_since_start = (
+                    total_packets.saturating_add(packets),
+                    total_bytes.saturating_add(bytes),
+                );
             }
             Counter::Absent => {}
             Counter::Unreadable(error) => {
@@ -1261,7 +1327,7 @@ impl Alerts {
         if self.drops.day != today {
             if self.drops.packets > 0 {
                 let text = drop_summary(&self.drops);
-                self.raise(now, Topic::CountryDrops, &text, reaches);
+                self.raise(now, Topic::CountryDrops, &text, reaches, &|_admin| false);
             }
             self.drops = Drops {
                 day: today,
@@ -1350,8 +1416,9 @@ fn clock_time(time: u64) -> String {
     }
 }
 
-/// A message's subject and text: its alerts one to a line, with their UTC
-/// times, as many as fit in MAX_TEXT, and how many more there were.
+/// A message's subject and text: its alerts, each starting with its UTC
+/// time and set apart by a blank line, as many as fit in MAX_TEXT, and how
+/// many more there were.
 pub fn compose(server: &str, lines: &[Line], overflow: usize) -> (String, String) {
     let total = lines.len() + overflow;
     let subject = match (lines, overflow) {
@@ -1363,14 +1430,14 @@ pub fn compose(server: &str, lines: &[Line], overflow: usize) -> (String, String
     };
     let room = |shown: usize| match total - shown {
         0 => MAX_TEXT,
-        unshown => MAX_TEXT - format!("\nand {unshown} more alerts").len(),
+        unshown => MAX_TEXT - format!("\n\nand {unshown} more alerts").len(),
     };
     let mut text = String::new();
     let mut length = 0;
     let mut shown = 0;
     for line in lines {
         let entry = format!("{} UTC  {}", clock_time(line.time), line.text);
-        let separator = usize::from(shown > 0);
+        let separator = if shown > 0 { BETWEEN.len() } else { 0 };
         let entry_length = entry.chars().count();
         if length + separator + entry_length > room(shown + 1) {
             if shown == 0 {
@@ -1381,8 +1448,8 @@ pub fn compose(server: &str, lines: &[Line], overflow: usize) -> (String, String
             }
             break;
         }
-        if separator == 1 {
-            text.push('\n');
+        if separator > 0 {
+            text.push_str(BETWEEN);
         }
         text.push_str(&entry);
         length += separator + entry_length;
@@ -1390,11 +1457,14 @@ pub fn compose(server: &str, lines: &[Line], overflow: usize) -> (String, String
     }
     match total - shown {
         0 => {}
-        1 => text.push_str("\nand 1 more alert"),
-        unshown => text.push_str(&format!("\nand {unshown} more alerts")),
+        1 => text.push_str("\n\nand 1 more alert"),
+        unshown => text.push_str(&format!("\n\nand {unshown} more alerts")),
     }
     (subject, text)
 }
+
+/// What sets one alert of a message apart from the next: a blank line.
+const BETWEEN: &str = "\n\n";
 
 #[cfg(test)]
 mod tests {
@@ -1428,6 +1498,10 @@ mod tests {
 
     fn everyone(_admin: &str) -> bool {
         true
+    }
+
+    fn nobody(_admin: &str) -> bool {
+        false
     }
 
     fn failed(why: &str) -> Tried {
@@ -1641,14 +1715,18 @@ mod tests {
             .set_topics("alex", BTreeSet::from([Topic::Blocks]))
             .unwrap();
         let id = alerts.add("alex", hook(1), NOW).unwrap().unwrap();
-        assert_eq!(alerts.raise(NOW, Topic::Blocks, "first", &everyone), 1);
+        assert_eq!(
+            alerts.raise(NOW, Topic::Blocks, "first", &everyone, &nobody),
+            1
+        );
         let first = alerts.take_due(NOW);
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].subject, "vpn.example.com: automatic block");
         assert!(alerts.take_due(NOW).is_empty(), "a message went out twice");
         assert!(alerts.finish(NOW + 1, id, Tried::Sent).is_some());
         for n in 0..3 {
-            alerts.raise(NOW + 10 + n, Topic::Blocks, &format!("more {n}"), &everyone);
+            let text = format!("more {n}");
+            alerts.raise(NOW + 10 + n, Topic::Blocks, &text, &everyone, &nobody);
         }
         assert!(alerts.take_due(NOW + 30).is_empty());
         assert_eq!(alerts.next_due(), Some(NOW + 61));
@@ -1672,12 +1750,12 @@ mod tests {
             .set_topics("alex", BTreeSet::from([Topic::SignIns]))
             .unwrap();
         let id = alerts.add("alex", hook(1), NOW).unwrap().unwrap();
-        alerts.raise(NOW, Topic::SignIns, "alex signed in", &everyone);
+        alerts.raise(NOW, Topic::SignIns, "alex signed in", &everyone, &nobody);
         alerts.take_due(NOW);
         assert_eq!(alerts.finish(NOW + 30, id, failed("timed out")), None);
         assert_eq!(alerts.status(id).trying, Some(2));
         assert!(alerts.take_due(NOW + 59).is_empty());
-        alerts.raise(NOW + 45, Topic::SignIns, "and again", &everyone);
+        alerts.raise(NOW + 45, Topic::SignIns, "and again", &everyone, &nobody);
         let second = alerts.take_due(NOW + 60);
         assert_eq!(
             (second.len(), second[0].try_number, second[0].alerts),
@@ -1708,14 +1786,52 @@ mod tests {
             .unwrap();
         alerts.add("alex", hook(1), NOW).unwrap().unwrap();
         alerts.add("sam", hook(2), NOW).unwrap().unwrap();
-        assert_eq!(alerts.raise(NOW, Topic::Blocks, "blocked", &everyone), 0);
+        assert_eq!(
+            alerts.raise(NOW, Topic::Blocks, "blocked", &everyone, &nobody),
+            0
+        );
         let only_sam = |admin: &str| admin == "sam";
         assert_eq!(
-            alerts.raise(NOW, Topic::SignIns, "kai signed in", &only_sam),
+            alerts.raise(NOW, Topic::SignIns, "kai signed in", &only_sam, &nobody),
             0
         );
         assert_eq!(
-            alerts.raise(NOW, Topic::SignIns, "alex signed in", &everyone),
+            alerts.raise(NOW, Topic::SignIns, "alex signed in", &everyone, &nobody),
+            1
+        );
+    }
+
+    #[test]
+    fn data_allowance_alerts_reach_owners_with_a_channel_until_they_decide() {
+        let dir = TestDir::new();
+        let mut alerts = open(&dir);
+        alerts.add("alex", hook(1), NOW).unwrap().unwrap();
+        alerts.add("sam", hook(2), NOW).unwrap().unwrap();
+        let alex_owns = |admin: &str| admin == "alex";
+        let text = "riley has used all of 20 GB a month";
+        assert_eq!(
+            alerts.raise(NOW, Topic::Quotas, text, &everyone, &alex_owns),
+            1
+        );
+        assert!(alerts.choice("alex").unwrap().takes(Topic::Quotas, true));
+        alerts
+            .set_topics("alex", BTreeSet::from([Topic::Blocks]))
+            .unwrap();
+        assert_eq!(
+            alerts.raise(NOW, Topic::Quotas, text, &everyone, &alex_owns),
+            0
+        );
+        assert!(
+            !open(&dir)
+                .choice("alex")
+                .unwrap()
+                .takes(Topic::Quotas, true)
+        );
+        alerts
+            .set_topics("sam", BTreeSet::from([Topic::Quotas]))
+            .unwrap();
+        assert_eq!(
+            alerts.raise(NOW, Topic::Quotas, text, &everyone, &alex_owns),
             1
         );
     }
@@ -1740,12 +1856,12 @@ mod tests {
             .set_topics("alex", BTreeSet::from([Topic::Blocks]))
             .unwrap();
         let id = alerts.add("alex", hook(1), NOW).unwrap().unwrap();
-        alerts.raise(NOW, Topic::Blocks, "blocked", &everyone);
+        alerts.raise(NOW, Topic::Blocks, "blocked", &everyone, &nobody);
         assert!(alerts.remove("sam", id).unwrap().is_none());
         assert!(alerts.remove("alex", id).unwrap().is_some());
         assert!(alerts.take_due(NOW).is_empty());
         let kept = alerts.add("alex", hook(2), NOW).unwrap().unwrap();
-        alerts.raise(NOW, Topic::Blocks, "blocked", &everyone);
+        alerts.raise(NOW, Topic::Blocks, "blocked", &everyone, &nobody);
         alerts.forget("alex").unwrap();
         assert!(alerts.take_due(NOW).is_empty());
         assert_eq!(alerts.status(kept), Status::default());
@@ -1753,7 +1869,7 @@ mod tests {
     }
 
     #[test]
-    fn email_carries_the_mail_server_in_force() {
+    fn email_uses_the_mail_server_in_force() {
         let dir = TestDir::new();
         let mut alerts = open(&dir);
         let server = MailServer {
@@ -1813,6 +1929,29 @@ mod tests {
     }
 
     #[test]
+    fn alerts_in_one_message_are_set_apart_by_a_blank_line() {
+        let line = |text: &str| Line {
+            time: NOW,
+            topic: Some(Topic::Locations),
+            text: text.to_owned(),
+        };
+        let lines = [
+            line("Refused: alex\n192.0.2.9 · Score 100\n• A country not used before (RU)"),
+            line("Flagged: sam\n198.51.100.7 · Score 50"),
+        ];
+        let (subject, text) = compose("vpn.example.com", &lines, 1);
+        assert_eq!(subject, "vpn.example.com: 3 alerts");
+        let clock = clock_time(NOW);
+        assert_eq!(
+            text,
+            format!(
+                "{clock} UTC  Refused: alex\n192.0.2.9 · Score 100\n• A country not used before \
+                 (RU)\n\n{clock} UTC  Flagged: sam\n198.51.100.7 · Score 50\n\nand 1 more alert"
+            )
+        );
+    }
+
+    #[test]
     fn long_messages_are_cut_to_fit() {
         let lines: Vec<Line> = (0..40)
             .map(|n| Line {
@@ -1862,8 +2001,11 @@ mod tests {
             .fold(day + 3 * HOUR, read(34, 1_000), &everyone)
             .unwrap();
         assert!(alerts.take_due(day + 3 * HOUR).is_empty());
+        assert_eq!(alerts.drops_since_start(), (1234, 65_000));
         let mut alerts = open_at(&dir, day + 4 * HOUR);
+        assert_eq!(alerts.drops_since_start(), (0, 0));
         alerts.fold(day + DAY + 5, read(6, 500), &everyone).unwrap();
+        assert_eq!(alerts.drops_since_start(), (6, 500));
         let due = alerts.take_due(day + DAY + 5);
         assert_eq!(due.len(), 1);
         assert!(

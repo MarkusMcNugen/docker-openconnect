@@ -2,11 +2,11 @@
 
 use qrcodegen::{QrCode, QrCodeEcc};
 
-/// The light margin around a code, in modules, as the QR standard asks.
+/// The light margin around a code, in modules, as the QR standard requires.
 const QUIET_ZONE: i32 = 4;
 
 /// `text` as a QR code at medium error correction: an SVG of one path of
-/// dark modules over a light square. It carries classes for the stylesheet
+/// dark modules over a light square. It has classes for the stylesheet
 /// and no style of its own, and a label for screen readers.
 pub fn svg(text: &str) -> Result<String, String> {
     let code = QrCode::encode_text(text, QrCodeEcc::Medium)

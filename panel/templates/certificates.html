@@ -1,6 +1,6 @@
 {% extends "shell.html" %}
 {% block content %}
-<div class="page-h"><div><h1 class="h1">Certificates</h1><p class="sub">The certificates the VPN server and this panel present, the VPN users' certificates, and when each expires</p></div></div>
+<div class="page-h"><div><h1 class="h1">Certificates</h1><p class="sub">Server, panel and VPN user certificates, and when each expires</p></div></div>
 {% if let Some(notice) = notice %}
 <div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
 {% endif %}
@@ -35,11 +35,13 @@
 <div class="field"><label class="label" for="issue-how">Key</label><select class="input" id="issue-how" name="how"><option value="key_file">A new key in a key file</option><option value="request">The user's own key, from a signing request</option></select></div>
 <div class="field"><label class="label" for="issue-cipher">Key file encryption</label><select class="input" id="issue-cipher" name="cipher"><option value="aes256">AES-256</option><option value="triple_des">3DES, for older devices</option></select></div>
 </div>
-<div class="field"><label class="label" for="issue-request">Signing request</label><textarea class="input mono" id="issue-request" name="request" rows="4" placeholder="-----BEGIN CERTIFICATE REQUEST-----" autocapitalize="none" spellcheck="false"></textarea><p class="hint">Only for a key from a signing request. The certificate names the user and their groups, whatever names the request carries.</p></div>
-<div><button class="btn btn-primary" type="submit">Issue a certificate</button></div>
-<p class="hint">A certificate is valid for {{ days }} days. A key file holds a new key and its certificate, and its passphrase is shown once. Choose 3DES for macOS 14, iOS 17 and older Android, which cannot open AES-256 key files.</p>
+<div class="field"><label class="label" for="issue-request">Signing request</label><textarea class="input mono" id="issue-request" name="request" rows="4" placeholder="-----BEGIN CERTIFICATE REQUEST-----" autocapitalize="none" spellcheck="false"></textarea><p class="hint">Only when the key is the user's own. The certificate names the user and their groups, not the names in the request.</p></div>
+<div><button class="btn btn-primary btn-icon" type="submit" aria-label="Issue a certificate" data-tip="Issue a certificate"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::STAMP }}"></path></svg></button></div>
+<p class="hint">Certificates are valid for {{ days }} days. A key file contains a new key and its certificate. Its passphrase is shown once. Choose 3DES for macOS 14, iOS 17 and older Android: they cannot open AES-256 key files.</p>
 </form>
 {% endif %}
+{% else if clients.is_empty() %}
+<p class="card-b empty">No VPN user has a certificate yet.</p>
 {% endif %}
 {% if !clients.is_empty() %}
 <div class="table-wrap">
@@ -49,11 +51,11 @@
 {% for row in clients %}
 <tr>
 <td><div>{{ row.user }}</div>{% if !row.groups.is_empty() %}<div class="cell-sub">{{ row.groups }}</div>{% endif %}</td>
-<td class="mono" title="{{ row.serial }}">{{ row.serial_short }}</td>
-<td>{{ row.key }}</td>
-<td class="wrap"><time datetime="{{ row.until.iso }}" data-local-time="date">{{ row.until.text }} UTC</time></td>
+<td class="mono" title="{{ row.serial }}" data-label="Serial number">{{ row.serial_short }}</td>
+<td data-label="Key">{{ row.key }}</td>
+<td class="wrap" data-label="Valid until"><time datetime="{{ row.until.iso }}" data-local-time="date">{{ row.until.text }} UTC</time></td>
 <td><span class="pill {{ row.state_class }}">{{ row.state }}</span></td>
-{% if can_operate %}<td class="actions">{% if row.active %}<div class="act-row"><form method="post" action="/certificates/renew"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="serial" value="{{ row.serial }}"><button class="btn btn-sm" type="submit">Renew<span class="sr-only"> the certificate {{ row.serial_short }} of {{ row.user }}</span></button></form><form method="post" action="/certificates/revoke"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="serial" value="{{ row.serial }}"><button class="btn btn-sm" type="submit">Revoke<span class="sr-only"> the certificate {{ row.serial_short }} of {{ row.user }}</span></button></form></div>{% endif %}</td>{% endif %}
+{% if can_operate %}<td class="actions">{% if row.active %}<div class="act-row"><form method="post" action="/certificates/renew"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="serial" value="{{ row.serial }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Renew the certificate {{ row.serial_short }} of {{ row.user }}" data-tip="Renew"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROWS_CLOCKWISE }}"></path></svg></button></form><form method="post" action="/certificates/revoke"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="serial" value="{{ row.serial }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Revoke the certificate {{ row.serial_short }} of {{ row.user }}" data-tip="Revoke"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::X_CIRCLE }}"></path></svg></button></form></div>{% endif %}</td>{% endif %}
 </tr>
 {% endfor %}
 </tbody>
@@ -61,5 +63,5 @@
 </div>
 {% endif %}
 </section>
-<p class="hint">The VPN server's key pin is what clients check; it changes only when the server's key does. The image's CA issues the server's and the panel's certificates unless SERVER_CERT or PANEL_CERT names your own. Trust the CA's file in your browser to sign in to the panel without a warning. VPN users' certificates come from a CA of their own and sign in only when Sign-in on the Settings page allows certificates. Renew issues a new certificate the same way and keeps the old one valid until it expires; Revoke stops one at once and ends its user's sessions. Times are in your browser's time zone.</p>
+<p class="hint">Clients check the server's key pin. It changes only when the server's key changes. Unless SERVER_CERT or PANEL_CERT sets your own, the image's CA issues the server and panel certificates. Trust the CA's file in your browser to open the panel without a warning. VPN user certificates come from a separate CA and work only when Sign-in on the Settings page allows certificates. Renew keeps the old certificate valid until it expires. Revoke stops a certificate at once and ends its sessions. Times are in your browser's time zone.</p>
 {% endblock %}

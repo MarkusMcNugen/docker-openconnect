@@ -1,6 +1,7 @@
 //! The protocol between the web process and the helper, over helper.sock:
 //! JSON messages, each preceded by its length as a 4-byte big-endian number.
 
+use std::collections::BTreeMap;
 use std::fmt;
 #[cfg(any(unix, test))]
 use std::io::{ErrorKind, Read, Write};
@@ -16,11 +17,12 @@ use crate::audit::Record;
 use crate::blocklist::{AutoBlock, Block};
 use crate::clientcerts::{Cipher, Method, Revocation};
 use crate::events::Logged;
+use crate::failover::Kind;
 use crate::history::Sample;
 use crate::kit::{Authenticator, Facts, Kit};
-use crate::location::{Edition, Kind as AccountKind};
+use crate::location::{Device, Edition, Kind as AccountKind};
 use crate::occtl::{Ban, BanPoints, Session as VpnSession, Status};
-use crate::overrides::{Form as OverridesForm, Overrides, Owner};
+use crate::overrides::{Form as OverridesForm, Overrides, Owner, Section};
 use crate::portal::PortalScope;
 use crate::server_settings::Setting;
 use crate::serverconf::BanPolicy;
@@ -33,11 +35,11 @@ use crate::vpnusers::VpnUser;
 /// refused from its length alone, before any of it is read.
 pub const MAX_MESSAGE: u32 = 1 << 20;
 
-/// What the web process asks of the helper.
+/// What the web process requests from the helper.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    /// Answered with `Pong`.
+    /// Its response is `Pong`.
     Ping,
     /// Checks a password; `from` is the address the browser connected from.
     Login {
@@ -77,7 +79,7 @@ pub enum Request {
         csrf: String,
         name: String,
     },
-    /// Finishes the registration with the browser's answer, as JSON.
+    /// Finishes the registration with the browser's response, as JSON.
     PasskeyFinish {
         session: String,
         csrf: String,
@@ -105,8 +107,8 @@ pub enum Request {
     /// Starts completing a sign-in whose password was accepted with a
     /// passkey: the options for the browser's passkey prompt.
     PasskeySignInBegin { pending: String },
-    /// Completes the sign-in with the browser's answer, as JSON. A refused
-    /// answer ends the pending sign-in and counts toward the lockout.
+    /// Completes the sign-in with the browser's response, as JSON. A refused
+    /// response ends the pending sign-in and counts toward the lockout.
     PasskeySignIn { pending: String, credential: String },
     /// The VPN server's state. Needs a session with full access.
     ServerStatus { session: String },
@@ -130,6 +132,42 @@ pub enum Request {
         user: String,
         from: String,
     },
+    /// Clears a refused VPN sign-in from the VPN users page, or every one
+    /// when `number` is none; Live events and the audit log keep them.
+    /// Needs an owner or operator.
+    ClearRefusals {
+        session: String,
+        csrf: String,
+        number: Option<u64>,
+    },
+    /// The kept events that name the VPN user `name`, newest first: their
+    /// sessions, failed sign-ins and location check verdicts. Needs a
+    /// session with full access.
+    UserEvents { session: String, name: String },
+    /// The devices the location checks recorded the VPN user `name` signing
+    /// in from, latest first. Needs a session with full access.
+    UserDevices { session: String, name: String },
+    /// What the panel keeps about the VPN user `name`: their emails and
+    /// their portal passkeys.
+    UserProfile { session: String, name: String },
+    /// Forgets the device `fingerprint` of the VPN user `name`, so their next
+    /// sign-in from it counts as a device not used before. Needs an owner or
+    /// operator.
+    ForgetDevice {
+        session: String,
+        csrf: String,
+        name: String,
+        fingerprint: String,
+    },
+    /// Removes the VPN user `name`'s portal passkey named `passkey`, which
+    /// then no longer signs them in to the user portal. Needs an owner or
+    /// operator.
+    RemovePortalPasskey {
+        session: String,
+        csrf: String,
+        name: String,
+        passkey: String,
+    },
     /// Puts a VPN user or an admin on vacation through `until`, a date
     /// written YYYY-MM-DD, or ends their vacation with none: while it lasts,
     /// the location checks alert on an implausible sign-in but never refuse
@@ -149,6 +187,33 @@ pub enum Request {
         session: String,
         csrf: String,
         change: UserChange,
+    },
+    /// Emails a VPN user a one-time link to the user portal, where they set
+    /// their own password: a user added now when `groups` is some, the
+    /// comma-separated list typed in the form, or else an existing user,
+    /// whose password stops working at once. `email` is the address it goes
+    /// to. Needs an owner or operator.
+    EmailSetupLink {
+        session: String,
+        csrf: String,
+        name: String,
+        groups: Option<String>,
+        email: String,
+    },
+    /// Emails the VPN user `name` their onboarding kit at `email`, while the
+    /// user portal is off and ONBOARDING_EMAIL_KIT is on: the kit the page
+    /// showed, which held `password` and `key`, with the password when
+    /// `with_password` and the key when `with_key`. Needs an owner or
+    /// operator.
+    EmailKit {
+        session: String,
+        csrf: String,
+        name: String,
+        email: String,
+        password: Option<String>,
+        key: Option<String>,
+        with_password: bool,
+        with_key: bool,
     },
     /// The banned addresses, the addresses with ban points, and how ocserv
     /// bans. Needs a session with full access.
@@ -204,6 +269,16 @@ pub enum Request {
         csrf: String,
         values: Vec<(String, String)>,
     },
+    /// Offers the group at sign-in, under `label` when it is not empty, or
+    /// stops offering it, as a change to SIGN_IN_GROUPS the way the
+    /// Settings page makes one. Needs an owner with full access.
+    SetSignInGroup {
+        session: String,
+        csrf: String,
+        group: String,
+        offered: bool,
+        label: String,
+    },
     /// The admin accounts. Needs an owner with full access.
     ListAdmins { session: String },
     /// Changes an admin account other than the session's own. Needs an
@@ -227,6 +302,9 @@ pub enum Request {
         csrf: String,
         network: String,
         hours: Option<u64>,
+        /// The refused VPN sign-in the block deals with, which it clears
+        /// from the VPN users page once the block is in force.
+        refusal: Option<u64>,
     },
     /// Lifts the block of a network. Needs an owner or operator.
     Unblock {
@@ -317,13 +395,34 @@ pub enum Request {
         name: String,
     },
     /// Replaces a user's or group's settings, or removes its settings file
-    /// when `form` is none. Needs an owner or operator.
+    /// when `form` is none. With `section`, the form is that tab's alone: its
+    /// fields replace the saved ones and every other setting is kept. Needs
+    /// an owner or operator.
     SetOverrides {
         session: String,
         csrf: String,
         owner: Owner,
         name: String,
         form: Option<OverridesForm>,
+        #[serde(default)]
+        section: Option<Section>,
+    },
+    /// A user's or group's data allowance and last day, and for a user the
+    /// ones that apply to them and where each comes from. Needs a session
+    /// with full access.
+    GetLimit {
+        session: String,
+        owner: Owner,
+        name: String,
+    },
+    /// Sets a user's or group's data allowance and last day; an empty field
+    /// clears it. Needs an owner or operator.
+    SetLimit {
+        session: String,
+        csrf: String,
+        owner: Owner,
+        name: String,
+        form: LimitForm,
     },
     /// The site-to-site rules, the users and groups that publish networks,
     /// and what the Sites page notes about them. Needs a session with full
@@ -351,11 +450,196 @@ pub enum Request {
         user: String,
         on: bool,
     },
-    /// A request of the VPN user portal, answered with `Response::Portal`.
+    /// The Failover page's contents. Needs an owner.
+    Failover { session: String },
+    /// Makes a join token for a new member of kind `kind`, founding a
+    /// cluster with this server first when it is in none. Needs an owner.
+    MakeJoinToken {
+        session: String,
+        csrf: String,
+        kind: Kind,
+    },
+    /// Cancels the join token whose digest is `digest`. Needs an owner.
+    CancelJoinToken {
+        session: String,
+        csrf: String,
+        digest: String,
+    },
+    /// Promotes this server, a replica, to primary. Needs an owner.
+    Promote { session: String, csrf: String },
+    /// Removes the member `name` from the cluster. Needs an owner.
+    RemoveMember {
+        session: String,
+        csrf: String,
+        name: String,
+    },
+    /// The metrics in Prometheus's text format, for a scraper on the panel's
+    /// port that presented `token` as its bearer token, empty when it
+    /// presented none.
+    Metrics { token: String },
+    /// The metrics in Prometheus's text format, for a scraper on the plain
+    /// metrics port, whose listener admits METRICS_NETWORKS alone.
+    MetricsPlain,
+    /// The metrics tokens the Settings page's Metrics tab lists. Needs an
+    /// owner.
+    MetricsTokens { session: String },
+    /// Makes a metrics token named `name`. Needs an owner.
+    AddMetricsToken {
+        session: String,
+        csrf: String,
+        name: String,
+    },
+    /// Revokes the metrics token `id`. Needs an owner.
+    RemoveMetricsToken {
+        session: String,
+        csrf: String,
+        id: u64,
+    },
+    /// What the Settings page's Backups tab shows. Needs an owner.
+    Backups { session: String },
+    /// Makes a backup of CONFIG_DIR to download: encrypted with
+    /// `passphrase`, or plain when there is none, and with the location
+    /// databases when `location_databases`. Needs an owner.
+    MakeBackup {
+        session: String,
+        csrf: String,
+        passphrase: Option<String>,
+        location_databases: bool,
+    },
+    /// The piece of the made backup `id` that starts at `offset`.
+    ReadBackup {
+        session: String,
+        id: String,
+        offset: u64,
+    },
+    /// Drops the made backup `id` before all of it was read.
+    DropBackup { session: String, id: String },
+    /// Starts receiving a backup to restore. Needs an owner.
+    BeginRestore { session: String, csrf: String },
+    /// The next piece, in base64, of the backup the restore `id` receives.
+    RestorePart {
+        session: String,
+        id: String,
+        bytes: String,
+    },
+    /// Checks the backup the restore `id` received, whole, opening it with
+    /// `passphrase` when it is encrypted, and stages it for the next start.
+    /// Needs an owner.
+    CheckRestore {
+        session: String,
+        csrf: String,
+        id: String,
+        passphrase: Option<String>,
+        remove_missing: bool,
+        keep_replaced: bool,
+    },
+    /// Drops the restore waiting for the next start. Needs an owner.
+    CancelRestore { session: String, csrf: String },
+    /// A request of the VPN user portal, whose response is `Response::Portal`.
     Portal { request: PortalRequest },
 }
 
-/// What the web process asks of the helper for the VPN user portal.
+impl Request {
+    /// Whether the request changes what every server of a cluster shares.
+    /// Only a primary that accepts changes may do that. Signing in, ending
+    /// sessions on this server and reading are not changes, and a replica
+    /// handles them, as it does a promotion, the one change a replica accepts.
+    pub fn changes(&self) -> bool {
+        match self {
+            Request::ChangePassword { .. }
+            | Request::TotpBegin { .. }
+            | Request::TotpConfirm { .. }
+            | Request::PasskeyBegin { .. }
+            | Request::PasskeyFinish { .. }
+            | Request::RemovePasskey { .. }
+            | Request::SetLocationChecks { .. }
+            | Request::AllowPlace { .. }
+            | Request::ClearRefusals { .. }
+            | Request::ForgetDevice { .. }
+            | Request::RemovePortalPasskey { .. }
+            | Request::SetVacation { .. }
+            | Request::ChangeVpnUser { .. }
+            | Request::EmailSetupLink { .. }
+            | Request::EmailKit { .. }
+            | Request::IssueClientCertificate { .. }
+            | Request::RenewClientCertificate { .. }
+            | Request::RevokeClientCertificate { .. }
+            | Request::SetServerSettings { .. }
+            | Request::SetSignInGroup { .. }
+            | Request::ChangeAdmin { .. }
+            | Request::Block { .. }
+            | Request::Unblock { .. }
+            | Request::KeepBlock { .. }
+            | Request::SetCountries { .. }
+            | Request::SetMaxmindKey { .. }
+            | Request::RemoveMaxmindKey { .. }
+            | Request::SetAlertTopics { .. }
+            | Request::AddAlertChannel { .. }
+            | Request::RemoveAlertChannel { .. }
+            | Request::SetMailServer { .. }
+            | Request::RemoveMailServer { .. }
+            | Request::SetOverrides { .. }
+            | Request::SetLimit { .. }
+            | Request::AddSiteRule { .. }
+            | Request::RemoveSiteRule { .. }
+            | Request::SetSiteEgress { .. }
+            | Request::MakeJoinToken { .. }
+            | Request::CancelJoinToken { .. }
+            | Request::RemoveMember { .. }
+            | Request::AddMetricsToken { .. }
+            | Request::RemoveMetricsToken { .. }
+            | Request::BeginRestore { .. }
+            | Request::RestorePart { .. }
+            | Request::CheckRestore { .. }
+            | Request::CancelRestore { .. } => true,
+            Request::Ping
+            | Request::Login { .. }
+            | Request::Logout { .. }
+            | Request::Whoami { .. }
+            | Request::SecondFactor { .. }
+            | Request::TotpPending { .. }
+            | Request::SecondFactorOptions { .. }
+            | Request::PasskeySignInBegin { .. }
+            | Request::PasskeySignIn { .. }
+            | Request::ServerStatus { .. }
+            | Request::ListSessions { .. }
+            | Request::EndSession { .. }
+            | Request::ListVpnUsers { .. }
+            | Request::History { .. }
+            | Request::ListBans { .. }
+            | Request::ListAudit { .. }
+            | Request::Account { .. }
+            | Request::EndOtherSessions { .. }
+            | Request::Certificates { .. }
+            | Request::ClientCertificates { .. }
+            | Request::ServerSettings { .. }
+            | Request::ListAdmins { .. }
+            | Request::Unban { .. }
+            | Request::Alerts { .. }
+            | Request::TestAlertChannel { .. }
+            | Request::ListEvents { .. }
+            | Request::UserEvents { .. }
+            | Request::UserDevices { .. }
+            | Request::UserProfile { .. }
+            | Request::ListGroups { .. }
+            | Request::GetOverrides { .. }
+            | Request::GetLimit { .. }
+            | Request::SiteRules { .. }
+            | Request::Failover { .. }
+            | Request::Promote { .. }
+            | Request::Metrics { .. }
+            | Request::MetricsPlain
+            | Request::MetricsTokens { .. }
+            | Request::Backups { .. }
+            | Request::MakeBackup { .. }
+            | Request::ReadBackup { .. }
+            | Request::DropBackup { .. } => false,
+            Request::Portal { request } => request.changes(),
+        }
+    }
+}
+
+/// What the web process requests from the helper for the VPN user portal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PortalRequest {
@@ -411,9 +695,79 @@ pub enum PortalRequest {
     Home { session: String },
     /// Ends a portal session.
     Logout { session: String },
+    /// The user the setup link `token` is for and when it stops working,
+    /// without using it, for the page that asks to continue.
+    SetupLink { token: String },
+    /// Uses the setup link `token`, once: opens a session that may only set
+    /// the user's password; `from` is the address the browser connected
+    /// from.
+    SetupBegin { token: String, from: String },
+    /// Sets the password of a setup session's user to `new`, then gives the
+    /// session what follows it: setting up an authenticator key while the
+    /// VPN asks for codes and the user has none, or else the full portal.
+    SetupPassword {
+        session: String,
+        csrf: String,
+        new: String,
+    },
+    /// Starts signing the VPN user named `name` in with a passkey: the same
+    /// prompt for every name, one that lists no passkeys; `from` is the
+    /// address the browser connected from.
+    PasskeyBegin { name: String, from: String },
+    /// Completes the passkey sign-in `pending` with the browser's response to
+    /// its prompt, as JSON.
+    PasskeySignIn { pending: String, credential: String },
+    /// Starts adding a passkey named `name` for the session's user: the
+    /// options for the browser's passkey prompt.
+    PasskeyAddBegin {
+        session: String,
+        csrf: String,
+        name: String,
+    },
+    /// Adds the passkey the browser registered for the session's user, from
+    /// its response as JSON.
+    PasskeyAdd {
+        session: String,
+        csrf: String,
+        credential: String,
+    },
+    /// Removes the session's user's passkey named `name`.
+    PasskeyRemove {
+        session: String,
+        csrf: String,
+        name: String,
+    },
 }
 
-/// What the helper answers the portal.
+impl PortalRequest {
+    /// Whether the request changes what every server of a cluster shares,
+    /// as [`Request::changes`] tells. A passkey sign-in is no change, as an
+    /// admin's is not: a replica forwards the passkey's use.
+    pub fn changes(&self) -> bool {
+        match self {
+            PortalRequest::KeyBegin { .. }
+            | PortalRequest::ChangePassword { .. }
+            | PortalRequest::KeyConfirm { .. }
+            | PortalRequest::SetupBegin { .. }
+            | PortalRequest::SetupPassword { .. }
+            | PortalRequest::PasskeyAddBegin { .. }
+            | PortalRequest::PasskeyAdd { .. }
+            | PortalRequest::PasskeyRemove { .. } => true,
+            PortalRequest::Login { .. }
+            | PortalRequest::Code { .. }
+            | PortalRequest::Whoami { .. }
+            | PortalRequest::Account { .. }
+            | PortalRequest::EndSession { .. }
+            | PortalRequest::Home { .. }
+            | PortalRequest::Logout { .. }
+            | PortalRequest::SetupLink { .. }
+            | PortalRequest::PasskeyBegin { .. }
+            | PortalRequest::PasskeySignIn { .. } => false,
+        }
+    }
+}
+
+/// The helper's response to the portal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PortalResponse {
@@ -444,6 +798,9 @@ pub enum PortalResponse {
         /// Whether the VPN asks for codes and the user has no key, so the
         /// page offers to set one up.
         needs_key: bool,
+        /// The user's data allowances and last day; none when neither
+        /// applies.
+        usage: Option<Box<UsageView>>,
     },
     /// A new authenticator key waiting for its first code; `wrong` when the
     /// code given for it did not match.
@@ -463,6 +820,22 @@ pub enum PortalResponse {
         sessions: Vec<VpnSession>,
         /// The VPN session the browser signed in through, if it did.
         this_session: Option<u64>,
+        /// The user's portal passkeys, in the order they were added.
+        passkeys: Vec<PasskeyView>,
+        /// Why the portal cannot offer passkeys, in its words, when it
+        /// cannot.
+        passkeys_unavailable: Option<String>,
+    },
+    /// The setup link names `user`, and works until `expires`.
+    SetupLink {
+        user: String,
+        expires: u64,
+    },
+    /// The options for the browser's passkey prompt, as JSON, and for a
+    /// sign-in the token its response comes back with.
+    PasskeyOptions {
+        options: String,
+        pending: Option<String>,
     },
     Done,
     /// Refused: a wrong password or code, an unknown or locked user, a
@@ -479,7 +852,7 @@ pub enum PortalResponse {
     },
 }
 
-/// A VPN sign-in that ocserv's session script asks the helper to check, on
+/// A VPN sign-in that ocserv's session script sends the helper to check, on
 /// the location socket, which root alone reaches and which takes nothing
 /// else.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -491,17 +864,14 @@ pub struct VpnSignIn {
     /// The session's ID as occtl lists it, which the check leaves out of the
     /// user's open sessions.
     pub session: Option<u64>,
-    /// The device's type and platform, and the client's user agent, as
-    /// ocserv reports them.
-    pub devices: Vec<String>,
+    /// What the client reports about its device, as ocserv passes it.
+    pub device: Device,
 }
 
 impl VpnSignIn {
     /// The sign-in ocserv's session script reports, from the variables
-    /// ocserv sets for it: USERNAME, IP_REAL, ID, DEVICE_TYPE,
-    /// DEVICE_PLATFORM and USER_AGENT. The device's type and platform make
-    /// one device, and the user agent, which names the client's version,
-    /// another.
+    /// ocserv sets for it: USERNAME, IP_REAL and ID, and for the device
+    /// REMOTE_HOSTNAME, DEVICE_TYPE, DEVICE_PLATFORM and USER_AGENT.
     #[cfg(any(unix, test))]
     pub fn from_script(get: impl Fn(&str) -> Option<String>) -> Result<VpnSignIn, String> {
         let text = |name: &str| get(name).filter(|value| !value.is_empty());
@@ -514,16 +884,11 @@ impl VpnSignIn {
             ),
             None => None,
         };
-        let device = match (text("DEVICE_TYPE"), text("DEVICE_PLATFORM")) {
-            (Some(kind), Some(platform)) => Some(format!("{kind} on {platform}")),
-            (Some(only), None) | (None, Some(only)) => Some(only),
-            (None, None) => None,
-        };
         Ok(VpnSignIn {
             user,
             from,
             session,
-            devices: device.into_iter().chain(text("USER_AGENT")).collect(),
+            device: Device::from_script(text),
         })
     }
 }
@@ -555,9 +920,23 @@ pub struct Group {
     pub settings: Option<Overrides>,
 }
 
+/// The groups offered at sign-in, as the Groups page shows them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignInOffer {
+    /// Each group offered, in order, with the name the sign-in form shows
+    /// when one is set.
+    pub groups: Vec<(String, Option<String>)>,
+    /// Whether `groups` is what the server offers; not when an OCSERV_CONF_*
+    /// variable or a file of the operator's sets the offer instead.
+    pub known: bool,
+    /// What keeps the panel from changing the offer, if anything.
+    pub locked: Option<String>,
+}
+
 /// A change to a VPN user. A password left out is generated. A change that
-/// sets a password or an authenticator key is answered with the user's
-/// onboarding kit.
+/// sets a password or an authenticator key returns the user's onboarding
+/// kit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UserChange {
@@ -594,6 +973,23 @@ pub enum UserChange {
     Remove {
         name: String,
     },
+    /// Zeroes the data the panel counted for a user, so each of their
+    /// allowances starts over and an allowance that refused them no longer
+    /// does.
+    ResetUsage {
+        name: String,
+    },
+    /// Gives the user the email their onboarding goes to, or none when
+    /// `email` is empty.
+    SetEmail {
+        name: String,
+        email: String,
+    },
+    /// Takes `email` off the user's other emails.
+    RemoveOtherEmail {
+        name: String,
+        email: String,
+    },
 }
 
 impl UserChange {
@@ -605,7 +1001,10 @@ impl UserChange {
             | UserChange::ResetOtp { name }
             | UserChange::Lock { name }
             | UserChange::Unlock { name }
-            | UserChange::Remove { name } => name,
+            | UserChange::Remove { name }
+            | UserChange::ResetUsage { name }
+            | UserChange::SetEmail { name, .. }
+            | UserChange::RemoveOtherEmail { name, .. } => name,
         }
     }
 
@@ -619,10 +1018,12 @@ impl UserChange {
             UserChange::Lock { .. } => "vpn.user.lock",
             UserChange::Unlock { .. } => "vpn.user.unlock",
             UserChange::Remove { .. } => "vpn.user.remove",
+            UserChange::ResetUsage { .. } => "vpn.user.quota.reset",
+            UserChange::SetEmail { .. } | UserChange::RemoveOtherEmail { .. } => "vpn.user.email",
         }
     }
 
-    /// Wipes the password the change carries, if any.
+    /// Wipes the password the change contains, if any.
     pub fn wipe(&mut self) {
         match self {
             UserChange::Add { password, .. } | UserChange::SetPassword { password, .. } => {
@@ -634,13 +1035,16 @@ impl UserChange {
             | UserChange::ResetOtp { .. }
             | UserChange::Lock { .. }
             | UserChange::Unlock { .. }
-            | UserChange::Remove { .. } => {}
+            | UserChange::Remove { .. }
+            | UserChange::ResetUsage { .. }
+            | UserChange::SetEmail { .. }
+            | UserChange::RemoveOtherEmail { .. } => {}
         }
     }
 }
 
 /// A change an owner makes to an admin account. A change that gives the
-/// admin a one-time password is answered with it, to be handed over once.
+/// admin a one-time password returns it, to be handed over once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AdminChange {
@@ -711,13 +1115,29 @@ pub struct CertificateEntry {
     pub problem: Option<String>,
 }
 
+/// When the values a save on the Settings page stored take effect, which
+/// the page's notice tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsEffect {
+    /// ocserv reloaded, so new connections take them.
+    Reloaded,
+    /// At least one waits for the next container start.
+    NextStart,
+    /// They are in force already: the panel alone reads them, or ocserv's
+    /// configuration came out the same.
+    AtOnce,
+    /// Every value was already stored, so nothing was saved.
+    Unchanged,
+}
+
 /// How a client certificate's key comes to be.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IssueHow {
-    /// The helper makes the key and hands it out once in a key file.
+    /// The helper makes the key and issues it once in a key file.
     KeyFile { cipher: Cipher },
-    /// The user made the key, which the PEM signing request carries.
+    /// The user made the key, which the PEM signing request contains.
     Request { pem: String },
 }
 
@@ -735,7 +1155,7 @@ pub struct ClientCertificate {
     pub revoked: Option<Revocation>,
 }
 
-/// A certificate just issued, on its way to the page that hands it out
+/// A certificate just issued, on its way to the page that offers it
 /// once: the certificate, and the key file with its passphrase when the
 /// helper made the key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -788,6 +1208,64 @@ impl fmt::Debug for OneTimePassword {
     }
 }
 
+/// A new metrics token on its way to the tab that shows it once. Its
+/// `Debug` leaves the token out.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ShownToken(pub String);
+
+impl fmt::Debug for ShownToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ShownToken(..)")
+    }
+}
+
+/// A metrics token as the Metrics tab lists it, without the token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsToken {
+    pub id: u64,
+    pub name: String,
+    /// The owner who made it, and when, in Unix seconds.
+    pub by: String,
+    pub created: u64,
+    /// When a scraper last presented it since the helper started.
+    pub last_used: Option<u64>,
+}
+
+/// What the Backups tab shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupsView {
+    /// The restore waiting for the next start, if one does.
+    pub waiting: Option<WaitingRestore>,
+    /// The secrets a backup of this server contains, by what they are.
+    pub secrets: Vec<String>,
+    /// The shortest passphrase a backup takes, in characters.
+    pub min_passphrase: u64,
+}
+
+/// A checked restore waiting for the next start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitingRestore {
+    /// When the backup was made, in Unix seconds, in which container and by
+    /// which version of the image.
+    pub made: u64,
+    pub instance: String,
+    pub image: String,
+    /// Whether it contains the location databases.
+    pub location_databases: bool,
+    /// Who staged it, and when.
+    pub by: String,
+    pub staged: u64,
+    /// What the owner chose for it.
+    pub remove_missing: bool,
+    pub keep_replaced: bool,
+    /// The files and links it contains.
+    pub files: u64,
+}
+
 /// A channel as an admin enters it on the Alerts page, before the helper
 /// checks it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -812,7 +1290,7 @@ pub enum ChannelEntry {
 }
 
 impl ChannelEntry {
-    /// Wipes the secrets the entry carries.
+    /// Wipes the secrets the entry contains.
     pub fn wipe(&mut self) {
         match self {
             ChannelEntry::Ntfy { topic, token, .. } => {
@@ -866,8 +1344,8 @@ pub struct AdminSummary {
     pub vacation_until: Option<u64>,
 }
 
-/// One of an admin's passkeys as their Account page lists it, without its
-/// credential.
+/// A passkey as an Account page or a VPN user's settings page lists it,
+/// without its credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PasskeyView {
@@ -876,7 +1354,7 @@ pub struct PasskeyView {
     pub last_used: Option<u64>,
 }
 
-/// What the helper answers.
+/// The helper's response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
@@ -934,6 +1412,9 @@ pub enum Response {
         /// Whether passkeys can be registered and used at the panel's
         /// address.
         passkeys: bool,
+        /// Why this server takes no changes now, which every page says, as
+        /// on a replica; none when it takes them.
+        read_only: Option<String>,
     },
     Done,
     /// A new TOTP secret and the URI an authenticator reads from a QR code.
@@ -957,6 +1438,9 @@ pub enum Response {
         /// Whether the VPN asks every user for a code after the password,
         /// so that a user without an authenticator key cannot sign in.
         codes: bool,
+        /// Whether a RADIUS server checks the VPN users' passwords, so the
+        /// passwords and keys the password file stores are not used.
+        radius: bool,
         /// The VPN sign-ins the location checks refused in the events kept,
         /// newest first, and the countries of their addresses.
         refused: Vec<RefusedSignIn>,
@@ -965,6 +1449,16 @@ pub enum Response {
         /// with when each vacation ends.
         locations_on: bool,
         vacations: Vec<(String, u64)>,
+        /// What the data allowances and last days make of each user one of
+        /// them applies to, by name.
+        usage: BTreeMap<String, UsageView>,
+        /// Whether a setup link can be emailed: the user portal is on, a
+        /// mail server is set, and the password file stores the passwords.
+        setup_links: bool,
+        /// Each user's addresses, their email first, by name.
+        emails: BTreeMap<String, Vec<String>>,
+        /// The users whose setup link still works, each with when it stops.
+        links: BTreeMap<String, u64>,
     },
     History {
         /// Seconds between samples.
@@ -991,10 +1485,23 @@ pub enum Response {
         /// no country database to find them in.
         places: Result<Located, String>,
     },
+    /// A VPN user's devices, latest first.
+    Devices {
+        devices: Vec<DeviceView>,
+    },
+    /// What the panel keeps about a VPN user: their email, the other emails
+    /// admins sent their onboarding to, and their portal passkeys, with
+    /// whether the user portal offers passkeys now.
+    Profile {
+        email: Option<String>,
+        others: Vec<String>,
+        passkeys: Vec<PasskeyView>,
+        passkeys_offered: bool,
+    },
     Audit {
         /// Newest first.
         records: Vec<Record>,
-        /// The `before` that asks for the next older page, if there is one.
+        /// The `before` that requests the next older page, if there is one.
         older: Option<usize>,
     },
     Admins {
@@ -1019,11 +1526,17 @@ pub enum Response {
     /// configuration file, whose settings the panel does not change.
     ServerSettings {
         settings: Option<Vec<Setting>>,
+        /// The names of the servers in this server's cluster, which share
+        /// the settings; empty outside a cluster.
+        servers: Vec<String>,
+        /// What the check of the OIDC provider found when it left single
+        /// sign-on off at this start; none when it did not.
+        sign_on_off: Option<String>,
     },
     /// The settings were stored.
     ServerSettingsSaved {
-        /// Whether ocserv reloaded to apply them now.
-        reloaded: bool,
+        /// When the stored values take effect.
+        effect: SettingsEffect,
     },
     /// The session admin's own account.
     AdminAccount {
@@ -1049,6 +1562,8 @@ pub enum Response {
         server: Overrides,
         /// Whether ocserv reads per-group settings files at all.
         readable: bool,
+        /// The groups offered at sign-in.
+        sign_in: SignInOffer,
     },
     Overrides {
         /// The settings in the user's or group's own file; none when it has
@@ -1063,6 +1578,10 @@ pub enum Response {
         /// Whether ocserv reads such settings files at all.
         readable: bool,
     },
+    /// A user's or group's allowance and last day.
+    Limit {
+        view: Box<LimitView>,
+    },
     /// The Sites page's contents.
     SiteRules {
         view: Box<SitesView>,
@@ -1076,22 +1595,159 @@ pub enum Response {
     /// time either is shown.
     Kit {
         kit: Box<Kit>,
+        /// While the kit may be emailed, the user's addresses, their email
+        /// first; none while it may not.
+        mail_to: Option<Vec<String>>,
+        /// What emailing the kit came to, for a kit shown again after it:
+        /// the address it went to, or why it did not go.
+        mailed: Option<Result<String, String>>,
+    },
+    /// A setup link went to `email`, and works until `expires`.
+    SetupLinkSent {
+        email: String,
+        expires: u64,
+    },
+    /// The Failover page's contents.
+    Failover {
+        view: Box<FailoverView>,
+    },
+    /// A join token was made for a member of kind `kind`. It is shown only
+    /// now: the helper keeps its digest.
+    JoinToken {
+        token: String,
+        kind: Kind,
+        expires: u64,
+    },
+    /// The metrics, in Prometheus's text format.
+    Metrics {
+        text: String,
+    },
+    /// No metrics token exists, so the panel's port serves no metrics.
+    MetricsOff,
+    /// The metrics tokens, each without the token itself.
+    MetricsTokens {
+        tokens: Vec<MetricsToken>,
+    },
+    /// A metrics token was made. It is shown only now: the helper keeps its
+    /// digest.
+    MetricsTokenAdded {
+        id: u64,
+        name: String,
+        token: ShownToken,
+    },
+    /// What the Settings page's Backups tab shows.
+    Backups {
+        view: BackupsView,
+    },
+    /// A backup was made and waits to be read in pieces under `id`.
+    BackupMade {
+        id: String,
+        /// Its size in bytes.
+        size: u64,
+        /// When it was made, in Unix seconds.
+        made: u64,
+        /// Whether it is encrypted.
+        sealed: bool,
+    },
+    /// A piece of a made backup, in base64. The `last` piece ends the
+    /// backup, which the helper then no longer keeps.
+    BackupPart {
+        bytes: String,
+        last: bool,
+    },
+    /// A restore began receiving a backup under `id`.
+    RestoreBegun {
+        id: String,
+    },
+    /// A restore was checked and waits for the next start.
+    RestoreStaged {
+        waiting: WaitingRestore,
     },
     /// The request was understood but its input is not acceptable.
     Invalid {
         message: String,
     },
-    /// The helper failed to carry out the request.
+    /// The helper could not complete the request.
     Error {
         message: String,
     },
-    /// The answer to a portal request.
+    /// The response to a portal request.
     Portal {
         response: PortalResponse,
     },
 }
 
-/// The countries of the addresses an answer names, and the database that
+/// What the Failover page shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailoverView {
+    /// Whether FAILOVER_ENABLED is on, without which this server neither
+    /// founds nor joins a cluster.
+    pub enabled: bool,
+    /// The failover port, while failover is on.
+    pub port: Option<u16>,
+    /// This server's place in a cluster, once it is in one.
+    pub cluster: Option<ClusterView>,
+}
+
+/// This server's place in its cluster, as the Failover page shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterView {
+    /// This server's member name, and the address the other members reach
+    /// it at, empty until one is known.
+    pub name: String,
+    pub address: String,
+    pub term: u64,
+    pub primary: String,
+    /// How the primary came to be primary, in words.
+    pub promotion: String,
+    /// Why this server accepts no changes now, when it is a primary that
+    /// accepts none, or a replica.
+    pub refusing: Option<String>,
+    /// What is under way about the primary's role, in words.
+    pub underway: Option<String>,
+    /// Unix time since which this replica has held every change its
+    /// primary made.
+    pub in_step_since: Option<u64>,
+    pub members: Vec<MemberView>,
+    /// The join tokens that still work, oldest first.
+    pub tokens: Vec<TokenView>,
+    /// The folders of copies this server kept aside when it rejoined, newest
+    /// first.
+    pub kept: Vec<String>,
+}
+
+/// One member of the cluster, as the Failover page shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberView {
+    pub name: String,
+    pub kind: Kind,
+    pub address: String,
+    /// Unix time it joined.
+    pub joined: u64,
+    /// Unix time this server last heard from it; none since the helper
+    /// started.
+    pub heard: Option<u64>,
+    /// Why the last exchange with it failed, when it did.
+    pub problem: Option<String>,
+    /// Whether it is this server.
+    pub this: bool,
+}
+
+/// A join token that still works, by the digest of its secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenView {
+    pub digest: String,
+    pub kind: Kind,
+    pub made: u64,
+    pub by: String,
+    pub expires: u64,
+}
+
+/// The countries of the addresses a response names, and the database that
 /// placed them, whose makers a page showing them credits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1125,7 +1781,7 @@ pub struct CountryView {
     /// then cannot change.
     pub rule_from_env: bool,
     pub list_from_env: bool,
-    /// Whether the firewall carries country rules: false on legacy
+    /// Whether the firewall can apply country rules: false on legacy
     /// iptables.
     pub enforceable: bool,
     /// What the country database calls itself, as DBIP-Country-Lite; or
@@ -1152,11 +1808,26 @@ pub struct CountryView {
     pub maxmind_last: Option<(u64, Result<String, String>)>,
 }
 
+/// A device a VPN user signed in from, as their settings page lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceView {
+    /// What forgetting it names.
+    pub fingerprint: String,
+    /// What its client reported at the latest sign-in.
+    pub device: Device,
+    /// Unix seconds.
+    pub first_seen: u64,
+    pub last_seen: u64,
+}
+
 /// A VPN sign-in the location checks refused, as the VPN users page lists
 /// it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefusedSignIn {
+    /// The refusal's event number, which clearing it names.
+    pub number: u64,
     pub user: String,
     pub from: String,
     /// Unix seconds.
@@ -1237,6 +1908,72 @@ pub struct MailView {
     pub from: String,
 }
 
+/// A user's or group's allowance and last day as the settings page sends
+/// them: the allowance in GB as typed, its period, "day" or "month", and
+/// the last day as YYYY-MM-DD. An empty allowance or day clears it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitForm {
+    pub allowance: String,
+    pub per: String,
+    pub last_day: String,
+}
+
+/// A user's or group's allowance and last day as the settings page shows
+/// them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitView {
+    /// The owner's own allowance and last day, as the form shows them.
+    pub own: LimitForm,
+    /// For a user, every allowance that applies to them.
+    pub applies: Vec<AppliedLimit>,
+    /// For a user, the last day that applies.
+    pub last_day: Option<AppliedLimit>,
+}
+
+/// One allowance or last day that applies to a user, in words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppliedLimit {
+    /// The allowance in words, such as "50 GB a month", or the last day.
+    pub what: String,
+    /// "their own settings" or "the group staff".
+    pub from: String,
+    /// For an allowance, how much of it the user has used.
+    pub usage: Option<AllowanceUse>,
+}
+
+/// How much of one data allowance a user has used in its period.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowanceUse {
+    /// Used against allowed, such as "12.3 of 50 GB".
+    pub used: String,
+    /// The period counted: "today", "this month", "the last 24 hours" or
+    /// "the last 30 days".
+    pub period: String,
+    /// Where the allowance comes from: "their own settings" or "the group
+    /// staff".
+    pub from: String,
+    /// The share used, in whole percent; 100 and more once used up.
+    pub percent: u64,
+    /// "ok" below QUOTA_WARN_PERCENT, "warn" from it, "over" once used up.
+    pub level: String,
+}
+
+/// What the data allowances and last day make of a user now.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageView {
+    /// Every allowance that applies, nearest its limit first.
+    pub allowances: Vec<AllowanceUse>,
+    /// The last day that applies, YYYY-MM-DD.
+    pub last_day: Option<String>,
+    /// Whether that last day has passed.
+    pub expired: bool,
+}
+
 /// What the Sites page shows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1250,7 +1987,7 @@ pub struct SitesView {
     /// Whether the firewall checks where tunnel traffic comes from, without
     /// which the rules open nothing.
     pub checked: bool,
-    /// Whether the firewall is legacy iptables, which carries out only the
+    /// Whether the firewall is legacy iptables, which applies only the
     /// rules between networks.
     pub iptables: bool,
     /// Whether CLIENT_TO_CLIENT lets every tunnel reach every other.
@@ -1380,6 +2117,7 @@ mod tests {
             ("USERNAME", "alex"),
             ("IP_REAL", "203.0.113.9"),
             ("ID", "4242"),
+            ("REMOTE_HOSTNAME", "alex-iphone"),
             ("DEVICE_TYPE", "iPhone14,2"),
             ("DEVICE_PLATFORM", "apple-ios"),
             ("USER_AGENT", "AnyConnect iPhone 4.10"),
@@ -1390,15 +2128,18 @@ mod tests {
                 user: "alex".to_owned(),
                 from: "203.0.113.9".to_owned(),
                 session: Some(4242),
-                devices: vec![
-                    "iPhone14,2 on apple-ios".to_owned(),
-                    "AnyConnect iPhone 4.10".to_owned()
-                ],
+                device: Device {
+                    name: Some("alex-iphone".to_owned()),
+                    kind: Some("iPhone14,2".to_owned()),
+                    platform: Some("apple-ios".to_owned()),
+                    agent: Some("AnyConnect iPhone 4.10".to_owned()),
+                },
             }
         );
         let bare = [
             ("USERNAME", "sam"),
             ("IP_REAL", "198.51.100.7"),
+            ("HOSTNAME", "4f2a9c1d7e3b"),
             ("DEVICE_PLATFORM", "linux-64"),
             ("DEVICE_TYPE", ""),
         ];
@@ -1408,7 +2149,10 @@ mod tests {
                 user: "sam".to_owned(),
                 from: "198.51.100.7".to_owned(),
                 session: None,
-                devices: vec!["linux-64".to_owned()],
+                device: Device {
+                    platform: Some("linux-64".to_owned()),
+                    ..Device::default()
+                },
             }
         );
         assert!(read(&[("IP_REAL", "198.51.100.7")]).is_err());

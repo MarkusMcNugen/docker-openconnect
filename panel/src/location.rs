@@ -1,8 +1,8 @@
 //! Location checks: what a sign-in shows about where it comes from, what an
 //! account has shown before, and the 0 to 100 score that flags a sign-in that
-//! does not fit, or refuses it once the account's habits are learned.
+//! does not fit, or refuses it once the account has enough history.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::net::IpAddr;
@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::files;
 
-/// The version of the learning file this program reads and writes.
+/// The version of the history file this program reads and writes.
 const FORMAT_VERSION: u32 = 1;
 
-/// The file in the panel's data directory that holds an owner's setting.
+/// The file in the panel's data directory that stores an owner's setting.
 pub const STORED_FILE: &str = "location-checks.json";
 
 /// How often the databases are checked for a newer copy, in hours: the
@@ -25,7 +25,7 @@ pub const DEFAULT_REFRESH_HOURS: u64 = 6;
 pub const MIN_REFRESH_HOURS: u64 = 1;
 pub const MAX_REFRESH_HOURS: u64 = 168;
 
-/// How long ocserv's session script waits for the helper's answer to a VPN
+/// How long ocserv's session script waits for the helper's reply to a VPN
 /// sign-in's check, in seconds, before it lets the client in unchecked.
 pub const VPN_CHECK_WAIT_SECONDS: u64 = 5;
 
@@ -35,37 +35,38 @@ pub const MAX_VACATION_DAYS: u64 = 60;
 /// The score at which a sign-in raises an alert.
 pub const ALERT_AT: u32 = 50;
 
-/// The score at which a sign-in is refused, once the account is learned and
-/// not on vacation.
+/// The score at which a sign-in is refused, once the account has enough
+/// history and is not on vacation.
 pub const REFUSE_AT: u32 = 80;
 
 /// What an impossible jump, or a session open far away, scores alone.
 const JUMP_POINTS: u32 = 80;
-/// What a place far from every learned area adds.
+/// What a place far from every recorded area adds.
 const FAR_POINTS: u32 = 40;
 /// What a network or a country the account never used adds, each.
 const NEW_NETWORK_POINTS: u32 = 20;
 const NEW_COUNTRY_POINTS: u32 = 20;
 /// What a sign-in at an hour the account does not use adds.
 const HOUR_POINTS: u32 = 10;
-/// What a device, platform or client version the account never used adds.
-const DEVICE_POINTS: u32 = 10;
+/// What a device the account never used adds; a new version of a known
+/// device's client is the same device.
+const DEVICE_POINTS: u32 = 20;
 
 /// Moves shorter than this, in kilometers, never count as a jump, and
-/// places within it of a learned area are usual.
+/// places within it of a recorded area are usual.
 const FAR_KM: f64 = 500.0;
 /// The speed above which a move between two sign-ins cannot be travel.
 const JUMP_KMH: f64 = 1000.0;
 
-/// Places closer than this, in kilometers, are one learned area.
+/// Places closer than this, in kilometers, are one recorded area.
 const AREA_KM: f64 = 50.0;
-/// How long a learned area stays usual after the account was last seen
+/// How long a recorded area stays usual after the account was last seen
 /// there, in seconds.
 const FORGET_AFTER: u64 = 180 * 86_400;
-/// The most learned areas one account keeps.
+/// The most recorded areas one account keeps.
 const MAX_AREAS: usize = 50;
 
-/// The learning an account needs before a sign-in can be refused: this long
+/// The history an account needs before a sign-in can be refused: this long
 /// since its first sign-in, and this many sign-ins.
 const LEARNING_SECONDS: u64 = 30 * 86_400;
 const LEARNING_SIGN_INS: u32 = 10;
@@ -219,15 +220,169 @@ pub fn check_networks(bytes: Vec<u8>) -> Result<(), String> {
 }
 
 /// What one sign-in shows.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Sighting {
     /// Unix time of the sign-in.
     pub time: u64,
     /// Where its address is, when a database names a place for it.
     pub place: Option<Place>,
-    /// The device's type and platform, and the client's version, as ocserv
-    /// reports them; empty for an admin's browser.
+    /// The device's type and platform, and the client's version, as the
+    /// strings a server of an earlier version records devices by; empty for
+    /// an admin's browser.
     pub devices: Vec<String>,
+    /// What the VPN client reported about its device; none for an admin's
+    /// browser and in a sighting a server of an earlier version forwarded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<Device>,
+}
+
+/// What a VPN client reports about the device it runs on, as ocserv passes
+/// it to the session script. Each value is whatever the client sends.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Device {
+    /// The computer's name, REMOTE_HOSTNAME.
+    pub name: Option<String>,
+    /// The device type, DEVICE_TYPE, as iPhone14,2.
+    pub kind: Option<String>,
+    /// The platform, DEVICE_PLATFORM, as win or apple-ios.
+    pub platform: Option<String>,
+    /// The client and its version, USER_AGENT.
+    pub agent: Option<String>,
+}
+
+impl Device {
+    /// The device ocserv's session script reports, through `text`, which
+    /// gives a variable's value or none when it is unset or empty:
+    /// REMOTE_HOSTNAME, DEVICE_TYPE, DEVICE_PLATFORM and USER_AGENT.
+    pub fn from_script(text: impl Fn(&str) -> Option<String>) -> Device {
+        Device {
+            name: text("REMOTE_HOSTNAME"),
+            kind: text("DEVICE_TYPE"),
+            platform: text("DEVICE_PLATFORM"),
+            agent: text("USER_AGENT"),
+        }
+    }
+
+    /// Whether the client reported nothing about the device.
+    pub fn is_empty(&self) -> bool {
+        self.fingerprint().is_none()
+    }
+
+    /// The client's name: the user agent without its version numbers.
+    pub fn client(&self) -> Option<String> {
+        self.agent
+            .as_deref()
+            .map(without_version)
+            .filter(|client| !client.is_empty())
+    }
+
+    /// The device's fingerprint: its name, type, platform and client,
+    /// lowercased, so a new client version is the same device; none when
+    /// the client reports none of them.
+    pub fn fingerprint(&self) -> Option<String> {
+        let parts = [
+            self.name.clone(),
+            self.kind.clone(),
+            self.platform.clone(),
+            self.client(),
+        ];
+        if parts.iter().all(Option::is_none) {
+            return None;
+        }
+        let lowered: Vec<String> = parts
+            .iter()
+            .map(|part| match part {
+                Some(part) => part.trim().to_lowercase(),
+                None => String::new(),
+            })
+            .collect();
+        Some(lowered.join("|"))
+    }
+
+    /// The platform in words, with the device type after it, as "iOS
+    /// (iPhone14,2)".
+    pub fn platform_words(&self) -> Option<String> {
+        let platform = self.platform.as_deref().map(platform_name);
+        match (platform, self.kind.as_deref()) {
+            (Some(platform), Some(kind)) => Some(format!("{platform} ({kind})")),
+            (Some(platform), None) => Some(platform.to_owned()),
+            (None, Some(kind)) => Some(kind.to_owned()),
+            (None, None) => None,
+        }
+    }
+
+    /// The device in words: its name, platform and client, as "alex-laptop,
+    /// Windows, AnyConnect Windows".
+    pub fn words(&self) -> String {
+        let parts: Vec<String> = [self.name.clone(), self.platform_words(), self.client()]
+            .into_iter()
+            .flatten()
+            .collect();
+        parts.join(", ")
+    }
+
+    /// The strings a server of an earlier version records the device by: the
+    /// type and platform as "iPhone14,2 on apple-ios", or the one reported,
+    /// and the user agent.
+    pub fn legacy(&self) -> Vec<String> {
+        let kind_and_platform = match (&self.kind, &self.platform) {
+            (Some(kind), Some(platform)) => Some(format!("{kind} on {platform}")),
+            (Some(only), None) | (None, Some(only)) => Some(only.clone()),
+            (None, None) => None,
+        };
+        kind_and_platform
+            .into_iter()
+            .chain(self.agent.clone())
+            .collect()
+    }
+}
+
+/// The device of `seen` with its fingerprint; none when the sighting has no
+/// device or the client reported nothing about it.
+fn fingerprinted(seen: &Sighting) -> Option<(&Device, String)> {
+    let device = seen.device.as_ref()?;
+    device
+        .fingerprint()
+        .map(|fingerprint| (device, fingerprint))
+}
+
+/// A user agent without its version numbers: "AnyConnect Windows
+/// 4.10.07073" is "AnyConnect Windows", "Open AnyConnect VPN Agent v9.12" is
+/// "Open AnyConnect VPN Agent".
+fn without_version(agent: &str) -> String {
+    let words: Vec<&str> = agent
+        .split_whitespace()
+        .filter(|word| !is_version(word))
+        .map(|word| match word.split_once('/') {
+            Some((name, version)) if is_version(version) => name,
+            Some(_) | None => word,
+        })
+        .collect();
+    words.join(" ")
+}
+
+/// Whether a word is a version number, as 4.10.07073 or v9.12.
+fn is_version(word: &str) -> bool {
+    let digits = match word.strip_prefix(['v', 'V']) {
+        Some(rest) => rest,
+        None => word,
+    };
+    digits.starts_with(|first: char| first.is_ascii_digit())
+}
+
+/// A platform as AnyConnect clients name it, in words: win is Windows,
+/// apple-ios is iOS; any other as reported.
+fn platform_name(platform: &str) -> &str {
+    match platform {
+        "win" => "Windows",
+        "mac-intel" | "mac-arm" | "mac" => "macOS",
+        "apple-ios" => "iOS",
+        "android" => "Android",
+        "linux" | "linux-64" | "linux-arm" => "Linux",
+        other => other,
+    }
 }
 
 /// A session the account has open now, and where it came from.
@@ -262,20 +417,37 @@ pub struct Visit {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct History {
-    /// Unix time of the first sign-in learned, 0 before any.
+    /// Unix time of the first sign-in recorded, 0 before any.
     pub first_seen: u64,
     pub sign_ins: u32,
     pub areas: Vec<Area>,
-    /// Autonomous system numbers, countries and devices, each with when it
-    /// was last seen.
+    /// Autonomous system numbers and countries, each with when it was last
+    /// seen.
     pub networks: BTreeMap<u32, u64>,
     pub countries: BTreeMap<String, u64>,
+    /// Devices as the strings a server of an earlier version recorded them
+    /// by, with when each was last seen. A fingerprinted sign-in whose
+    /// strings are all among them has its fingerprint recorded without
+    /// points, and they are dropped.
     pub devices: BTreeMap<String, u64>,
+    /// The devices the account signed in from, by fingerprint.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fingerprints: BTreeMap<String, KnownDevice>,
     /// Unix times of the sign-ins of the last 30 days.
     pub times: Vec<u64>,
     pub last: Option<Visit>,
     /// Unix time until which implausible sign-ins alert but are not refused.
     pub vacation_until: Option<u64>,
+}
+
+/// A device an account signed in from: what its client reported at the
+/// latest sign-in, and when it was first and last seen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KnownDevice {
+    pub device: Device,
+    pub first_seen: u64,
+    pub last_seen: u64,
 }
 
 /// One reason a sign-in scored, with what it adds.
@@ -290,7 +462,7 @@ pub enum Reason {
     OpenElsewhere {
         km: u32,
     },
-    /// More than 500 km from every learned area.
+    /// More than 500 km from every recorded area.
     Far {
         km: u32,
     },
@@ -330,7 +502,7 @@ impl Reason {
             Reason::NewNetwork { asn } => format!("a network not used before (AS{asn})"),
             Reason::NewCountry { country } => format!("a country not used before ({country})"),
             Reason::UnusualHour => "an hour of the day not used in the last 30 days".to_owned(),
-            Reason::NewDevice { device } => format!("a device not used before ({device})"),
+            Reason::NewDevice { device } => format!("a device not used before: {device}"),
         }
     }
 }
@@ -354,8 +526,8 @@ pub enum Verdict {
 }
 
 /// What the container's environment says about location checks:
-/// LOCATION_CHECKS and LOCATION_REFRESH_HOURS, each when set. Either wins
-/// over what an owner stored on the panel.
+/// LOCATION_CHECKS and LOCATION_REFRESH_HOURS, each when set. Either
+/// overrides what an owner stored on the panel.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Environment {
     pub on: Option<bool>,
@@ -457,7 +629,7 @@ impl Stored {
     }
 }
 
-/// Whose sign-ins a history learns: a VPN user's or a panel admin's, which
+/// Whose sign-ins a history records: a VPN user's or a panel admin's, which
 /// may share a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -546,7 +718,7 @@ impl Learning {
         self.accounts.entry((kind, name.to_owned())).or_default()
     }
 
-    /// Forgets everything learned about a removed account; whether there
+    /// Forgets everything recorded about a removed account; whether there
     /// was anything.
     pub fn forget_account(&mut self, kind: Kind, name: &str) -> bool {
         self.accounts.remove(&(kind, name.to_owned())).is_some()
@@ -674,14 +846,9 @@ impl History {
             reasons.push(Reason::UnusualHour);
         }
         if self.sign_ins > 0
-            && let Some(device) = seen
-                .devices
-                .iter()
-                .find(|device| !self.devices.contains_key(*device))
+            && let Some(device) = self.new_device(seen)
         {
-            reasons.push(Reason::NewDevice {
-                device: device.clone(),
-            });
+            reasons.push(Reason::NewDevice { device });
         }
         let points = reasons.iter().map(Reason::points).sum::<u32>().min(100);
         Score { points, reasons }
@@ -698,7 +865,7 @@ impl History {
         }
     }
 
-    /// Learns a sign-in the account was let in with.
+    /// Records a sign-in the account was let in with.
     pub fn learn(&mut self, seen: &Sighting) {
         let now = seen.time;
         if self.first_seen == 0 {
@@ -719,11 +886,76 @@ impl History {
                 time: now,
             });
         }
-        for device in &seen.devices {
-            self.devices.insert(device.clone(), now);
+        match fingerprinted(seen) {
+            Some((device, fingerprint)) => self.learn_device(device, fingerprint, now),
+            None => {
+                for device in &seen.devices {
+                    self.devices.insert(device.clone(), now);
+                }
+            }
         }
         self.times.push(now);
         self.forget(now);
+    }
+
+    /// The device of `seen` in words when the account never used it: by its
+    /// fingerprint, or, in a sighting without one, the first string a
+    /// server of an earlier version reported that the account never showed.
+    fn new_device(&self, seen: &Sighting) -> Option<String> {
+        match fingerprinted(seen) {
+            Some((device, fingerprint)) => (!self.fingerprints.contains_key(&fingerprint)
+                && !self.carries_over(device))
+            .then(|| device.words()),
+            None => seen
+                .devices
+                .iter()
+                .find(|device| !self.devices.contains_key(*device))
+                .cloned(),
+        }
+    }
+
+    /// Whether every string a server of an earlier version records `device`
+    /// by is among the account's, a new client version aside.
+    fn carries_over(&self, device: &Device) -> bool {
+        let legacy = device.legacy();
+        let known: BTreeSet<String> = self
+            .devices
+            .keys()
+            .map(|key| without_version(key))
+            .collect();
+        !legacy.is_empty()
+            && legacy
+                .iter()
+                .all(|string| known.contains(&without_version(string)))
+    }
+
+    /// Records `device` by its fingerprint and drops the strings a server of
+    /// an earlier version used for it, so the device has one record, by its
+    /// fingerprint.
+    fn learn_device(&mut self, device: &Device, fingerprint: String, now: u64) {
+        let legacy: BTreeSet<String> = device
+            .legacy()
+            .iter()
+            .map(|string| without_version(string))
+            .collect();
+        self.devices
+            .retain(|key, _seen| !legacy.contains(&without_version(key)));
+        let known = self
+            .fingerprints
+            .entry(fingerprint)
+            .or_insert_with(|| KnownDevice {
+                device: device.clone(),
+                first_seen: now,
+                last_seen: now,
+            });
+        known.device = device.clone();
+        known.last_seen = now;
+    }
+
+    /// Forgets the device `fingerprint`, so the next sign-in from it counts
+    /// as a device not used before; what was known of it.
+    pub fn forget_device(&mut self, fingerprint: &str) -> Option<KnownDevice> {
+        self.fingerprints.remove(fingerprint)
     }
 
     /// Makes `place` usual for the account, as an admin's Allow this place
@@ -744,14 +976,14 @@ impl History {
         });
     }
 
-    /// Whether `place` lies in one of the account's learned areas.
+    /// Whether `place` lies in one of the account's recorded areas.
     pub fn knows(&self, place: &Place) -> bool {
         self.areas
             .iter()
             .any(|area| km_between(area.lat, area.lon, place.lat, place.lon) <= AREA_KM)
     }
 
-    /// Adds `place` to the account's learned areas, or counts it in the area
+    /// Adds `place` to the account's recorded areas, or counts it in the area
     /// it falls in.
     pub fn learn_place(&mut self, place: &Place, now: u64) {
         let nearest = self
@@ -836,11 +1068,42 @@ mod tests {
         }
     }
 
+    /// The device the tests' account signs in from.
+    fn laptop() -> Device {
+        Device {
+            name: Some("alex-laptop".to_owned()),
+            kind: None,
+            platform: Some("win".to_owned()),
+            agent: Some("AnyConnect Windows 4.10.07073".to_owned()),
+        }
+    }
+
+    /// A phone the account has not used.
+    fn phone() -> Device {
+        Device {
+            name: Some("alex-phone".to_owned()),
+            kind: Some("SM-S918B".to_owned()),
+            platform: Some("android".to_owned()),
+            agent: Some("AnyConnect Android 4.10.05085".to_owned()),
+        }
+    }
+
     fn at(place: Place, time: u64) -> Sighting {
         Sighting {
             time,
             place: Some(place),
-            devices: vec!["windows desktop".to_owned()],
+            devices: laptop().legacy(),
+            device: Some(laptop()),
+        }
+    }
+
+    /// A sighting from `device`, at 09:00 UTC on the account's 41st day in
+    /// Denver.
+    fn with_device(device: Device) -> Sighting {
+        Sighting {
+            devices: device.legacy(),
+            device: Some(device),
+            ..at(denver(), START + 40 * DAY + 9 * HOUR)
         }
     }
 
@@ -922,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn an_impossible_jump_is_refused_once_learned_and_only_flagged_before() {
+    fn an_impossible_jump_is_refused_with_enough_history_and_only_flagged_before() {
         let history = learned_in_denver(40);
         let now = START + 39 * DAY + 10 * HOUR;
         let score = history.score(&at(moscow(), now), &[]);
@@ -993,7 +1256,7 @@ mod tests {
             },
             START + 40 * DAY + 21 * HOUR,
         );
-        seen.devices = vec!["android phone".to_owned()];
+        seen.device = Some(phone());
         let score = history.score(&seen, &[]);
         assert_eq!(
             score.reasons,
@@ -1001,7 +1264,7 @@ mod tests {
                 Reason::NewNetwork { asn: 64_500 },
                 Reason::UnusualHour,
                 Reason::NewDevice {
-                    device: "android phone".to_owned()
+                    device: "alex-phone, Android (SM-S918B), AnyConnect Android".to_owned()
                 }
             ]
         );
@@ -1009,15 +1272,122 @@ mod tests {
             score.points,
             NEW_NETWORK_POINTS + HOUR_POINTS + DEVICE_POINTS
         );
-        assert_eq!(history.verdict(&score, seen.time), Verdict::Allow);
+        assert_eq!(history.verdict(&score, seen.time), Verdict::Flag);
+        assert_eq!(
+            score.reasons[2].words(),
+            "a device not used before: alex-phone, Android (SM-S918B), AnyConnect Android"
+        );
     }
 
     #[test]
     fn the_score_stops_at_100() {
         let history = learned_in_denver(40);
         let mut seen = at(moscow(), START + 39 * DAY + 21 * HOUR);
-        seen.devices = vec!["android phone".to_owned()];
+        seen.device = Some(phone());
         assert_eq!(history.score(&seen, &[]).points, 100);
+    }
+
+    #[test]
+    fn a_new_client_version_is_the_same_device() {
+        let history = learned_in_denver(40);
+        let upgraded = Device {
+            agent: Some("AnyConnect Windows 4.10.08029".to_owned()),
+            ..laptop()
+        };
+        assert_eq!(upgraded.fingerprint(), laptop().fingerprint());
+        let score = history.score(&with_device(upgraded), &[]);
+        assert!(score.reasons.is_empty(), "{:?}", score.reasons);
+        let renamed = Device {
+            name: Some("alex-desktop".to_owned()),
+            ..laptop()
+        };
+        assert_eq!(
+            history.score(&with_device(renamed), &[]).reasons,
+            [Reason::NewDevice {
+                device: "alex-desktop, Windows, AnyConnect Windows".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_device_recorded_by_its_earlier_strings_carries_over_once() {
+        let mut history = learned_in_denver(40);
+        history.fingerprints.clear();
+        history.devices = ["win", "AnyConnect Windows 4.10.06079"]
+            .into_iter()
+            .map(|string| (string.to_owned(), START))
+            .collect();
+        let seen = with_device(laptop());
+        assert!(history.score(&seen, &[]).reasons.is_empty());
+        history.learn(&seen);
+        assert!(history.devices.is_empty(), "{:?}", history.devices);
+        assert_eq!(history.fingerprints.len(), 1);
+        let second = Device {
+            name: Some("alex-desktop".to_owned()),
+            ..laptop()
+        };
+        assert!(matches!(
+            &history.score(&with_device(second), &[]).reasons[..],
+            [Reason::NewDevice { .. }]
+        ));
+    }
+
+    #[test]
+    fn a_sighting_without_a_device_is_scored_by_its_strings() {
+        let history = learned_in_denver(40);
+        let seen = Sighting {
+            devices: vec!["android phone".to_owned()],
+            device: None,
+            ..with_device(laptop())
+        };
+        assert_eq!(
+            history.score(&seen, &[]).reasons,
+            [Reason::NewDevice {
+                device: "android phone".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_forgotten_device_counts_as_new_again() {
+        let mut history = learned_in_denver(40);
+        let Some(fingerprint) = laptop().fingerprint() else {
+            panic!("the laptop has no fingerprint");
+        };
+        let known = history.forget_device(&fingerprint);
+        assert!(
+            matches!(&known, Some(KnownDevice { first_seen, last_seen, .. })
+                if *first_seen == START + 9 * HOUR && *last_seen == START + 39 * DAY + 9 * HOUR),
+            "{known:?}"
+        );
+        assert!(matches!(
+            &history.score(&with_device(laptop()), &[]).reasons[..],
+            [Reason::NewDevice { .. }]
+        ));
+        assert_eq!(history.forget_device(&fingerprint), None);
+    }
+
+    #[test]
+    fn a_device_is_named_by_what_its_client_reports() {
+        assert_eq!(laptop().words(), "alex-laptop, Windows, AnyConnect Windows");
+        let openconnect = Device {
+            name: None,
+            kind: None,
+            platform: Some("linux-64".to_owned()),
+            agent: Some("Open AnyConnect VPN Agent v9.12-unknown".to_owned()),
+        };
+        assert_eq!(openconnect.words(), "Linux, Open AnyConnect VPN Agent");
+        assert_eq!(
+            openconnect.fingerprint().as_deref(),
+            Some("||linux-64|open anyconnect vpn agent")
+        );
+        assert_eq!(without_version("Mozilla/5.0 (X11)"), "Mozilla (X11)");
+        assert_eq!(Device::default().fingerprint(), None);
+        assert!(Device::default().legacy().is_empty());
+        assert_eq!(
+            phone().legacy(),
+            ["SM-S918B on android", "AnyConnect Android 4.10.05085"]
+        );
     }
 
     #[test]
@@ -1070,7 +1440,7 @@ mod tests {
     }
 
     #[test]
-    fn the_environment_is_checked_and_wins_value_by_value() {
+    fn the_environment_is_checked_and_overrides_value_by_value() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
             move |name: &str| {
                 pairs
@@ -1145,6 +1515,10 @@ mod tests {
         learning.save().unwrap();
         let mut reloaded = Learning::open(&path).unwrap();
         assert_eq!(reloaded.history(Kind::Vpn, "alex").unwrap().sign_ins, 1);
+        assert_eq!(
+            reloaded.history(Kind::Vpn, "alex").unwrap().fingerprints,
+            learning.history(Kind::Vpn, "alex").unwrap().fingerprints
+        );
         let admin = reloaded.history(Kind::Admin, "alex").unwrap();
         assert_eq!(
             (admin.sign_ins, admin.vacation_until),
@@ -1154,6 +1528,27 @@ mod tests {
         assert!(!reloaded.forget_account(Kind::Vpn, "alex"));
         fs::write(&path, br#"{"version":2,"accounts":[]}"#).unwrap();
         assert!(Learning::open(&path).is_err());
+    }
+
+    #[test]
+    fn an_earlier_versions_history_file_loads_and_carries_its_devices_over() {
+        let dir = crate::testdir::TestDir::new();
+        let path = dir.path().join("locations.json");
+        let earlier = r#"{"version":1,"accounts":[{"kind":"vpn","name":"alex","history":{
+            "first_seen":1700000000,"sign_ins":12,"areas":[],"networks":{},"countries":{},
+            "devices":{"win":1700000000,"AnyConnect Windows 4.10.07073":1700000000},
+            "times":[],"last":null,"vacation_until":null}}]}"#;
+        fs::write(&path, earlier).unwrap();
+        let learning = Learning::open(&path).unwrap();
+        let history = learning.history(Kind::Vpn, "alex").unwrap();
+        assert!(history.fingerprints.is_empty());
+        let reasons = history.score(&with_device(laptop()), &[]).reasons;
+        assert!(
+            !reasons
+                .iter()
+                .any(|reason| matches!(reason, Reason::NewDevice { .. })),
+            "{reasons:?}"
+        );
     }
 
     #[test]

@@ -91,7 +91,7 @@ fn days_from_civil(year: u64, month: u64, day: u64) -> u64 {
 
 /// Converts days since the Unix epoch to a proleptic Gregorian (year,
 /// month, day), by Howard Hinnant's civil_from_days algorithm.
-fn civil_from_days(days: u64) -> (u64, u64, u64) {
+pub fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let shifted = days + 719_468;
     let era = shifted / 146_097;
     let day_of_era = shifted - era * 146_097;

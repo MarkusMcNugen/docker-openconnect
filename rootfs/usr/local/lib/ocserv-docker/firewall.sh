@@ -131,7 +131,30 @@ read_portal_exposure() {
     done <<<"$output"
 }
 
-# The networks the admin panel's firewall blocklist holds, which every port
+# The plain metrics port and the networks METRICS_NETWORKS admits to it. All
+# three stay empty while METRICS_PORT is unset, and then no rule names the
+# port.
+METRICS_FW_PORT=""
+METRICS_FW_V4=()
+METRICS_FW_V6=()
+
+# Sets METRICS_FW_PORT, METRICS_FW_V4 and METRICS_FW_V6.
+read_metrics_exposure() {
+    local output network
+    [[ $PANEL_ENABLED == true ]] || return 0
+    METRICS_FW_PORT=$(ocpanel metrics-port) || die "the plain metrics port's settings are invalid"
+    [[ -n $METRICS_FW_PORT ]] || return 0
+    output=$(ocpanel metrics-networks) || die "the plain metrics port's settings are invalid"
+    while IFS= read -r network; do
+        case $network in
+            "") ;;
+            *:*) METRICS_FW_V6+=("$network") ;;
+            *) METRICS_FW_V4+=("$network") ;;
+        esac
+    done <<<"$output"
+}
+
+# The networks on the admin panel's firewall blocklist, which every port
 # drops. Both stay empty while the panel is off.
 BLOCKED_V4=()
 BLOCKED_V6=()
@@ -169,6 +192,20 @@ nft_portal_rules() {
         printf '        tcp dport %s ip6 saddr %s accept\n' "$PORTAL_FW_PORT" "$network"
     done
     printf '        tcp dport %s drop\n' "$PORTAL_FW_PORT"
+}
+
+# Prints the input rules for the plain metrics port: each listed network is
+# accepted and every other address dropped.
+nft_metrics_rules() {
+    local network
+    [[ -n $METRICS_FW_PORT ]] || return 0
+    for network in "${METRICS_FW_V4[@]}"; do
+        printf '        tcp dport %s ip saddr %s accept\n' "$METRICS_FW_PORT" "$network"
+    done
+    for network in "${METRICS_FW_V6[@]}"; do
+        printf '        tcp dport %s ip6 saddr %s accept\n' "$METRICS_FW_PORT" "$network"
+    done
+    printf '        tcp dport %s drop\n' "$METRICS_FW_PORT"
 }
 
 # Prints the input rules for the panel's port: each admitted network is
@@ -230,6 +267,7 @@ $(nft_set_elements "${BLOCKED_V6[@]}")
         ip6 saddr @blocked6 drop
 $(nft_panel_rules)
 $(nft_portal_rules)
+$(nft_metrics_rules)
         iifname "vpns*" ct state established,related accept
         iifname "vpns*" meta l4proto { icmp, ipv6-icmp } accept
         iifname "vpns*" drop
@@ -252,7 +290,7 @@ EOF
 
 # Prints the NAT table for one family ("ip" or "ip6"), or only its removal
 # when NAT is off or the family has no tunnel network. Its site_egress set,
-# which ocpanel site-sync fills, holds the published networks the admin
+# which ocpanel site-sync fills, has the published networks the admin
 # panel lets out.
 nft_nat_ruleset() {
     local family=$1 net type=ipv4_addr
@@ -291,7 +329,7 @@ ipt_new_chain() {
 }
 
 # Drops each packet from a tunnel whose source address is not routed back
-# through that tunnel. Returns non-zero when the kernel lacks the rpfilter
+# through that tunnel. Returns non-zero when the kernel has no rpfilter
 # match.
 ipt_source_check() {
     local cmd=$1
@@ -337,6 +375,20 @@ ipt_portal_rules() {
     "$cmd" -w -A VPN_INPUT -p tcp --dport "$PORTAL_FW_PORT" -j DROP
 }
 
+# Appends the input rules for the plain metrics port to VPN_INPUT: each
+# network of cmd's family, IPv6 for ip6tables, is accepted and every other
+# address dropped.
+ipt_metrics_rules() {
+    local cmd=$1 network
+    local -a networks=("${METRICS_FW_V4[@]}")
+    [[ -n $METRICS_FW_PORT ]] || return 0
+    [[ $cmd == ip6tables* ]] && networks=("${METRICS_FW_V6[@]}")
+    for network in "${networks[@]}"; do
+        "$cmd" -w -A VPN_INPUT -p tcp --dport "$METRICS_FW_PORT" -s "$network" -j ACCEPT || return 1
+    done
+    "$cmd" -w -A VPN_INPUT -p tcp --dport "$METRICS_FW_PORT" -j DROP
+}
+
 # Fills VPN_BLOCK with a drop rule for each blocked network of cmd's family,
 # IPv6 for ip6tables, after a rule that leaves loopback alone.
 ipt_block_rules() {
@@ -362,11 +414,12 @@ ipt_family_rules() {
     ipt_block_rules "$cmd" || return 1
     ipt_panel_rules "$cmd" "$@" || return 1
     ipt_portal_rules "$cmd" || return 1
+    ipt_metrics_rules "$cmd" || return 1
     "$cmd" -w -A VPN_INPUT -i vpns+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || return 1
     "$cmd" -w -A VPN_INPUT -i vpns+ -p "$icmp" -j ACCEPT || return 1
     "$cmd" -w -A VPN_INPUT -i vpns+ -j DROP || return 1
 
-    # VPN_SITES holds the admin panel's site-to-site rules between networks
+    # VPN_SITES has the admin panel's site-to-site rules between networks
     # and VPN_SITES_CLOSED drops the published networks kept inside the VPN;
     # ocpanel site-sync fills both.
     ipt_chain "$cmd" filter FORWARD VPN_FORWARD || return 1
@@ -423,7 +476,7 @@ apply_iptables() {
 # which inherit them, for as long as the container runs.
 load_site_rules() {
     local output
-    export PANEL_FIREWALL=$FW_BACKEND PANEL_SOURCE_CHECK=$SOURCE_CHECK
+    export PANEL_FIREWALL=$FW_BACKEND PANEL_SOURCE_CHECK=$SOURCE_CHECK PASSWD_FILE
     if ! output=$(ocpanel site-sync 2>&1); then
         printf '%s\n' "$output" >&2
         die "could not load the firewall's site-to-site rules"
@@ -464,6 +517,7 @@ load_country_rules() {
 apply_firewall() {
     read_panel_exposure
     read_portal_exposure
+    read_metrics_exposure
     read_blocklist
     SOURCE_CHECK=true
     if [[ $FW_BACKEND == nftables ]]; then

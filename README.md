@@ -14,7 +14,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/MarkusMcNugen/docker-openconnect/main/wiki/static/images/readme/dashboard-dark.png">
-  <img src="https://raw.githubusercontent.com/MarkusMcNugen/docker-openconnect/main/wiki/static/images/readme/dashboard.png" alt="The admin panel's dashboard: the VPN server's state, the connected sessions and the traffic over the last day, with every page in the sidebar" width="900">
+  <img src="https://raw.githubusercontent.com/MarkusMcNugen/docker-openconnect/main/wiki/static/images/readme/dashboard.png" alt="The admin panel's dashboard: the VPN server's state, the connected sessions and the traffic over the last day, beside the menu of pages" width="900">
 </picture>
 
 [ocserv](https://ocserv.openconnect-vpn.net/) is the OpenConnect VPN server: an SSL VPN that OpenConnect clients and Cisco Secure Client (AnyConnect) connect to over TLS, with a UDP channel for speed. This image compiles the newest ocserv release after checking its signature, runs it without `--privileged`, and closes the paths a VPN can leak through, IPv6 and DNS included. Every setting is an environment variable.
@@ -62,6 +62,7 @@
 - A private CA and server certificate created on first start and renewed with the same key, or [your own certificate](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/use-your-own-certificate/), reloaded when it changes.
 - [PROXY protocol](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/run-behind-a-reverse-proxy/) for running behind Traefik or HAProxy on a shared port 443.
 - [Several servers behind one load balancer](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/run-several-servers-behind-a-load-balancer/), each draining its sessions when it stops.
+- [Failover to a second server](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/set-up-failover/) that keeps the users, codes, certificates and panel settings in step and takes the VPN's address within seconds, with a small witness that makes it the primary.
 - Images for `linux/amd64`, `linux/arm64` and `linux/arm/v7`, each with an SBOM and build provenance.
 - [Upgrades in place](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/upgrade-from-1x/) from the 1.x image, keeping users, certificates and hand-edited settings.
 - An optional [web admin panel](https://markusmcnugen.github.io/docker-openconnect/docs/reference/environment-variables/#admin-panel), off by default: sessions, VPN users with a printable onboarding kit, groups, bans, live events and an audit log, behind passkeys or authenticator codes.
@@ -141,12 +142,12 @@ The settings people change most:
 <details>
 <summary><b>Every variable</b></summary>
 
-Listening: `LISTEN_PORT`, `UDP_PORT`, `DTLS`, `LISTEN_HOST`, `PROXY_PROTOCOL`.
-Tunnel: `TUNNEL_MODE`, `TUNNEL_ROUTES`, `NO_ROUTES`, `VPN_NETWORK`, `IPV6`, `VPN_IPV6_NETWORK`, `DNS_SERVERS`, `SPLIT_DNS_DOMAINS`, `DEFAULT_DOMAIN`, `TUNNEL_ALL_DNS`.
+Listening: `LISTEN_PORT`, `UDP_PORT`, `DTLS`, `LISTEN_HOST`, `PROXY_PROTOCOL`, `DYNAMIC_DNS`.
+Tunnel: `TUNNEL_MODE`, `TUNNEL_ROUTES`, `NO_ROUTES`, `VPN_NETWORK`, `IPV6`, `VPN_IPV6_NETWORK`, `DNS_SERVERS`, `SPLIT_DNS_DOMAINS`, `DEFAULT_DOMAIN`, `TUNNEL_ALL_DNS`, `PROXY_PAC_URL`.
 Firewall: `FIREWALL_BACKEND`, `NAT`, `CLIENT_TO_CLIENT`, `RESTRICT_TO_ROUTES`.
 Security: `CISCO_COMPAT`, `TLS_PRIORITIES`, `CAMOUFLAGE_SECRET`, `CAMOUFLAGE_REALM`, `SECURITY_HEADERS`, `BANNER`, `PRE_LOGIN_BANNER`.
 Limits and timers: `MAX_CLIENTS`, `MAX_SAME_CLIENTS`, `IDLE_TIMEOUT`, `MOBILE_IDLE_TIMEOUT`, `SESSION_TIMEOUT`, `RX_DATA_PER_SEC`, `TX_DATA_PER_SEC`, `AUTH_TIMEOUT`, `COOKIE_TIMEOUT`, `MAX_BAN_SCORE`, `BAN_TIME`, `BAN_RESET_TIME`, `BAN_POINTS_WRONG_PASSWORD`, `RATE_LIMIT_MS`, `KEEPALIVE`, `DPD`, `MOBILE_DPD`, `SWITCH_TO_TCP_TIMEOUT`, `MTU`, `SERVER_DRAIN_MS`, `LOG_LEVEL`.
-Users: `PASSWD_FILE`, `OTP_FILE`, `AUTH_MODE`.
+Users: `PASSWD_FILE`, `OTP_FILE`, `AUTH_MODE`, `SIGN_IN_GROUPS`, `GROUP_BY_URL`.
 Certificates: `SERVER_CERT`, `SERVER_KEY`, `CERT_KEY_TYPE`, `SRV_CN`, `SRV_SAN`, `SRV_ORG`, `SRV_DAYS`, `CA_CN`, `CA_ORG`, `CA_DAYS`.
 Files: `POWER_USER`, `EXTRA_CONFIG`, `PUID`, `PGID`, `CONFIG_DIR`, `RUNTIME_DIR`.
 

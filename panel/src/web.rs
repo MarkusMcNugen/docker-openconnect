@@ -3,7 +3,7 @@
 //! the launch message to its standard input. It refuses to run as root,
 //! cannot gain privileges, and ends when the helper does. It reads the launch
 //! message, checks the helper with a ping, and serves HTTPS on the panel's
-//! port.
+//! port, and plain HTTP on the metrics port when METRICS_PORT names one.
 
 use std::io::Write;
 use std::path::Path;
@@ -59,6 +59,7 @@ fn serve(socket: &Path) -> Result<(), String> {
     let assets = Arc::new(Assets::new());
     let app = App {
         helper: helper.clone(),
+        bulk: client::over_socket(socket.to_owned()),
         host: launch.host.clone(),
         other_hosts: Vec::new(),
         site: "panel",
@@ -67,6 +68,31 @@ fn serve(socket: &Path) -> Result<(), String> {
         ocserv_version: launch.ocserv_version.clone(),
         instance: launch.instance.clone(),
         min_password_length: launch.min_password_length,
+        portal_passkeys: false,
+    };
+    let metrics = match &launch.metrics {
+        None => None,
+        Some(metrics) => Some(Metrics {
+            port: metrics.port,
+            allowed: metrics
+                .allowed
+                .iter()
+                .map(|text| Network::parse(text))
+                .collect::<Result<Vec<_>, _>>()?,
+            app: App {
+                helper: helper.clone(),
+                bulk: helper.clone(),
+                host: launch.host.clone(),
+                other_hosts: Vec::new(),
+                site: "metrics port",
+                scheme: "http",
+                assets: Arc::clone(&assets),
+                ocserv_version: launch.ocserv_version.clone(),
+                instance: launch.instance.clone(),
+                min_password_length: launch.min_password_length,
+                portal_passkeys: false,
+            },
+        }),
     };
     let portal = match &launch.portal {
         None => None,
@@ -76,6 +102,7 @@ fn serve(socket: &Path) -> Result<(), String> {
             allowed: portal_networks(&portal.allowed)?,
             app: App {
                 helper: helper.clone(),
+                bulk: helper.clone(),
                 host: portal.host.clone(),
                 other_hosts: vec![launch.host.clone()],
                 site: "portal",
@@ -84,6 +111,7 @@ fn serve(socket: &Path) -> Result<(), String> {
                 ocserv_version: launch.ocserv_version.clone(),
                 instance: launch.instance.clone(),
                 min_password_length: launch.min_password_length,
+                portal_passkeys: portal.passkeys,
             },
         }),
     };
@@ -98,12 +126,17 @@ fn serve(socket: &Path) -> Result<(), String> {
                 "panel: web process running as uid {}, connected to helper {version}",
                 getuid()
             ))?,
-            other => return Err(format!("the helper answered a ping with {other:?}")),
+            other => return Err(format!("the helper replied to a ping with {other:?}")),
         }
         let listener = server::bind(port).await?;
         say(&format!("panel: serving https on port {port}"))?;
         let mut servers = JoinSet::new();
-        servers.spawn(server::serve(listener, tls, allowed, app::router(app)));
+        servers.spawn(server::serve(
+            listener,
+            Some(tls),
+            allowed,
+            app::router(app),
+        ));
         if let Some(portal) = portal {
             let listener = server::bind(portal.port).await?;
             say(&format!(
@@ -112,9 +145,22 @@ fn serve(socket: &Path) -> Result<(), String> {
             ))?;
             servers.spawn(server::serve(
                 listener,
-                portal.tls,
+                Some(portal.tls),
                 portal.allowed,
                 app::portal_router(portal.app),
+            ));
+        }
+        if let Some(metrics) = metrics {
+            let listener = server::bind(metrics.port).await?;
+            say(&format!(
+                "panel: serving the metrics in plain http on port {}",
+                metrics.port
+            ))?;
+            servers.spawn(server::serve(
+                listener,
+                None,
+                metrics.allowed,
+                app::metrics_router(metrics.app),
             ));
         }
         match servers.join_next().await {
@@ -123,6 +169,13 @@ fn serve(socket: &Path) -> Result<(), String> {
             None => Err("no server was started".to_owned()),
         }
     })
+}
+
+/// The plain metrics port's listener and the networks it admits.
+struct Metrics {
+    port: u16,
+    allowed: Vec<Network>,
+    app: App,
 }
 
 /// The VPN user portal's listener and pages.

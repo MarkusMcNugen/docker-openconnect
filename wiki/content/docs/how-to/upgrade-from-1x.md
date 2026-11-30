@@ -32,5 +32,5 @@ A hand-edited 1.x configuration keeps its 1.x settings, including the older TLS 
 - `--privileged` is no longer needed. Replace it with the flags in [Container Requirements](../../reference/container-requirements/).
 - The variables of 1.x work as before: `LISTEN_PORT`, `DNS_SERVERS`, `TUNNEL_MODE`, `TUNNEL_ROUTES`, `SPLIT_DNS_DOMAINS`, `POWER_USER` and the `CA_*` and `SRV_*` certificate variables. `POWER_USER` accepts `yes` and `no` as well as `true` and `false`.
 - The default DNS servers are Quad9 and Cloudflare (`9.9.9.9`, `1.1.1.1`); set `DNS_SERVERS` to keep others.
-- A user can hold 4 sessions at once by default; set `MAX_SAME_CLIENTS` for more.
+- A user can have 4 sessions at once by default; set `MAX_SAME_CLIENTS` for more.
 - VPN clients can no longer reach each other by default; set `CLIENT_TO_CLIENT=true` to allow it.

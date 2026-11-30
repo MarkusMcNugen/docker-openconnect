@@ -8,8 +8,8 @@
 <section class="card" aria-labelledby="key-title">
 <div class="card-h"><h2 class="card-t" id="key-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ icons.phone }}"></path></svg>Authenticator app</h2></div>
 <div class="card-b stack">
-<p class="empty">The VPN asks for a six-digit code from an authenticator app after your password, and you have no authenticator key yet. Set one up before you connect.</p>
-<form method="post" action="/key"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn btn-primary" type="submit">Set up the authenticator app</button></form>
+<p class="empty">The VPN asks for a code from an authenticator app after your password. Set up your key before you connect.</p>
+<form method="post" action="/key"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn btn-primary btn-icon" type="submit" aria-label="Set up the authenticator app" data-tip="Set up the authenticator app"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::QR_CODE }}"></path></svg></button></form>
 </div>
 </section>
 {% endif %}
@@ -20,10 +20,20 @@
 {% if let Some(url) = setup.secret_url %}<dt>Address with its secret</dt><dd class="mono wrap-any">{{ url }}</dd>
 {% endif %}<dt>Server key pin</dt><dd class="mono wrap-any">{{ pin }}</dd>
 <dt>User name</dt><dd class="mono">{{ bar.user }}</dd>
-<dt>Password</dt><dd>Your VPN password, the one you signed in here with</dd>
+<dt>Password</dt><dd>The password you signed in here with</dd>
 {% if codes %}<dt>Code</dt><dd>Six digits from your authenticator app, after the password</dd>
 {% endif %}<dt>{{ groups_label }}</dt><dd>{{ groups }}</dd>
 </dl></div>
 </section>
+{% if let Some(usage) = usage %}
+<section class="card" aria-labelledby="usage-title">
+<div class="card-h"><h2 class="card-t" id="usage-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CHART_PIE_SLICE }}"></path></svg>Your data allowance</h2></div>
+<div class="card-b stack"><dl class="kv">
+{% for allowance in usage.allowances %}<dt>{{ allowance.period|capitalize }}</dt><dd><div class="quota"><span>{{ allowance.used }}</span><span class="quota-bar"><svg class="quota-meter quota-{{ allowance.level }}" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect class="quota-track" width="100" height="6" rx="3"></rect><rect class="quota-fill" width="{{ allowance.percent.min(100) }}" height="6" rx="3"></rect></svg><span class="quota-p">{{ allowance.percent }}%</span></span></div></dd>
+{% endfor %}{% if let Some(day) = usage.last_day %}<dt>Last day</dt><dd>{{ day }}{% if usage.expired %}, which has passed{% endif %}</dd>
+{% endif %}</dl>
+{% if usage.expired %}<p class="hint">Your last day has passed. The VPN now refuses your sign-ins. Ask your administrator to change it.</p>{% else if used_up %}<p class="hint">You have used up a data allowance. The VPN refuses your sign-ins until it starts over.</p>{% endif %}</div>
+</section>
+{% endif %}
 {% include "client_setup.html" %}
 {% endblock %}

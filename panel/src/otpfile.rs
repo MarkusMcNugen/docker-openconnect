@@ -67,7 +67,22 @@ fn fixed_fields(line: &str) -> Vec<&str> {
     line.split_whitespace().take(4).collect()
 }
 
-/// Whether the file holds the change: `name` has exactly `line`, give or
+/// The file with only the fields liboath never rewrites, one user per line
+/// in the file's order: what two servers must agree on, whatever codes each
+/// has seen used.
+pub fn fixed_view(text: &str) -> String {
+    let mut view = String::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        view.push_str(&fixed_fields(line).join(" "));
+        view.push('\n');
+    }
+    view
+}
+
+/// Whether the file has the change: `name` has exactly `line`, give or
 /// take the counter and last code liboath appends, or has no line.
 fn holds(path: &Path, name: &str, line: Option<&str>) -> Result<bool, String> {
     let text = read(path)?;
@@ -429,6 +444,14 @@ fn rewrite_locked(path: &Path, name: &str, line: Option<&str>) -> Result<bool, S
     if !new_text.is_empty() {
         new_text.push('\n');
     }
+    replace_locked(path, &original, &new_text)?;
+    Ok(had)
+}
+
+/// Replaces the file at `path`, whose metadata before the change is
+/// `original`, with `text`, as liboath does under its lock: written to
+/// `<file>.new`, synced, given the file's owner and renamed over it.
+fn replace_locked(path: &Path, original: &Metadata, text: &str) -> Result<(), String> {
     let new_path = with_suffix(path, ".new");
     let mut file = match create_new(&new_path) {
         Ok(file) => file,
@@ -443,13 +466,12 @@ fn rewrite_locked(path: &Path, name: &str, line: Option<&str>) -> Result<bool, S
         }
         Err(error) => return Err(format!("{}: {error}", new_path.display())),
     };
-    file.write_all(new_text.as_bytes())
+    file.write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
         .map_err(|error| format!("{}: {error}", new_path.display()))?;
-    keep_owner(&file, &original)?;
+    keep_owner(&file, original)?;
     drop(file);
-    fs::rename(&new_path, path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(had)
+    fs::rename(&new_path, path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// What checking a code against the one-time password file found.
@@ -680,6 +702,121 @@ pub fn check_code(path: &Path, name: &str, code: &str, now: u64) -> Result<CodeC
     ))
 }
 
+/// Whether `line` is a user's line rather than a comment or blank.
+fn is_token_line(line: &str) -> bool {
+    let line = line.trim();
+    !line.is_empty() && !line.starts_with('#')
+}
+
+/// The step of the last code `token` records, when that code falls within
+/// ocserv's window around `now`: the codes a replay could still use.
+fn recent_step(token: &Token<'_>, now: u64) -> Result<Option<u64>, String> {
+    match token.last {
+        None => Ok(None),
+        Some(last) => token.step_of(last, now),
+    }
+}
+
+/// `authority`, liboath's users file as one server has it, with a user's
+/// line replaced by `other`'s line for the same user, type, PIN and secret
+/// when that one records a code from a later step within ocserv's window
+/// around `now`. liboath refuses the last code a line records and every
+/// code from its step or an earlier one, so a code taken on either server
+/// stays used on both. The users, their secrets and their order are
+/// `authority`'s.
+pub fn merged(authority: &str, other: &str, now: u64) -> Result<String, String> {
+    let mut theirs = Vec::new();
+    for line in other.lines().filter(|line| is_token_line(line)) {
+        theirs.push((line, Token::parse(line)?));
+    }
+    let mut lines = Vec::new();
+    for line in authority.lines() {
+        let mut kept = line;
+        if is_token_line(line) {
+            let ours = Token::parse(line)?;
+            if let Some((their_line, token)) =
+                theirs.iter().find(|(_, token)| token.user == ours.user)
+                && fixed_fields(their_line) == fixed_fields(line)
+                && recent_step(token, now)? > recent_step(&ours, now)?
+            {
+                kept = their_line;
+            }
+        }
+        lines.push(kept);
+    }
+    let mut text = lines.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+/// Rewrites the file at `path` with what `change` makes of its text, under
+/// the lock, until `change` leaves the file's text as it is: liboath
+/// reads the file before it locks, so a sign-in can put back what it read.
+/// True when the file changed.
+fn settle(path: &Path, change: impl Fn(&str) -> Result<String, String>) -> Result<bool, String> {
+    let mut changed = false;
+    for _ in 0..ATTEMPTS {
+        let lock = Lock::take(path)?;
+        let written = change_locked(path, &change);
+        let released = lock.release();
+        let wrote = written?;
+        released?;
+        if !wrote {
+            return Ok(changed);
+        }
+        changed = true;
+        thread::sleep(SETTLE);
+        wait_unlocked(path)?;
+        let text = read(path)?;
+        if change(&text)? == text {
+            return Ok(true);
+        }
+    }
+    Err(format!(
+        "{} kept being rewritten by sign-ins while the panel merged another server's copy; \
+         the next exchange tries again",
+        path.display()
+    ))
+}
+
+/// One rewrite under the lock; true when `change` changed the text.
+fn change_locked(
+    path: &Path,
+    change: &impl Fn(&str) -> Result<String, String>,
+) -> Result<bool, String> {
+    let original = fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let text = read(path)?;
+    let changed = change(&text)?;
+    if changed == text {
+        return Ok(false);
+    }
+    replace_locked(path, &original, &changed)?;
+    Ok(true)
+}
+
+/// Takes into the file at `path` each later code that `other`, another
+/// server's copy of it, records, as [`merged`] does with this file as the
+/// authority; true when the file changed.
+pub fn take_codes(path: &Path, other: &str, now: u64) -> Result<bool, String> {
+    settle(path, |text| merged(text, other, now))
+}
+
+/// Makes the file at `path` the primary's copy, `authority`, keeping each
+/// later code this server took itself, as [`merged`] does; a server without
+/// the file takes the copy as it stands. True when the file changed.
+pub fn adopt(path: &Path, authority: &str, now: u64) -> Result<bool, String> {
+    match fs::metadata(path) {
+        Ok(_) => settle(path, |text| merged(authority, text, now)),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            crate::files::write_private(path, authority.as_bytes())?;
+            Ok(true)
+        }
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,6 +904,100 @@ mod tests {
         ] {
             assert!(token_type(bad).is_err(), "{bad}");
         }
+    }
+
+    /// `user`'s line with the RFC secret, recording `code` as used at `at`.
+    fn recorded(user: &str, code: &str, at: u64) -> String {
+        format!(
+            "HOTP/T30\t{user}\t-\t{RFC_HEX}\t0\t{code}\t{}",
+            clock::rfc3339(at).replace('Z', "L")
+        )
+    }
+
+    fn code_at(step: u64) -> String {
+        let key = data_encoding::HEXLOWER.decode(RFC_HEX.as_bytes()).unwrap();
+        format!("{:06}", totp::code_of(&key, step, 6).unwrap())
+    }
+
+    #[test]
+    fn a_merge_keeps_the_later_code_of_one_secret_and_the_authoritys_users_and_secrets() {
+        let now = 3000;
+        let reset = "HOTP/T30 kim - 00112233445566778899aabbccddeeff00112233";
+        let authority = format!(
+            "# kept\n{}\n{}\n{reset}\nHOTP/T30 lee - {RFC_HEX}\n",
+            recorded("sam", &code_at(99), now),
+            recorded("alex", &code_at(101), now),
+        );
+        let other = format!(
+            "{}\n{}\n{}\n{}\nHOTP/T30 gone - {RFC_HEX}\n",
+            recorded("sam", &code_at(100), now),
+            recorded("alex", &code_at(98), now),
+            recorded("kim", &code_at(100), now),
+            recorded("lee", &code_at(100 - WINDOW - 1), now),
+        );
+        let merged_text = merged(&authority, &other, now).unwrap();
+        assert_eq!(
+            merged_text,
+            format!(
+                "# kept\n{}\n{}\n{reset}\nHOTP/T30 lee - {RFC_HEX}\n",
+                recorded("sam", &code_at(100), now),
+                recorded("alex", &code_at(101), now),
+            )
+        );
+        assert_eq!(merged(&merged_text, &other, now).unwrap(), merged_text);
+        assert!(merged(&authority, "HOTP/T30 short\n", now).is_err());
+    }
+
+    #[test]
+    fn a_server_takes_another_copys_later_codes_and_a_replica_adopts_the_primarys_users() {
+        let dir = TestDir::new();
+        let now = 3000;
+        let path = file(
+            &dir,
+            &format!(
+                "{}\nHOTP/T30 old - {RFC_HEX}\n",
+                recorded("sam", &code_at(99), now)
+            ),
+        );
+        let other = format!("{}\n", recorded("sam", &code_at(100), now));
+        assert!(take_codes(&path, &other, now).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!(
+                "{}\nHOTP/T30 old - {RFC_HEX}\n",
+                recorded("sam", &code_at(100), now)
+            )
+        );
+        assert!(!take_codes(&path, &other, now).unwrap());
+        let primary = format!("HOTP/T30 sam - {RFC_HEX}\nHOTP/T30 new - {RFC_HEX}\n");
+        assert!(adopt(&path, &primary, now).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!(
+                "{}\nHOTP/T30 new - {RFC_HEX}\n",
+                recorded("sam", &code_at(100), now)
+            )
+        );
+        assert_eq!(
+            check_code(&path, "sam", &code_at(100), now).unwrap(),
+            CodeCheck::Used
+        );
+        let fresh = dir.path().join("fresh.oath");
+        assert!(adopt(&fresh, &primary, now).unwrap());
+        assert_eq!(fs::read_to_string(&fresh).unwrap(), primary);
+        assert!(!dir.path().join("users.oath.lock").exists());
+    }
+
+    #[test]
+    fn the_fixed_view_leaves_out_what_sign_ins_rewrite() {
+        let text = format!(
+            "# note\n\n{}\nHOTP/T30 lee - {RFC_HEX}\n",
+            recorded("sam", "123456", 59)
+        );
+        assert_eq!(
+            fixed_view(&text),
+            format!("HOTP/T30 sam - {RFC_HEX}\nHOTP/T30 lee - {RFC_HEX}\n")
+        );
     }
 
     fn file(dir: &TestDir, text: &str) -> PathBuf {

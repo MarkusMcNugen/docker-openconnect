@@ -1,12 +1,23 @@
-//! Files only root may read: written whole and atomically, or appended to.
+//! Files written whole and atomically, or appended to: most only root may
+//! read, and a few, which other accounts must read, everyone may.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Replaces `path` with `bytes` atomically: a crash leaves either the old file
 /// or the new one, never a mixture. The file is created with mode 0600.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_whole(path, bytes, false)
+}
+
+/// Replaces `path` with `bytes` atomically, as [`write_private`] does, for a
+/// file other accounts read: it gets mode 0644 whatever the umask.
+pub fn write_readable(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_whole(path, bytes, true)
+}
+
+fn write_whole(path: &Path, bytes: &[u8], readable: bool) -> Result<(), String> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");
     let temporary = Path::new(&temporary);
@@ -20,11 +31,27 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .create_new(true)
         .open(temporary)
         .map_err(|error| format!("{}: {error}", temporary.display()))?;
+    if readable {
+        make_readable(&file, temporary)?;
+    }
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .map_err(|error| format!("{}: {error}", temporary.display()))?;
     fs::rename(temporary, path).map_err(|error| format!("{}: {error}", path.display()))?;
     sync_parent(path)
+}
+
+/// Gives `file`, open at `path`, mode 0644.
+#[cfg(unix)]
+fn make_readable(file: &File, path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(0o644))
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn make_readable(_file: &File, _path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 /// Rewrites `path` with what `change` makes of its text, under a lock that
@@ -97,11 +124,82 @@ pub fn open_private_append(path: &Path) -> Result<File, String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// Creates `path`, which must not exist yet, with mode 0600.
+pub fn create_private(path: &Path) -> Result<File, String> {
+    private_options()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
 /// Creates `path` and any missing parents, and sets the last one's mode to
 /// 0700.
 pub fn create_private_dir(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))?;
     restrict_dir(path)
+}
+
+/// A private directory for the files of one piece of work, such as
+/// certtool's inputs and outputs. Dropping it overwrites every file in it
+/// with zeros and removes it, so a key made there is left nowhere.
+pub struct WorkDir {
+    path: PathBuf,
+}
+
+impl WorkDir {
+    /// Makes a directory in the system's temporary directory named
+    /// `ocpanel-<purpose>-` and random hex.
+    pub fn new(purpose: &str) -> Result<WorkDir, String> {
+        let name: String = crate::secret::random_bytes::<8>()?
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let path = std::env::temp_dir().join(format!("ocpanel-{purpose}-{name}"));
+        create_private_dir(&path)?;
+        Ok(WorkDir { path })
+    }
+
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+
+    pub fn text(&self, name: &str) -> Result<String, String> {
+        let path = self.file(name);
+        fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        if let Err(error) = wipe(&self.path) {
+            eprintln!(
+                "ocpanel: the working files in {} were not all removed: {error}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+/// Overwrites every file in `dir` with zeros, then removes the directory.
+fn wipe(dir: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    for entry in entries {
+        let path = entry
+            .map_err(|error| format!("an entry of {}: {error}", dir.display()))?
+            .path();
+        let length = fs::metadata(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?
+            .len();
+        let zeros = vec![
+            0u8;
+            usize::try_from(length).map_err(|error| {
+                format!("{} is too large to overwrite: {error}", path.display())
+            })?
+        ];
+        fs::write(&path, zeros).map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    fs::remove_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))
 }
 
 #[cfg(unix)]
@@ -231,5 +329,18 @@ mod tests {
         assert_eq!(mode(&panel), 0o700);
         assert_eq!(mode(&file), 0o600);
         assert_eq!(mode(&log), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_other_accounts_read_gets_mode_0644() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let path = dir.path().join("profile.xml");
+        write_readable(&path, b"<first/>").unwrap();
+        write_readable(&path, b"<second/>").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"<second/>");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
     }
 }

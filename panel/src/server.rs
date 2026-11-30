@@ -1,7 +1,8 @@
-//! The web process's listener. Connections from addresses outside the
+//! The web process's listeners. Connections from addresses outside the
 //! allowed networks are dropped before any TLS; at most MAX_CONNECTIONS are
 //! served at once; the TLS handshake and each request's headers have time
-//! limits; everything else is HTTP/1.1 over TLS into the app's router.
+//! limits; everything else is HTTP/1.1 into the app's router, over TLS but
+//! on the plain metrics port.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -53,14 +54,15 @@ pub async fn bind(port: u16) -> Result<TcpListener, String> {
     }
 }
 
-/// Serves connections until the listener fails for good.
+/// Serves connections until the listener fails for good: over TLS with
+/// `tls`, and in plain HTTP without it.
 pub async fn serve(
     listener: TcpListener,
-    tls: Arc<rustls::ServerConfig>,
+    tls: Option<Arc<rustls::ServerConfig>>,
     allowed: Vec<Network>,
     app: Router,
 ) -> Result<(), String> {
-    let acceptor = TlsAcceptor::from(tls);
+    let acceptor = tls.map(TlsAcceptor::from);
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let (stream, address) = match listener.accept().await {
@@ -85,28 +87,41 @@ pub async fn serve(
         let acceptor = acceptor.clone();
         let app = app.clone();
         tokio::spawn(async move {
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-                Ok(Ok(tls)) => {
-                    let service = TowerToHyperService::new(app.layer(Extension(Peer(peer))));
-                    let mut builder = http1::Builder::new();
-                    builder
-                        .timer(TokioTimer::new())
-                        .header_read_timeout(HEADER_TIMEOUT);
-                    if let Err(error) = builder.serve_connection(TokioIo::new(tls), service).await
-                        && !error.is_incomplete_message()
-                    {
-                        eprintln!("ocpanel web: a connection from {peer} failed: {error}");
+            match acceptor {
+                Some(acceptor) => {
+                    match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                        Ok(Ok(tls)) => http(tls, app, peer).await,
+                        Ok(Err(error)) => {
+                            eprintln!("ocpanel web: a TLS handshake from {peer} failed: {error}");
+                        }
+                        Err(elapsed) => {
+                            eprintln!(
+                                "ocpanel web: a TLS handshake from {peer} stopped after {elapsed}"
+                            );
+                        }
                     }
                 }
-                Ok(Err(error)) => {
-                    eprintln!("ocpanel web: a TLS handshake from {peer} failed: {error}");
-                }
-                Err(elapsed) => {
-                    eprintln!("ocpanel web: a TLS handshake from {peer} stopped after {elapsed}");
-                }
+                None => http(stream, app, peer).await,
             }
             drop(permit);
         });
+    }
+}
+
+/// Serves one connection's HTTP/1.1 requests into the app.
+async fn http<T>(io: T, app: Router, peer: IpAddr)
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = TowerToHyperService::new(app.layer(Extension(Peer(peer))));
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT);
+    if let Err(error) = builder.serve_connection(TokioIo::new(io), service).await
+        && !error.is_incomplete_message()
+    {
+        eprintln!("ocpanel web: a connection from {peer} failed: {error}");
     }
 }
 

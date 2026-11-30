@@ -16,7 +16,7 @@ use crate::blocklist::{self, Block, Blocklist};
 use crate::clientcerts::{Authority, Cipher, Issued, Method, Records, Revocation, Subject};
 use crate::config::VpnAddress;
 use crate::countries;
-use crate::events::{Event, EventLog, What};
+use crate::events::{Event, EventLog, Logged, What};
 use crate::extras;
 use crate::firewall::{Backend, Firewall};
 use crate::geoip;
@@ -24,30 +24,51 @@ use crate::history::History;
 use crate::kit::{self, Authenticator};
 use crate::location::{self, Kind as AccountKind, OpenSession, Sighting, Verdict};
 use crate::net::{self, Network};
-use crate::occtl::{Control, Session as VpnSession};
+use crate::occtl::{Control, Session as VpnSession, Status as VpnStatus};
 use crate::otpfile::CodeCheck;
-use crate::overrides::{self, Directories, Form as OverridesForm, Overrides, Owner};
+use crate::outbox::{Event as Forwarded, PasskeyUse};
+use crate::overrides::{self, Directories, Form as OverridesForm, Overrides, Owner, Section};
 use crate::passkey::{self, RelyingParty, Unavailable};
 use crate::passphrase;
 use crate::password::Hasher;
 use crate::portal::{PortalScope, PortalSession, PortalSessions, UserLockout};
+use crate::profiles::Profiles;
 use crate::protocol::{
-    AdminChange, AdminSummary, AlertsView, CertificateEntry, ChannelEntry, ChannelView,
-    ClientCertificate, CountryView, Group, IssueHow, IssuedCertificate, KeyFileDownload, Located,
-    LocationVerdict, LocationView, MAX_MESSAGE, MailEntry, MailView, OneTimePassword, PasskeyView,
-    Place, PortalRequest, PortalResponse, RefusedSignIn, Request, Response, Site, SitesView,
-    UserChange, VpnSignIn,
+    AdminChange, AdminSummary, AlertsView, AllowanceUse, AppliedLimit, CertificateEntry,
+    ChannelEntry, ChannelView, ClientCertificate, CountryView, DeviceView, Group, IssueHow,
+    IssuedCertificate, KeyFileDownload, LimitForm, LimitView, Located, LocationVerdict,
+    LocationView, MAX_MESSAGE, MailEntry, MailView, OneTimePassword, PasskeyView, Place,
+    PortalRequest, PortalResponse, RefusedSignIn, Request, Response, SettingsEffect, SignInOffer,
+    Site, SitesView, UsageView, UserChange, VpnSignIn,
 };
+use crate::quota::{self, Bytes, Keeper, Limit, Quotas, When};
 use crate::secret;
 use crate::server_settings::{
     self, Files as SettingsFiles, Renderer, Setting, Source, StateLine, spec_of,
 };
 use crate::serverconf::{BanPolicy, ServerConfig};
 use crate::sessions::{Limiter, Pending, Scope, Session, Sessions};
+use crate::site_routes;
 use crate::sites::{self, End, Member, Plan, Sites};
 use crate::store::{self, Admin, Role, Store, StoredPasskey};
 use crate::totp;
 use crate::vpnusers::{self, PasswordCheck, UserFile};
+
+mod backups;
+mod portal_passkeys;
+mod prometheus;
+mod roles;
+mod setup;
+mod slow;
+
+pub use backups::{BACKUP_PIECE, Backups};
+pub use roles::Failover;
+#[cfg(any(unix, debug_assertions))]
+pub use roles::Membership;
+#[cfg(unix)]
+pub use roles::{Heard, prepare_audit};
+pub use setup::Onboarding;
+pub use slow::answer;
 
 /// The longest password accepted, in characters.
 pub const MAX_PASSWORD_LEN: usize = 1024;
@@ -61,8 +82,8 @@ const LOCAL: &str = "local";
 /// The audit log lines on one page of the Audit log.
 const AUDIT_PAGE: usize = 100;
 
-/// The bytes of audit log lines on one page, which keeps the answer within
-/// what the socket carries.
+/// The bytes of audit log lines on one page, which keeps the response
+/// within the socket's largest message.
 const AUDIT_PAGE_BYTES: usize = (MAX_MESSAGE >> 1) as usize;
 
 /// The refusal for an admin who is not an owner on the Admins page.
@@ -81,11 +102,51 @@ const SET_MAIL: &str = "only owners can set the mail server for email alerts";
 
 /// The image's own defaults of the settings checked together, for a
 /// setting whose stored value an owner removes.
-const IMAGE_DEFAULTS: &[(&str, &str)] = &[("TUNNEL_MODE", "all"), ("TUNNEL_ROUTES", "")];
+const IMAGE_DEFAULTS: &[(&str, &str)] = &[
+    ("TUNNEL_MODE", "all"),
+    ("TUNNEL_ROUTES", ""),
+    ("AUTH_MODE", "password"),
+    ("RADIUS_SERVER", ""),
+    ("RADIUS_SECRET", ""),
+    ("RADIUS_SIGN_IN", "true"),
+    ("OIDC_ISSUER", ""),
+    ("OIDC_CLIENT_ID", ""),
+    ("METRICS_PORT", ""),
+    ("METRICS_NETWORKS", ""),
+    ("BACKUP_MAX_MB", "256"),
+    ("BACKUP_UNPACKED_MAX_MB", "1024"),
+    ("BACKUP_WORK_FACTOR", "18"),
+    ("BACKUP_PASSPHRASE_MIN_LENGTH", "16"),
+    ("QUOTA_PERIODS", "calendar"),
+    ("QUOTA_COUNTS", "both"),
+    ("QUOTA_WARN_PERCENT", "80"),
+    ("ONBOARDING_LINK_HOURS", "72"),
+    ("ONBOARDING_EMAIL_KIT", "false"),
+];
 
-/// What a change to the server settings did, in words, and whether ocserv
-/// reloaded; or why nothing was stored.
-type SettingsOutcome = Result<(String, bool), String>;
+/// The settings that need RADIUS_SERVER, and those that need OIDC_ISSUER;
+/// the entrypoint refuses any of them without it.
+const NEEDS_RADIUS: &[&str] = &[
+    "RADIUS_SECRET",
+    "RADIUS_SIGN_IN",
+    "RADIUS_ACCOUNTING",
+    "RADIUS_NAS_IDENTIFIER",
+    "RADIUS_TIMEOUT",
+    "RADIUS_RETRIES",
+];
+const NEEDS_OIDC: &[&str] = &[
+    "OIDC_CLIENT_ID",
+    "OIDC_CLIENT_SECRET",
+    "OIDC_REDIRECT_URI",
+    "OIDC_USER_CLAIM",
+    "OIDC_GROUPS_CLAIM",
+    "OIDC_CA_FILE",
+    "OIDC_UNREACHABLE",
+];
+
+/// What a change to the server settings did, in words, and when it takes
+/// effect; or why nothing was stored.
+type SettingsOutcome = Result<(String, SettingsEffect), String>;
 
 /// What an admin change did, in words, and the one-time password it set;
 /// or why it was refused.
@@ -114,7 +175,7 @@ struct Enrollment {
 }
 
 /// An authenticator key the portal issued to a VPN user, waiting for its
-/// first code, with the same key in hex as liboath's users file holds it.
+/// first code, with the same key in hex as liboath's users file stores it.
 struct KeyEnrollment {
     authenticator: Authenticator,
     hex: Zeroizing<String>,
@@ -124,17 +185,17 @@ struct KeyEnrollment {
 }
 
 /// A passkey registration started on the Account page or the setup page,
-/// waiting for the browser's answer.
+/// waiting for the browser's response.
 struct PasskeyEnrollment {
     name: String,
-    /// The user handle the admin's passkeys carry, new for their first.
+    /// The user handle the admin's passkeys include, new for their first.
     user: Uuid,
     state: PasskeyRegistration,
     created: u64,
 }
 
 /// A passkey prompt for a sign-in whose password was accepted, waiting for
-/// the browser's answer.
+/// the browser's response.
 struct PasskeyChallenge {
     state: PasskeyAuthentication,
     created: u64,
@@ -163,7 +224,7 @@ impl Mistake {
     fn description(self) -> &'static str {
         match self {
             Mistake::Password | Mistake::CurrentPassword => "wrong password",
-            Mistake::TotpCode => "wrong TOTP code",
+            Mistake::TotpCode => "wrong authenticator code",
             Mistake::Passkey => "passkey refused",
         }
     }
@@ -213,8 +274,30 @@ pub struct Vpn {
     /// The relying party admin passkeys are registered with, or why the
     /// panel's address cannot have passkeys.
     pub passkeys: Result<RelyingParty, Unavailable>,
-    /// The location checks: their setting, databases and learning.
+    /// The relying party VPN users' portal passkeys are registered with, or
+    /// why the user portal cannot have passkeys.
+    pub portal_passkeys: Result<RelyingParty, Unavailable>,
+    /// The location checks: their setting, databases and recorded history.
     pub locations: Locations,
+    /// This server's part in a cluster, while FAILOVER_ENABLED is on.
+    pub failover: Option<Failover>,
+    /// The tokens that let a scraper read the metrics on the panel's port,
+    /// and what reads the country rules' drop counter without zeroing it.
+    pub metrics_tokens: crate::metrics::Tokens,
+    pub read_drops: fn() -> Counter,
+    /// The container's ports that METRICS_PORT may not take, each with whose
+    /// it is, so a save cannot stop the next start.
+    pub other_ports: Vec<(u16, &'static str)>,
+    /// Where backups are made from and restores staged, with the made
+    /// backups and uploads in progress.
+    pub backups: Backups,
+    /// The data allowances and last days, what the helper counts against
+    /// them, and the server's time zone.
+    pub quotas: Keeper,
+    /// What the panel keeps about each VPN user beside the password file.
+    pub profiles: Profiles,
+    /// The setup links, and where they lead and are sent from.
+    pub onboarding: Onboarding,
 }
 
 /// The location checks as the helper keeps them.
@@ -241,12 +324,12 @@ pub struct Locations {
 /// What became of the location check of a VPN sign-in.
 #[derive(Debug)]
 pub enum VpnCheck {
-    /// Answered; `unsaved` says why what the sign-in showed could not be
-    /// saved, which leaves the verdict as it is.
+    /// The verdict was delivered; `unsaved` says why what the sign-in showed
+    /// could not be saved, which leaves the verdict as it is.
     Answered { unsaved: Option<String> },
-    /// The answer could not be delivered, as when the session script gave
-    /// up waiting and let the client in, so the check recorded and learned
-    /// nothing: the script records that the check could not run.
+    /// The reply could not be delivered, as when the session script gave
+    /// up waiting and let the client in, so the check recorded nothing: the
+    /// script records that the check could not run.
     Undelivered { problem: String },
 }
 
@@ -304,7 +387,7 @@ impl Service {
 
 /// How a new client certificate gets its key.
 enum Signing<'a> {
-    /// A new key, handed out in a key file encrypted with the cipher.
+    /// A new key, issued in a key file encrypted with the cipher.
     KeyFile(Cipher),
     /// The key of a PEM signing request.
     Request(&'a str),
@@ -312,7 +395,7 @@ enum Signing<'a> {
     Again(&'a str),
 }
 
-/// The helper's state and the requests it answers.
+/// The helper's state and the requests it serves.
 pub struct Service {
     policy: Policy,
     store: Store,
@@ -369,7 +452,25 @@ pub struct Service {
     /// Passkey prompts for pending sign-ins, by the digest of the pending
     /// sign-in's token; each waits as long as the sign-in does.
     passkey_challenges: HashMap<[u8; 32], PasskeyChallenge>,
+    portal_passkeys: Result<RelyingParty, Unavailable>,
+    /// Portal passkey registrations started and not yet finished, by VPN
+    /// user name; each waits as long as an issued key does.
+    portal_passkey_enrollments: HashMap<String, PasskeyEnrollment>,
+    /// Portal passkey sign-in prompts, by the digest of the token their
+    /// response comes back with; each waits as long as an issued key does.
+    portal_passkey_challenges: HashMap<[u8; 32], portal_passkeys::PortalChallenge>,
     locations: Locations,
+    failover: Option<Failover>,
+    metrics_tokens: crate::metrics::Tokens,
+    read_drops: fn() -> Counter,
+    other_ports: Vec<(u16, &'static str)>,
+    backups: Backups,
+    quotas: Keeper,
+    profiles: Profiles,
+    onboarding: Onboarding,
+    /// The refused VPN sign-ins cleared from the VPN users page, by event
+    /// number; kept only as long as the event log keeps them.
+    cleared_refusals: BTreeSet<u64>,
 }
 
 impl Service {
@@ -404,7 +505,16 @@ impl Service {
             countries,
             alerts,
             passkeys,
+            portal_passkeys,
             locations,
+            failover,
+            metrics_tokens,
+            read_drops,
+            other_ports,
+            backups,
+            quotas,
+            profiles,
+            onboarding,
         } = vpn;
         let (idle, max) = sessions.limits();
         let portal_sessions = PortalSessions::new(idle, max);
@@ -449,7 +559,19 @@ impl Service {
             passkeys,
             passkey_enrollments: HashMap::new(),
             passkey_challenges: HashMap::new(),
+            portal_passkeys,
+            portal_passkey_enrollments: HashMap::new(),
+            portal_passkey_challenges: HashMap::new(),
             locations,
+            failover,
+            metrics_tokens,
+            read_drops,
+            other_ports,
+            backups,
+            quotas,
+            profiles,
+            onboarding,
+            cleared_refusals: BTreeSet::new(),
         }
     }
 
@@ -474,6 +596,18 @@ impl Service {
             {
                 errors.push(error);
             }
+            if let What::Disconnected {
+                user,
+                session,
+                received,
+                sent,
+                ..
+            } = &event.what
+                && let Err(error) =
+                    self.count_session_end(user, *session, (*received, *sent), event.time)
+            {
+                errors.push(error);
+            }
         }
         for event in events {
             if matches!(
@@ -488,12 +622,12 @@ impl Service {
             let reason = match (&event.what, &users) {
                 (What::SignInFailed { user, .. }, Some(Ok(users))) => {
                     Some(match users.iter().find(|known| known.name == *user) {
-                        None => "there is no VPN user by that name".to_owned(),
-                        Some(known) if known.locked => "the account is locked".to_owned(),
+                        None => "no VPN user by that name".to_owned(),
+                        Some(known) if known.locked => "account locked".to_owned(),
                         Some(known) if known.otp => {
-                            "the password or the authenticator code was wrong".to_owned()
+                            "wrong password or authenticator code".to_owned()
                         }
-                        Some(_) => "the password was wrong".to_owned(),
+                        Some(_) => "wrong password".to_owned(),
                     })
                 }
                 (
@@ -521,16 +655,228 @@ impl Service {
         }
     }
 
-    /// Samples the VPN server's sessions into the dashboard's history.
+    /// Samples the VPN server's sessions into the dashboard's history, and
+    /// counts their traffic against the data allowances.
     #[cfg(unix)]
     pub fn sample(&mut self, now: u64) -> Result<(), String> {
         let sessions = self.control.sessions()?;
-        self.history.record(now, &sessions)
+        let recorded = self.history.record(now, &sessions);
+        let kept = self.keep_quotas(now, &sessions);
+        match (recorded, kept) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Err(first), Err(second)) => Err(format!("{first}; {second}")),
+        }
     }
 
-    /// Answers one request. A failure inside the helper is answered as
-    /// `Error` with what failed.
+    /// Counts the rest of `user`'s VPN session `id` against the data
+    /// allowances, from the counters, received and sent, its disconnect
+    /// event at `time` reports.
+    fn count_session_end(
+        &mut self,
+        user: &str,
+        id: Option<u64>,
+        counters: (Option<u64>, Option<u64>),
+        time: u64,
+    ) -> Result<(), String> {
+        if !Quotas::read(&self.quotas.place.limits)?.any_allowance() {
+            return Ok(());
+        }
+        let moved = self.quotas.counted.count_end(id, user, counters);
+        self.add_usage(BTreeMap::from([(user.to_owned(), moved)]), time)
+    }
+
+    /// Adds what this server's sessions moved by `at`, in Unix seconds, by
+    /// user, to the usage. A replica writes its counts and sends what moved
+    /// to its primary, since its usage file is the primary's copy.
+    fn add_usage(&mut self, moved: BTreeMap<String, Bytes>, at: u64) -> Result<(), String> {
+        let moved: BTreeMap<String, Bytes> = moved
+            .into_iter()
+            .filter(|(_, bytes)| *bytes != Bytes::default())
+            .collect();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let when = When::at(&self.quotas.place.zone, at)?;
+        for (user, bytes) in &moved {
+            self.quotas.usage.add(user, at, when, *bytes);
+        }
+        self.quotas.dirty = true;
+        if self.is_replica() {
+            self.save_usage(at)?;
+            self.forward(Forwarded::Usage { at, users: moved })?;
+        }
+        Ok(())
+    }
+
+    /// Writes this server's counts of its sessions, then the usage, which a
+    /// replica leaves to its primary.
+    fn save_usage(&mut self, now: u64) -> Result<(), String> {
+        self.quotas.counted.write(&self.quotas.place.counted)?;
+        if !self.is_replica() {
+            self.quotas.usage.write(&self.quotas.place.usage)?;
+        }
+        self.quotas.written = now;
+        self.quotas.dirty = false;
+        Ok(())
+    }
+
+    /// The quota settings in force: each stored value, else the one the
+    /// server runs with, else its default.
+    fn quota_rules(&self) -> Result<quota::Rules, String> {
+        let state = server_settings::read_state(&self.settings.state)?;
+        let stored = server_settings::read_stored(&self.settings.stored)?;
+        quota::Rules::read(&|name| match &state {
+            Some(state) if state.iter().any(|line| line.0 == name) => {
+                effective(name, &stored, state).map(Some)
+            }
+            Some(_) | None => Ok(stored.get(name).cloned()),
+        })
+    }
+
+    /// Counts `sessions`' traffic at `now` against the data allowances,
+    /// ends the sessions of each user an allowance or a last day refuses,
+    /// keeps the list the session script refuses their sign-ins by, and
+    /// alerts and audits each warning, cut-off and passed last day once a
+    /// period. On a replica those alerts are its primary's, whose usage
+    /// counts every server's sessions.
+    pub fn keep_quotas(&mut self, now: u64, sessions: &[VpnSession]) -> Result<(), String> {
+        let quotas = Quotas::read(&self.quotas.place.limits)?;
+        if !quotas.any_limit() && self.quotas.refused.is_empty() {
+            return Ok(());
+        }
+        let rules = self.quota_rules()?;
+        let when = When::at(&self.quotas.place.zone, now)?;
+        if quotas.any_allowance()
+            && let VpnStatus::Online { up_since, .. } = self.control.status()?
+        {
+            let moved = self.quotas.counted.count(up_since, sessions);
+            self.add_usage(moved, now)?;
+        }
+        self.quotas.usage.forget_before(when);
+        let alerting = !self.is_replica();
+        let users = self.users.list()?;
+        let mut names: BTreeSet<String> = users.iter().map(|user| user.name.clone()).collect();
+        names.extend(self.quotas.usage.users.keys().cloned());
+        names.extend(sessions.iter().map(|session| session.user.clone()));
+        let mut refused = quota::Refused::new();
+        let mut expired = BTreeSet::new();
+        let mut events = Vec::new();
+        for name in &names {
+            let groups = groups_of(name, &users, sessions);
+            let verdict = quota::verdict(&quotas, &self.quotas.usage, &rules, name, &groups, when);
+            if let Some((day, from)) = &verdict.expired {
+                let key = quota::expired_key(name, day);
+                if alerting && self.quotas.usage.first_alert(&key, when.day) {
+                    events.push(format!(
+                        "{name}'s last day, {day}, from {}, has passed: their VPN sessions \
+                         end and their sign-ins are refused",
+                        from.words()
+                    ));
+                }
+                expired.insert(key);
+            }
+            for standing in &verdict.standings {
+                let (kind, text) = match standing.reached() {
+                    true => (
+                        "limit",
+                        format!(
+                            "{name} has used all of {}, from {}: their VPN sessions end and \
+                             their sign-ins are refused until the allowance starts again",
+                            standing.applies.allowance.words(),
+                            standing.applies.from.words()
+                        ),
+                    ),
+                    false if standing.passed(rules.warn_percent) => (
+                        "warn",
+                        format!(
+                            "{name} has used {} GB of {}, from {}, more than {}%",
+                            quota::gb_text(standing.used),
+                            standing.applies.allowance.words(),
+                            standing.applies.from.words(),
+                            rules.warn_percent
+                        ),
+                    ),
+                    false => continue,
+                };
+                if alerting
+                    && self
+                        .quotas
+                        .usage
+                        .first_alert(&standing.alert_key(kind, name, when), when.day)
+                {
+                    events.push(text);
+                }
+            }
+            if let Some(reason) = verdict.refusal(name) {
+                refused.insert(name.clone(), reason);
+            }
+        }
+        if alerting {
+            let alerted = self.quotas.usage.alerted.clone();
+            self.quotas.usage.forget_alerts(when, &expired);
+            if alerted != self.quotas.usage.alerted || !events.is_empty() {
+                self.quotas.dirty = true;
+            }
+        }
+        for (user, reason) in &refused {
+            for session in sessions.iter().filter(|session| session.user == *user) {
+                if self.control.end_session(session.id)? {
+                    self.audit.record(
+                        now,
+                        blocklist::AUTOMATIC,
+                        LOCAL,
+                        "vpn.user.quota",
+                        Outcome::Allowed,
+                        &format!("ended VPN session {} of {user}: {reason}", session.id),
+                    )?;
+                }
+            }
+        }
+        if refused != self.quotas.refused {
+            quota::write_refused(&self.quotas.place.refused, &refused)?;
+            self.quotas.refused = refused;
+        }
+        for text in &events {
+            self.audit.record(
+                now,
+                blocklist::AUTOMATIC,
+                LOCAL,
+                "vpn.user.quota",
+                Outcome::Allowed,
+                text,
+            )?;
+            let store = &self.store;
+            let owner = |name: &str| owns(store, name);
+            self.alerts
+                .raise(now, Topic::Quotas, text, &|_admin| true, &owner);
+        }
+        if self.quotas.dirty && now >= self.quotas.written + quota::REPORT_SECONDS {
+            self.save_usage(now)?;
+        }
+        Ok(())
+    }
+
+    /// Replies to one request. A failure inside the helper is sent as
+    /// `Error` with what failed. A change to what a cluster shares, on a
+    /// server that may not take one now, is refused: with the reason for an
+    /// admin, and for a VPN user on the portal in words that ask them to
+    /// come back, since the reason names the cluster's servers.
     pub fn handle(&mut self, request: Request, now: u64) -> Response {
+        if request.changes()
+            && let Some(reason) = self.refusing_changes(now)
+        {
+            return match request {
+                Request::Portal { .. } => Response::Portal {
+                    response: PortalResponse::Invalid {
+                        message: "this server cannot change your account right now; try again \
+                                  later"
+                            .to_owned(),
+                    },
+                },
+                _ => Response::Invalid { message: reason },
+            };
+        }
         let result = match request {
             Request::Ping => Ok(Response::Pong {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -612,6 +958,26 @@ impl Service {
                 user,
                 from,
             } => self.allow_place(&session, &csrf, &user, &from, now),
+            Request::ClearRefusals {
+                session,
+                csrf,
+                number,
+            } => self.clear_refusals(&session, &csrf, number, now),
+            Request::UserEvents { session, name } => self.user_events(&session, &name, now),
+            Request::UserDevices { session, name } => self.user_devices(&session, &name, now),
+            Request::UserProfile { session, name } => self.user_profile(&session, &name, now),
+            Request::ForgetDevice {
+                session,
+                csrf,
+                name,
+                fingerprint,
+            } => self.forget_device(&session, &csrf, &name, &fingerprint, now),
+            Request::RemovePortalPasskey {
+                session,
+                csrf,
+                name,
+                passkey,
+            } => self.remove_portal_passkey(&session, &csrf, &name, &passkey, now),
             Request::SetVacation {
                 session,
                 csrf,
@@ -670,6 +1036,13 @@ impl Service {
                 csrf,
                 values,
             } => self.set_server_settings(&session, &csrf, &values, now),
+            Request::SetSignInGroup {
+                session,
+                csrf,
+                group,
+                offered,
+                label,
+            } => self.set_sign_in_group(&session, &csrf, &group, offered, &label, now),
             Request::ListAdmins { session } => self.list_admins(&session, now),
             Request::ChangeAdmin {
                 session,
@@ -686,7 +1059,16 @@ impl Service {
                 csrf,
                 network,
                 hours,
-            } => self.block(&session, &csrf, &network, hours, now),
+                refusal,
+            } => {
+                let answer = self.block(&session, &csrf, &network, hours, now);
+                if matches!(answer, Ok(Response::Done))
+                    && let Some(number) = refusal
+                {
+                    self.cleared_refusals.insert(number);
+                }
+                answer
+            }
             Request::Unblock {
                 session,
                 csrf,
@@ -761,7 +1143,20 @@ impl Service {
                 owner,
                 name,
                 form,
-            } => self.set_overrides(&session, &csrf, owner, &name, form.as_ref(), now),
+                section,
+            } => self.set_overrides(&session, &csrf, (owner, &name), form.as_ref(), section, now),
+            Request::GetLimit {
+                session,
+                owner,
+                name,
+            } => self.get_limit(&session, owner, &name, now),
+            Request::SetLimit {
+                session,
+                csrf,
+                owner,
+                name,
+                form,
+            } => self.set_limit(&session, &csrf, owner, &name, &form, now),
             Request::SiteRules { session } => self.site_rules(&session, now),
             Request::AddSiteRule {
                 session,
@@ -778,6 +1173,60 @@ impl Service {
                 user,
                 on,
             } => self.set_site_egress(&session, &csrf, &user, on, now),
+            Request::Failover { session } => self.failover_view(&session, now),
+            Request::MakeJoinToken {
+                session,
+                csrf,
+                kind,
+            } => self.make_join_token(&session, &csrf, kind, now),
+            Request::CancelJoinToken {
+                session,
+                csrf,
+                digest,
+            } => self.cancel_join_token(&session, &csrf, &digest, now),
+            Request::Promote { session, csrf } => self.promote(&session, &csrf, now),
+            Request::RemoveMember {
+                session,
+                csrf,
+                name,
+            } => self.remove_member(&session, &csrf, &name, now),
+            Request::Metrics { mut token } => {
+                let result = self.metrics(&token, now);
+                token.zeroize();
+                result
+            }
+            Request::MetricsPlain => self.plain_metrics(now),
+            Request::MetricsTokens { session } => self.metrics_tokens(&session, now),
+            Request::AddMetricsToken {
+                session,
+                csrf,
+                name,
+            } => self.add_metrics_token(&session, &csrf, &name, now),
+            Request::RemoveMetricsToken { session, csrf, id } => {
+                self.remove_metrics_token(&session, &csrf, id, now)
+            }
+            Request::Backups { session } => self.backups_view(&session, now),
+            request @ (Request::MakeBackup { .. }
+            | Request::CheckRestore { .. }
+            | Request::EmailSetupLink { .. }
+            | Request::EmailKit { .. }) => Ok(self.slow_inline(request, now)),
+            Request::ReadBackup {
+                session,
+                id,
+                offset,
+            } => self.read_backup(&session, &id, offset, now),
+            Request::DropBackup { session, id } => self.drop_backup(&session, &id, now),
+            Request::BeginRestore { session, csrf } => self.begin_restore(&session, &csrf, now),
+            Request::RestorePart {
+                session,
+                id,
+                mut bytes,
+            } => {
+                let result = self.restore_part(&session, &id, &bytes, now);
+                bytes.zeroize();
+                result
+            }
+            Request::CancelRestore { session, csrf } => self.cancel_restore(&session, &csrf, now),
             Request::ListEvents { session, after } => self.list_events(&session, after, now),
             Request::Portal { request } => Ok(Response::Portal {
                 response: self.portal(request, now),
@@ -880,7 +1329,7 @@ impl Service {
                 &from,
                 "login.password",
                 Outcome::Allowed,
-                "password accepted; a second factor is due outside the LAN",
+                "password accepted; a second factor is due outside the trusted networks",
             )?;
             return Ok(Response::SecondFactorRequired { pending });
         }
@@ -891,15 +1340,15 @@ impl Service {
                 &from,
                 "login",
                 Outcome::Denied,
-                "password accepted, but outside the LAN a second factor is required and the account has none",
+                "password accepted, but a second factor is required outside the trusted networks and the account has none",
             )?;
             return Ok(Response::SecondFactorNotEnrolled);
         }
         let (scope, detail) = match lan {
-            true => (Scope::Full, "password only, from a LAN network"),
+            true => (Scope::Full, "password only, from a trusted network"),
             false => (
                 Scope::Enrollment,
-                "password accepted; enrollment-only session until a second factor is enrolled",
+                "password accepted; the session may only set up a second factor",
             ),
         };
         let entry = self.admin_mut(&admin.name)?;
@@ -907,6 +1356,12 @@ impl Service {
         entry.locked_until = None;
         entry.last_login = Some(now);
         self.store.save()?;
+        self.forward(Forwarded::SignedIn {
+            admin: admin.name.clone(),
+            at: now,
+            step: None,
+            passkey: None,
+        })?;
         let issued = self
             .sessions
             .create(&admin.name, admin.role, scope, address, now)?;
@@ -935,7 +1390,7 @@ impl Service {
     }
 
     /// Spends the cost of a password check on the decoy hash, so that an
-    /// unknown name is answered in the time a known one is, then refuses.
+    /// unknown name takes as long as a known one, then refuses.
     fn refuse_unknown(
         &mut self,
         name: &str,
@@ -989,6 +1444,10 @@ impl Service {
             entry.failed_logins = 0;
         }
         self.store.save()?;
+        self.forward(Forwarded::Mistake {
+            admin: admin.to_owned(),
+            at: now,
+        })?;
         let detail = match locked {
             true => format!("{reason}; account locked for {lockout} seconds"),
             false => reason.to_owned(),
@@ -1029,6 +1488,7 @@ impl Service {
             must_change_password: admin.must_change_password,
             expires,
             passkeys: self.passkeys.is_ok(),
+            read_only: self.refusing_changes(now),
         })
     }
 
@@ -1105,7 +1565,7 @@ impl Service {
                 &from,
                 pending.from,
                 Mistake::TotpCode,
-                "a TOTP code, but the account has no authenticator app",
+                "an authenticator code, but the account has no authenticator app",
                 now,
             )?;
             return Ok(match locked {
@@ -1130,6 +1590,12 @@ impl Service {
         entry.locked_until = None;
         entry.last_login = Some(now);
         self.store.save()?;
+        self.forward(Forwarded::SignedIn {
+            admin: admin.name.clone(),
+            at: now,
+            step: Some(step),
+            passkey: None,
+        })?;
         let issued =
             self.sessions
                 .create(&admin.name, admin.role, Scope::Full, pending.from, now)?;
@@ -1140,7 +1606,7 @@ impl Service {
             &from,
             "login",
             Outcome::Allowed,
-            "password and TOTP code",
+            "password and authenticator code",
         )?;
         self.alert_sign_in(
             &admin.name,
@@ -1193,7 +1659,7 @@ impl Service {
             &session.from.to_string(),
             "totp.begin",
             Outcome::Allowed,
-            "a new TOTP secret was issued for confirmation",
+            "a new authenticator key was made and waits for its first code",
         )?;
         Ok(Response::TotpSecret { secret, uri })
     }
@@ -1229,7 +1695,7 @@ impl Service {
                 &from,
                 "totp.confirm",
                 Outcome::Denied,
-                "the code did not match the new TOTP secret",
+                "the code did not match the new authenticator key",
             )?;
             self.enrollments.insert(session.admin.clone(), enrollment);
             return Ok(Response::Invalid {
@@ -1244,7 +1710,9 @@ impl Service {
         entry.enrollment_open = false;
         self.store.save()?;
         if !self.sessions.set_scope(token, Scope::Full) {
-            return Err("the session ended while TOTP was being enrolled".to_owned());
+            return Err(
+                "the session ended while the authenticator app was being set up".to_owned(),
+            );
         }
         self.audit.record(
             now,
@@ -1252,7 +1720,7 @@ impl Service {
             &from,
             "totp.confirm",
             Outcome::Allowed,
-            "TOTP enrolled; the session has full access",
+            "authenticator app set up, and the session has full access",
         )?;
         Ok(Response::Done)
     }
@@ -1295,7 +1763,7 @@ impl Service {
         if admin.has_second_factor() && now >= session.authenticated + self.policy.reauth {
             return Some("sign in again before you add a passkey".to_owned());
         }
-        passkey_room(admin, name)
+        passkey_room(&admin.passkeys, name)
     }
 
     /// Starts registering a passkey named `name` for the session's admin:
@@ -1357,12 +1825,12 @@ impl Service {
             &session.from.to_string(),
             action,
             Outcome::Allowed,
-            &format!("the browser was asked to register a passkey named '{name}'"),
+            &format!("started registering a passkey named '{name}' in the browser"),
         )?;
         Ok(Response::PasskeyOptions { options })
     }
 
-    /// Adds the passkey the browser registered, from its answer as JSON, to
+    /// Adds the passkey the browser registered, from its response as JSON, to
     /// the session's admin, and gives an enrollment-only session full access.
     fn passkey_finish(
         &mut self,
@@ -1423,7 +1891,7 @@ impl Service {
             }
         }
         let admin = self.admin_of(&session)?;
-        if let Some(message) = passkey_room(&admin, &enrollment.name) {
+        if let Some(message) = passkey_room(&admin.passkeys, &enrollment.name) {
             return Ok(Response::Invalid { message });
         }
         let stored = StoredPasskey {
@@ -1573,9 +2041,9 @@ impl Service {
         Ok(Response::PasskeyOptions { options })
     }
 
-    /// Completes the pending sign-in `token` with the browser's answer to its
-    /// passkey prompt. A refused answer ends the pending sign-in and counts
-    /// toward the lockout, as a wrong code does.
+    /// Completes the pending sign-in `token` with the browser's response to
+    /// its passkey prompt. A refused response ends the pending sign-in and
+    /// counts toward the lockout, as a wrong code does.
     fn passkey_sign_in(
         &mut self,
         token: &str,
@@ -1599,7 +2067,7 @@ impl Service {
                 party.finish_sign_in(credential, &challenge.state)
             }
             (Ok(_party), Some(_late)) => Err(passkey::Refused(
-                "the passkey prompt was answered too late".to_owned(),
+                "the reply to the passkey prompt came too late".to_owned(),
             )),
             (Ok(_party), None) => Err(passkey::Refused(
                 "no passkey prompt was offered for this sign-in".to_owned(),
@@ -1657,6 +2125,22 @@ impl Service {
             return Ok(Response::Denied);
         };
         self.store.save()?;
+        let credential = self
+            .store
+            .get(&admin.name)
+            .and_then(|entry| entry.passkeys.iter().find(|stored| stored.name == used))
+            .map(|stored| stored.credential.clone());
+        if let Some(credential) = credential {
+            self.forward(Forwarded::SignedIn {
+                admin: admin.name.clone(),
+                at: now,
+                step: None,
+                passkey: Some(PasskeyUse {
+                    name: used.clone(),
+                    credential,
+                }),
+            })?;
+        }
         let issued =
             self.sessions
                 .create(&admin.name, admin.role, Scope::Full, pending.from, now)?;
@@ -1695,13 +2179,199 @@ impl Service {
         })
     }
 
+    /// `sessions` with how each signed in, from the latest connect event the
+    /// live events keep for its ID.
+    fn with_methods(&self, mut sessions: Vec<VpnSession>) -> Vec<VpnSession> {
+        let mut methods: BTreeMap<u64, String> = BTreeMap::new();
+        for logged in self.events.kept() {
+            if let What::Connected {
+                session: Some(id),
+                method: Some(method),
+                ..
+            } = &logged.event.what
+            {
+                methods.insert(*id, method.clone());
+            }
+        }
+        for session in &mut sessions {
+            session.method = methods.get(&session.id).cloned();
+        }
+        sessions
+    }
+
     fn list_sessions(&mut self, token: &str, now: u64) -> Result<Response, String> {
         if self.full_session(token, now).is_none() {
             return Ok(Response::Denied);
         }
         let sessions = self.control.sessions()?;
+        let sessions = self.with_methods(sessions);
         let places = self.places(sessions.iter().filter_map(|vpn| vpn.remote_ip.as_deref()))?;
         Ok(Response::Sessions { sessions, places })
+    }
+
+    /// Clears the refused VPN sign-in `number` from the VPN users page, or
+    /// every one shown there when it is none.
+    fn clear_refusals(
+        &mut self,
+        token: &str,
+        csrf: &str,
+        number: Option<u64>,
+        now: u64,
+    ) -> Result<Response, String> {
+        let action = "location.refusal.clear";
+        let session = match self.operating_session(token, csrf, action, now)? {
+            Ok(session) => session,
+            Err(refusal) => return Ok(refusal),
+        };
+        let shown = self.refused_sign_ins()?;
+        let chosen: Vec<&RefusedSignIn> = shown
+            .iter()
+            .filter(|refusal| number.is_none_or(|number| refusal.number == number))
+            .collect();
+        let detail = match chosen.as_slice() {
+            [] => {
+                return Ok(Response::Invalid {
+                    message: "there is no such refusal to clear".to_owned(),
+                });
+            }
+            [one] => format!("cleared the refusal of {} from {}", one.user, one.from),
+            many => format!(
+                "cleared {} refusals: {}",
+                many.len(),
+                many.iter()
+                    .map(|refusal| format!("{} from {}", refusal.user, refusal.from))
+                    .collect::<Vec<String>>()
+                    .join(", ")
+            ),
+        };
+        self.cleared_refusals
+            .extend(chosen.iter().map(|refusal| refusal.number));
+        self.forget_cleared();
+        self.audit.record(
+            now,
+            &session.admin,
+            &session.from.to_string(),
+            action,
+            Outcome::Allowed,
+            &detail,
+        )?;
+        Ok(Response::Done)
+    }
+
+    /// Forgets the cleared refusals the event log no longer keeps.
+    fn forget_cleared(&mut self) {
+        let kept: BTreeSet<u64> = self.events.kept().map(|logged| logged.number).collect();
+        self.cleared_refusals.retain(|number| kept.contains(number));
+    }
+
+    /// The kept events that name the VPN user `name`, newest first.
+    fn user_events(&mut self, token: &str, name: &str, now: u64) -> Result<Response, String> {
+        if self.full_session(token, now).is_none() {
+            return Ok(Response::Denied);
+        }
+        let mut events: Vec<Logged> = self
+            .events
+            .kept()
+            .filter(|logged| match &logged.event.what {
+                What::Connected { user, .. }
+                | What::Disconnected { user, .. }
+                | What::SignInFailed { user, .. }
+                | What::LocationRefused { user, .. }
+                | What::LocationFlagged { user, .. }
+                | What::LocationUnchecked { user, .. } => user == name,
+                What::Banned { .. } => false,
+            })
+            .cloned()
+            .collect();
+        events.sort_by_key(|logged| std::cmp::Reverse(logged.number));
+        let places = self.places(events.iter().filter_map(event_address))?;
+        Ok(Response::Events {
+            events,
+            hours: self.events.hours(),
+            places,
+        })
+    }
+
+    /// The devices the location checks recorded the VPN user `name` signing
+    /// in from, latest first.
+    fn user_devices(&mut self, token: &str, name: &str, now: u64) -> Result<Response, String> {
+        if self.full_session(token, now).is_none() {
+            return Ok(Response::Denied);
+        }
+        let mut devices: Vec<DeviceView> =
+            match self.locations.learning.history(AccountKind::Vpn, name) {
+                Some(history) => history
+                    .fingerprints
+                    .iter()
+                    .map(|(fingerprint, known)| DeviceView {
+                        fingerprint: fingerprint.clone(),
+                        device: known.device.clone(),
+                        first_seen: known.first_seen,
+                        last_seen: known.last_seen,
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+        devices.sort_by_key(|device| std::cmp::Reverse(device.last_seen));
+        Ok(Response::Devices { devices })
+    }
+
+    /// What the panel keeps about the VPN user `name`, for any admin.
+    fn user_profile(&mut self, token: &str, name: &str, now: u64) -> Result<Response, String> {
+        if self.full_session(token, now).is_none() {
+            return Ok(Response::Denied);
+        }
+        Ok(Response::Profile {
+            email: self.profiles.email(name).map(str::to_owned),
+            others: self.profiles.others(name).to_vec(),
+            passkeys: self.portal_passkey_views(name),
+            passkeys_offered: self.portal_passkeys.is_ok(),
+        })
+    }
+
+    /// Forgets the device `fingerprint` of the VPN user `name`, so their
+    /// next sign-in from it counts as a device not used before.
+    fn forget_device(
+        &mut self,
+        token: &str,
+        csrf: &str,
+        name: &str,
+        fingerprint: &str,
+        now: u64,
+    ) -> Result<Response, String> {
+        let action = "location.device.forget";
+        let session = match self.operating_session(token, csrf, action, now)? {
+            Ok(session) => session,
+            Err(refusal) => return Ok(refusal),
+        };
+        let known = self
+            .locations
+            .learning
+            .history(AccountKind::Vpn, name)
+            .is_some_and(|history| history.fingerprints.contains_key(fingerprint));
+        let forgotten = if known {
+            self.locations
+                .learning
+                .history_mut(AccountKind::Vpn, name)
+                .forget_device(fingerprint)
+        } else {
+            None
+        };
+        let Some(forgotten) = forgotten else {
+            return Ok(Response::Invalid {
+                message: format!("{name} has no such device to forget"),
+            });
+        };
+        self.locations.learning.save()?;
+        self.audit.record(
+            now,
+            &session.admin,
+            &session.from.to_string(),
+            action,
+            Outcome::Allowed,
+            &format!("forgot {name}'s device {}", forgotten.device.words()),
+        )?;
+        Ok(Response::Done)
     }
 
     /// The live events numbered after `after`, or all that are kept, with
@@ -1716,16 +2386,7 @@ impl Service {
             return Ok(Response::Denied);
         }
         let events = self.events.after(after);
-        let places = self.places(events.iter().filter_map(|logged| match &logged.event.what {
-            What::Connected { from, .. }
-            | What::Disconnected { from, .. }
-            | What::SignInFailed { from, .. }
-            | What::LocationUnchecked { from, .. } => from.as_deref(),
-            What::Banned { address, .. } => Some(address.as_str()),
-            What::LocationRefused { from, .. } | What::LocationFlagged { from, .. } => {
-                Some(from.as_str())
-            }
-        }))?;
+        let places = self.places(events.iter().filter_map(event_address))?;
         Ok(Response::Events {
             events,
             hours: self.events.hours(),
@@ -1818,15 +2479,32 @@ impl Service {
                     .map(|until| (user.name.clone(), until))
             })
             .collect();
+        let config = ServerConfig::read(&self.ocserv_config)?;
+        let members: Vec<(String, Vec<String>)> = users
+            .iter()
+            .map(|user| (user.name.clone(), user.groups.clone()))
+            .collect();
+        let usage = self.usage_views(&members, now)?;
+        let radius = config.radius_sign_in();
+        let emails = users
+            .iter()
+            .map(|user| (user.name.clone(), self.profiles.emails(&user.name)))
+            .filter(|(_name, emails)| !emails.is_empty())
+            .collect();
         Ok(Response::VpnUsers {
+            usage,
             users,
-            codes: ServerConfig::read(&self.ocserv_config)?
-                .otp_file()
-                .is_some(),
+            codes: config.otp_file().is_some(),
+            radius,
             refused,
             places,
             locations_on: self.location_checks_on()?,
             vacations,
+            setup_links: self.onboarding.portal.is_some()
+                && self.alerts.mail().is_some()
+                && !radius,
+            emails,
+            links: self.onboarding.links.live(now),
         })
     }
 
@@ -1916,12 +2594,15 @@ impl Service {
         Ok(Response::Done)
     }
 
-    /// The VPN sign-ins the location checks refused in the events kept,
-    /// newest first, each known when its place is among the user's usual
-    /// places now.
+    /// The VPN sign-ins the location checks refused in the events kept and
+    /// not cleared, newest first, each known when its place is among the
+    /// user's usual places now.
     fn refused_sign_ins(&self) -> Result<Vec<RefusedSignIn>, String> {
         let mut refused = Vec::new();
         for logged in self.events.kept() {
+            if self.cleared_refusals.contains(&logged.number) {
+                continue;
+            }
             let What::LocationRefused {
                 user,
                 from,
@@ -1941,6 +2622,7 @@ impl Service {
                 (None, _history) => false,
             };
             refused.push(RefusedSignIn {
+                number: logged.number,
                 user: user.clone(),
                 from: from.clone(),
                 time: logged.event.time,
@@ -2005,11 +2687,21 @@ impl Service {
                 self.country_words(address)
             ),
         )?;
+        let handled: Vec<u64> = self
+            .events
+            .kept()
+            .filter(|logged| {
+                matches!(&logged.event.what, What::LocationRefused { user: refused, from: at, .. }
+                    if refused == user && at == from)
+            })
+            .map(|logged| logged.number)
+            .collect();
+        self.cleared_refusals.extend(handled);
         Ok(Response::Done)
     }
 
-    /// Answers a request of the VPN user portal. A failure inside the helper
-    /// is answered as `Error` with what failed.
+    /// Replies to a request of the VPN user portal. A failure inside the
+    /// helper is sent as `Error` with what failed.
     fn portal(&mut self, request: PortalRequest, now: u64) -> PortalResponse {
         let result = match request {
             PortalRequest::Login {
@@ -2078,6 +2770,47 @@ impl Service {
             }
             PortalRequest::Home { session } => self.portal_home(&session, now),
             PortalRequest::Logout { session } => self.portal_logout(&session, now),
+            PortalRequest::SetupLink { mut token } => {
+                let answer = self.portal_setup_link(&token, now);
+                token.zeroize();
+                Ok(answer)
+            }
+            PortalRequest::SetupBegin { mut token, from } => {
+                let result = self.portal_setup_begin(&token, &from, now);
+                token.zeroize();
+                result
+            }
+            PortalRequest::SetupPassword {
+                session,
+                csrf,
+                mut new,
+            } => {
+                let result = self.portal_setup_password(&session, &csrf, &new, now);
+                new.zeroize();
+                result
+            }
+            PortalRequest::PasskeyBegin { name, from } => {
+                self.portal_passkey_begin(&name, &from, now)
+            }
+            PortalRequest::PasskeySignIn {
+                pending,
+                credential,
+            } => self.portal_passkey_sign_in(&pending, &credential, now),
+            PortalRequest::PasskeyAddBegin {
+                session,
+                csrf,
+                name,
+            } => self.portal_passkey_add_begin(&session, &csrf, &name, now),
+            PortalRequest::PasskeyAdd {
+                session,
+                csrf,
+                credential,
+            } => self.portal_passkey_add(&session, &csrf, &credential, now),
+            PortalRequest::PasskeyRemove {
+                session,
+                csrf,
+                name,
+            } => self.portal_passkey_remove(&session, &csrf, &name, now),
         };
         match result {
             Ok(response) => response,
@@ -2338,6 +3071,9 @@ impl Service {
         let Some(session) = self.portal_checked(token, csrf, now) else {
             return Ok(PortalResponse::Denied);
         };
+        if session.scope == PortalScope::Setup {
+            return Ok(PortalResponse::Denied);
+        }
         let replaces = match (self.codes_and_key(&session.user)?, old_code) {
             ((false, _), _) => {
                 return Ok(PortalResponse::Invalid {
@@ -2409,6 +3145,11 @@ impl Service {
         let Some(session) = self.portal_checked(token, csrf, now) else {
             return Ok(PortalResponse::Denied);
         };
+        let enrolling = match session.scope {
+            PortalScope::EnrollKey => true,
+            PortalScope::Full => false,
+            PortalScope::Setup => return Ok(PortalResponse::Denied),
+        };
         let from = session.from.to_string();
         let Some(enrollment) = self.portal_keys.remove(&session.user) else {
             return Ok(PortalResponse::Invalid {
@@ -2440,15 +3181,15 @@ impl Service {
             });
         }
         self.users.set_otp(&session.user, &enrollment.hex)?;
-        let detail = match (session.scope, enrollment.replaces) {
-            (PortalScope::EnrollKey, _) => {
-                if !self.portal_sessions.widen(token) {
+        let detail = match (enrolling, enrollment.replaces) {
+            (true, _) => {
+                if !self.portal_sessions.rescope(token, PortalScope::Full) {
                     return Err("the session ended while its key was being set up".to_owned());
                 }
                 "authenticator key set up; the session has the full portal"
             }
-            (PortalScope::Full, true) => "authenticator key replaced; the old key no longer works",
-            (PortalScope::Full, false) => "authenticator key set up",
+            (false, true) => "authenticator key replaced; the old key no longer works",
+            (false, false) => "authenticator key set up",
         };
         self.audit.record(
             now,
@@ -2463,14 +3204,20 @@ impl Service {
 
     /// The session's user's account page: their VPN sessions, whether they
     /// have a key, and whether they signed in recently enough to change the
-    /// password. A session that may only set up a key has no account page.
+    /// password. A session that may only set up a key or the password has no
+    /// account page.
     fn portal_account(&mut self, token: &str, now: u64) -> Result<PortalResponse, String> {
         let Some(session) = self.portal_sessions.touch(token, now) else {
             return Ok(PortalResponse::Denied);
         };
-        if !matches!(session.scope, PortalScope::Full) {
+        let first = match session.scope {
+            PortalScope::Full => None,
+            PortalScope::EnrollKey => Some("set up your authenticator app first"),
+            PortalScope::Setup => Some("choose your password first"),
+        };
+        if let Some(message) = first {
             return Ok(PortalResponse::Invalid {
-                message: "set up your authenticator app first".to_owned(),
+                message: message.to_owned(),
             });
         }
         let (codes, has_key) = self.codes_and_key(&session.user)?;
@@ -2483,6 +3230,8 @@ impl Service {
         let this_session = vpn_session_at(&sessions, session.from)?;
         Ok(PortalResponse::Account {
             recent: now < session.authenticated + self.policy.reauth,
+            passkeys: self.portal_passkey_views(&session.user),
+            passkeys_unavailable: self.portal_passkeys_unavailable(),
             user: session.user,
             csrf: session.csrf,
             codes,
@@ -2619,8 +3368,8 @@ impl Service {
     /// The portal's home page for the session's user: how to reach the
     /// server and set up a client, as the onboarding kit gives it without a
     /// password or a key, and whether they need a key. A session that may
-    /// only set up a key gets no kit. A user removed since signing in loses
-    /// every portal session.
+    /// only set up a key or the password gets no kit. A user removed since
+    /// signing in loses every portal session.
     fn portal_home(&mut self, token: &str, now: u64) -> Result<PortalResponse, String> {
         let Some(session) = self.portal_sessions.touch(token, now) else {
             return Ok(PortalResponse::Denied);
@@ -2643,15 +3392,59 @@ impl Service {
                 None,
                 None,
             ))),
-            PortalScope::EnrollKey => None,
+            PortalScope::EnrollKey | PortalScope::Setup => None,
         };
+        let usage = self
+            .usage_views(&[(session.user.clone(), groups)], now)?
+            .remove(&session.user)
+            .map(Box::new);
         Ok(PortalResponse::Home {
             user: session.user,
             scope: session.scope,
             csrf: session.csrf,
             kit,
             needs_key: codes && !has_key,
+            usage,
         })
+    }
+
+    /// What the data allowances and last day make of each user `members`
+    /// names, a member of the groups beside them, at `now`; a user neither
+    /// applies to is left out.
+    fn usage_views(
+        &self,
+        members: &[(String, Vec<String>)],
+        now: u64,
+    ) -> Result<BTreeMap<String, UsageView>, String> {
+        let quotas = Quotas::read(&self.quotas.place.limits)?;
+        let mut views = BTreeMap::new();
+        if !quotas.any_limit() {
+            return Ok(views);
+        }
+        let rules = self.quota_rules()?;
+        let when = When::at(&self.quotas.place.zone, now)?;
+        for (name, groups) in members {
+            let verdict = quota::verdict(&quotas, &self.quotas.usage, &rules, name, groups, when);
+            let last_day = quotas.last_day(name, groups).map(|(day, _from)| day);
+            if verdict.standings.is_empty() && last_day.is_none() {
+                continue;
+            }
+            let mut allowances: Vec<AllowanceUse> = verdict
+                .standings
+                .iter()
+                .map(|standing| allowance_use(standing, &rules))
+                .collect();
+            allowances.sort_by_key(|allowance| std::cmp::Reverse(allowance.percent));
+            views.insert(
+                name.clone(),
+                UsageView {
+                    allowances,
+                    last_day,
+                    expired: verdict.expired.is_some(),
+                },
+            );
+        }
+        Ok(views)
     }
 
     fn portal_logout(&mut self, token: &str, now: u64) -> Result<PortalResponse, String> {
@@ -2687,8 +3480,8 @@ impl Service {
 
     /// Adds, changes or removes a VPN user. Locking or removing one also
     /// ends their sessions, since ocserv checks the file only at sign-in. A
-    /// change that sets a password or an authenticator key is answered with
-    /// the user's onboarding kit; what the kit says about the server is read
+    /// change that sets a password or an authenticator key returns the
+    /// user's onboarding kit; what the kit says about the server is read
     /// first, so that a failure there changes nothing.
     fn change_vpn_user(
         &mut self,
@@ -2795,8 +3588,8 @@ impl Service {
                 let server = self.kit_server()?;
                 if !server.codes {
                     return refused(
-                        "the VPN does not ask for codes: ocserv found no one-time password \
-                         file when it started"
+                        "the VPN does not ask for codes: the VPN server found no one-time \
+                         password file when it started"
                             .to_owned(),
                     );
                 }
@@ -2816,8 +3609,38 @@ impl Service {
                 self.users.unlock(name)?;
                 (format!("unlocked {name}"), None)
             }
+            (UserChange::ResetUsage { .. }, Some(_)) => {
+                self.quotas.usage.reset(name, now);
+                self.save_usage(now)?;
+                let sessions = self.control.sessions()?;
+                self.keep_quotas(now, &sessions)?;
+                (format!("reset the data counted for {name}"), None)
+            }
+            (UserChange::SetEmail { email, .. }, Some(_)) => {
+                let email = email.trim();
+                if !email.is_empty()
+                    && let Err(message) = crate::alerts::check_address(email)
+                {
+                    return refused(message);
+                }
+                let detail = match (self.profiles.set_email(name, email)?, email.is_empty()) {
+                    (false, _) => format!("{name}'s email is unchanged"),
+                    (true, true) => format!("removed {name}'s email"),
+                    (true, false) => format!("set {name}'s email to {email}"),
+                };
+                (detail, None)
+            }
+            (UserChange::RemoveOtherEmail { email, .. }, Some(_)) => {
+                let email = email.trim();
+                if !self.profiles.remove_other(name, email)? {
+                    return refused(format!("{email} is not one of {name}'s other emails"));
+                }
+                (format!("took {email} off {name}'s other emails"), None)
+            }
             (UserChange::Remove { .. }, Some(_)) => {
                 self.users.remove(name)?;
+                self.profiles.remove(name)?;
+                self.onboarding.links.remove(name)?;
                 let mut removed = match self.users.remove_otp(name)? {
                     true => format!("removed {name} and their authenticator key"),
                     false => format!("removed {name}"),
@@ -2851,8 +3674,15 @@ impl Service {
             Outcome::Allowed,
             &detail,
         )?;
+        self.sync_site_routes().map_err(|error| {
+            format!("the change is saved, but the site rules' routes could not be updated: {error}")
+        })?;
         Ok(match kit {
-            Some(kit) => Response::Kit { kit: Box::new(kit) },
+            Some(kit) => Response::Kit {
+                mail_to: self.kit_mail_to(name)?,
+                kit: Box::new(kit),
+                mailed: None,
+            },
             None => Response::Done,
         })
     }
@@ -2920,7 +3750,7 @@ impl Service {
         })
     }
 
-    /// Hands a MaxMind key an owner typed to the download thread, which
+    /// Passes a MaxMind key an owner typed to the download thread, which
     /// keeps it once a download with it works.
     fn set_maxmind_key(
         &mut self,
@@ -2966,7 +3796,7 @@ impl Service {
 
     /// Makes `change` to MaxMind's key for an owner with full access, while
     /// the environment sets no key and no download is under way, then wakes
-    /// the download thread. A refusal or a failed change is answered and
+    /// the download thread. A refusal or a failed change is reported and
     /// audited as refused.
     fn change_maxmind(
         &mut self,
@@ -2988,7 +3818,7 @@ impl Service {
         let outcome = if !owner {
             Err(CHANGE_COUNTRIES.to_owned())
         } else if maxmind.environment.is_some() {
-            Err("the MaxMind key is set in the container's environment, which wins".to_owned())
+            Err("the MaxMind key is set in the container's environment".to_owned())
         } else if maxmind.busy {
             Err("a GeoLite2 download is under way; try again once it ends".to_owned())
         } else {
@@ -3070,7 +3900,10 @@ impl Service {
         let owner = matches!(admin.role, Role::Owner);
         let (topics, channels) = match self.alerts.choice(&admin.name) {
             Some(choice) => (
-                choice.topics.iter().copied().collect(),
+                Topic::ALL
+                    .into_iter()
+                    .filter(|topic| choice.takes(*topic, owner))
+                    .collect(),
                 choice
                     .channels
                     .iter()
@@ -3119,7 +3952,7 @@ impl Service {
 
     /// The live session for `token` when `csrf` is its CSRF token and it has
     /// full access, for a change to its admin's own alerts, which every role
-    /// may make; otherwise the refusal to answer with.
+    /// may make; otherwise the refusal to reply with.
     fn alert_session(
         &mut self,
         token: &str,
@@ -3138,7 +3971,7 @@ impl Service {
     }
 
     /// Audits what a change to alerts did, or why it was refused, as
-    /// `action` by the session's admin, and answers with `Done` or the
+    /// `action` by the session's admin, and replies with `Done` or the
     /// refusal.
     fn audited(
         &mut self,
@@ -3310,7 +4143,7 @@ impl Service {
         let outcome = if !owner {
             Err(SET_MAIL.to_owned())
         } else if self.alerts.mail_from_environment() {
-            Err("the mail server is set in the container's environment, which wins".to_owned())
+            Err("the mail server is set in the container's environment".to_owned())
         } else {
             match mail_from_entry(entry, self.alerts.saved_mail()) {
                 Ok(server) => {
@@ -3349,22 +4182,29 @@ impl Service {
         self.audited(&session, action, outcome, now)
     }
 
+    /// The country the country database places `address` in: its name, or
+    /// its code when the database has no name for it; none for an address
+    /// in no country, and why it is unknown when it cannot be looked up.
+    fn country_of(&self, address: IpAddr) -> Result<Option<String>, String> {
+        let named = match &self.countries.database {
+            Ok(named) => named,
+            Err(problem) => return Err(problem.clone()),
+        };
+        match named.countries.lookup(address) {
+            Ok(Some(code)) => Ok(Some(match named.names.get(&code) {
+                Some(name) => name.to_string(),
+                None => code.to_string(),
+            })),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     /// The country the country database places `address` in, as words that
     /// follow the address in an alert: " (China)", nothing for an address in
     /// no country, or why its country is unknown.
     fn country_words(&self, address: IpAddr) -> String {
-        let named = match &self.countries.database {
-            Ok(named) => named,
-            Err(problem) => return format!(" (its country is unknown: {problem})"),
-        };
-        match named.countries.lookup(address) {
-            Ok(Some(code)) => match named.names.get(&code) {
-                Some(name) => format!(" ({name})"),
-                None => format!(" ({code})"),
-            },
-            Ok(None) => String::new(),
-            Err(error) => format!(" (its country is unknown: {error})"),
-        }
+        place_words(&self.country_of(address))
     }
 
     /// Alerts the owners, and `admin` themselves, to `admin`'s sign-in from
@@ -3382,7 +4222,9 @@ impl Service {
                     .get(name)
                     .is_some_and(|other| matches!(other.role, Role::Owner))
         };
-        self.alerts.raise(now, Topic::SignIns, &text, &reaches);
+        let owner = |name: &str| owns(store, name);
+        self.alerts
+            .raise(now, Topic::SignIns, &text, &reaches, &owner);
     }
 
     /// Whether the location checks are on: LOCATION_CHECKS when the
@@ -3421,15 +4263,16 @@ impl Service {
             time: now,
             place: atlas.place(address)?,
             devices: Vec::new(),
+            device: None,
         };
         Ok(Some((sighting, open)))
     }
 
     /// Scores an admin's sign-in from `address`: alerts on an unusual one,
-    /// and refuses an implausible one once the account is learned and not
-    /// on vacation. A check that cannot run is audited and lets the sign-in
-    /// on. What the sign-in shows is learned only once the whole sign-in
-    /// succeeds.
+    /// and refuses an implausible one once the account has enough history
+    /// and is not on vacation. A check that cannot run is audited and lets
+    /// the sign-in on. What the sign-in shows is recorded only once the
+    /// whole sign-in succeeds.
     fn check_admin_place(
         &mut self,
         admin: &str,
@@ -3461,27 +4304,25 @@ impl Service {
         if matches!(verdict, Verdict::Allow) {
             return Ok(None);
         }
-        let reasons: Vec<String> = score.reasons.iter().map(location::Reason::words).collect();
-        let reasons = reasons.join("; ");
-        let place = self.country_words(address);
-        let (outcome, text) = match verdict {
-            Verdict::Refuse => (
-                Outcome::Denied,
-                format!(
-                    "Refused {admin}'s sign-in to the panel from {from}{place}, scored {} of 100: \
-                     {reasons}",
-                    score.points
-                ),
-            ),
-            Verdict::Flag | Verdict::Allow => (
-                Outcome::Allowed,
-                format!(
-                    "{admin} signed in to the panel from {from}{place}, which is unusual, scored \
-                     {} of 100: {reasons}",
-                    score.points
-                ),
-            ),
+        let reason_list: Vec<String> = score.reasons.iter().map(location::Reason::words).collect();
+        let country = self.country_of(address);
+        let place = place_words(&country);
+        let alert = location_block(
+            &match verdict {
+                Verdict::Refuse => format!("Refused panel sign-in: {admin}"),
+                Verdict::Flag | Verdict::Allow => format!("Flagged panel sign-in: {admin}"),
+            },
+            &format!("{from}{place} · Score {}", score.points),
+            &reason_list,
+            None,
+        );
+        let outcome = match verdict {
+            Verdict::Refuse => Outcome::Denied,
+            Verdict::Flag | Verdict::Allow => Outcome::Allowed,
         };
+        let mut lines = vec![score_line(&country, score.points)];
+        lines.extend(reason_list.iter().map(|reason| capitalized(reason)));
+        let text = lines.join("\n");
         self.audit
             .record(now, admin, &from, "login.location", outcome, &text)?;
         let store = &self.store;
@@ -3491,14 +4332,16 @@ impl Service {
                     .get(name)
                     .is_some_and(|other| matches!(other.role, Role::Owner))
         };
-        self.alerts.raise(now, Topic::Locations, &text, &reaches);
+        let owner = |name: &str| owns(store, name);
+        self.alerts
+            .raise(now, Topic::Locations, &alert, &reaches, &owner);
         Ok(match verdict {
             Verdict::Refuse => Some(Response::LocationRefused),
             Verdict::Flag | Verdict::Allow => None,
         })
     }
 
-    /// Learns an admin's whole sign-in from `address`, when the location
+    /// Records an admin's whole sign-in from `address`, when the location
     /// checks are on; a failure is audited and changes nothing else, since
     /// the sign-in has already succeeded.
     fn learn_admin_place(&mut self, admin: &str, address: IpAddr, now: u64) -> Result<(), String> {
@@ -3508,7 +4351,13 @@ impl Service {
                     .learning
                     .history_mut(AccountKind::Admin, admin)
                     .learn(&sighting);
-                self.locations.learning.save()
+                self.locations.learning.save().and_then(|()| {
+                    self.forward(Forwarded::Sighting {
+                        kind: AccountKind::Admin,
+                        name: admin.to_owned(),
+                        sighting,
+                    })
+                })
             }
             Ok(None) => Ok(()),
             Err(error) => Err(error),
@@ -3521,7 +4370,7 @@ impl Service {
                 &address.to_string(),
                 "login.location",
                 Outcome::Allowed,
-                &format!("the sign-in could not be learned: {error}"),
+                &format!("the sign-in could not be recorded: {error}"),
             ),
         }
     }
@@ -3560,18 +4409,19 @@ impl Service {
         let sighting = Sighting {
             time: now,
             place: atlas.place(address)?,
-            devices: sign_in.devices.clone(),
+            devices: sign_in.device.legacy(),
+            device: Some(sign_in.device.clone()).filter(|device| !device.is_empty()),
         };
         Ok(Some((address, sighting, open)))
     }
 
-    /// Checks a VPN sign-in that ocserv's session script reports, and hands
+    /// Checks a VPN sign-in that ocserv's session script reports, and passes
     /// the verdict to `deliver`: alerts on an unusual sign-in, refuses an
-    /// implausible one once the account is learned and not on vacation, and
-    /// learns one that is let in. A check that cannot run lets the client
-    /// in, and the Live events page and the alerts say so. Nothing is
-    /// recorded or learned unless the verdict is delivered, since the script
-    /// lets the client in when no answer comes.
+    /// implausible one once the account has enough history and is not on
+    /// vacation, and records one that is let in. A check that cannot run lets
+    /// the client in, and the Live events page and the alerts say so. Nothing
+    /// is recorded unless the verdict is delivered, since the script lets the
+    /// client in when no reply comes.
     pub fn check_vpn_sign_in(
         &mut self,
         sign_in: &VpnSignIn,
@@ -3647,7 +4497,17 @@ impl Service {
                     .learning
                     .history_mut(AccountKind::Vpn, &sign_in.user)
                     .learn(&sighting);
-                self.locations.learning.save().err()
+                self.locations
+                    .learning
+                    .save()
+                    .and_then(|()| {
+                        self.forward(Forwarded::Sighting {
+                            kind: AccountKind::Vpn,
+                            name: sign_in.user.clone(),
+                            sighting,
+                        })
+                    })
+                    .err()
             }
             None => None,
         };
@@ -3663,40 +4523,38 @@ impl Service {
                 from,
                 score,
                 reasons,
-            } => format!(
-                "Refused {user}'s VPN sign-in from {from}{}, scored {score} of 100: {}. To allow \
-                 the place: {}",
-                self.address_words(from),
-                reasons.join("; "),
-                self.locations.users_page
+            } => location_block(
+                &format!("Refused: {user}"),
+                &format!("{from}{} · Score {score}", self.address_words(from)),
+                reasons,
+                Some(&format!("Allow or block: {}", self.locations.users_page)),
             ),
             What::LocationFlagged {
                 user,
                 from,
                 score,
                 reasons,
-            } => format!(
-                "{user} signed in to the VPN from {from}{}, which is unusual, scored {score} of \
-                 100: {}",
-                self.address_words(from),
-                reasons.join("; ")
+            } => location_block(
+                &format!("Flagged: {user}"),
+                &format!("{from}{} · Score {score}", self.address_words(from)),
+                reasons,
+                None,
             ),
             What::LocationUnchecked {
                 user,
-                from: Some(from),
+                from,
                 problem,
-            } => format!(
-                "The location check of {user}'s VPN sign-in from {from}{} could not run, so the \
-                 client was let in: {problem}",
-                self.address_words(from)
-            ),
-            What::LocationUnchecked {
-                user,
-                from: None,
-                problem,
-            } => format!(
-                "The location check of {user}'s VPN sign-in could not run, so the client was let \
-                 in: {problem}"
+            } => location_block(
+                &format!("Check failed: {user}"),
+                &match from {
+                    Some(from) => format!(
+                        "{from}{} · Signed in without a check",
+                        self.address_words(from)
+                    ),
+                    None => "Signed in without a check".to_owned(),
+                },
+                std::slice::from_ref(problem),
+                None,
             ),
             What::Connected { .. }
             | What::Disconnected { .. }
@@ -3704,8 +4562,10 @@ impl Service {
             | What::Banned { .. } => return,
         };
         self.events.add(event, None);
+        let store = &self.store;
+        let owner = |name: &str| owns(store, name);
         self.alerts
-            .raise(now, Topic::Locations, &text, &|_admin| true);
+            .raise(now, Topic::Locations, &text, &|_admin| true, &owner);
     }
 
     /// The country `address` lies in, as words that follow it in an alert.
@@ -3755,8 +4615,7 @@ impl Service {
         let environment = &self.locations.environment;
         if environment.on.is_some_and(|set| set != on) {
             return Ok(Response::Invalid {
-                message: "LOCATION_CHECKS sets this in the container's environment, which wins"
-                    .to_owned(),
+                message: "LOCATION_CHECKS sets this in the container's environment".to_owned(),
             });
         }
         if environment
@@ -3764,8 +4623,7 @@ impl Service {
             .is_some_and(|set| set != refresh_hours)
         {
             return Ok(Response::Invalid {
-                message: "LOCATION_REFRESH_HOURS sets this in the container's environment, which \
-                          wins"
+                message: "LOCATION_REFRESH_HOURS sets this in the container's environment"
                     .to_owned(),
             });
         }
@@ -3931,9 +4789,9 @@ impl Service {
     }
 
     /// Checks the rule and the countries asked for against the environment,
-    /// which wins, and against the admin's own address `from`, which the
-    /// rules must not drop; then loads them into the firewall and stores
-    /// them. What changed, in words, or why nothing did.
+    /// which overrides them, and against the admin's own address `from`,
+    /// which the rules must not drop; then loads them into the firewall and
+    /// stores them. What changed, in words, or why nothing did.
     fn change_countries(
         &mut self,
         rule: Option<&str>,
@@ -4002,7 +4860,7 @@ impl Service {
             if !input.admits(from, country.as_deref())? {
                 let place = match &country {
                     Some(code) => format!("{from} ({code})"),
-                    None => format!("{from}, which no country holds"),
+                    None => format!("{from}, which belongs to no country"),
                 };
                 return Ok(Err(format!(
                     "these rules would drop new connections from your own address, {place}, \
@@ -4016,7 +4874,7 @@ impl Service {
             )));
         }
         countries::write_stored(&self.countries.stored, &next)?;
-        Ok(Ok(country_detail(&effective)))
+        Ok(Ok(country_detail(&effective, &self.countries.database)))
     }
 
     /// A page of the audit log, for an owner with full access.
@@ -4200,7 +5058,7 @@ impl Service {
 
     /// Signs a certificate for `user` in `groups` the way `signing` says,
     /// records it, and audits it as `action`, with `verb` saying what was
-    /// done. A refused signing request is answered as invalid.
+    /// done. A refused signing request is reported as invalid.
     #[allow(clippy::too_many_arguments)]
     fn issue(
         &mut self,
@@ -4355,20 +5213,48 @@ impl Service {
         if let Err(refused) = self.owner_session(token, "settings.read", CHANGE_SETTINGS, now)? {
             return Ok(refused);
         }
+        let servers: Vec<String> = match self.membership() {
+            Some(member) => member
+                .cluster
+                .members
+                .iter()
+                .filter(|member| member.kind == crate::failover::Kind::Server)
+                .map(|member| member.name.clone())
+                .collect(),
+            None => Vec::new(),
+        };
+        // The entrypoint writes why it left single sign-on off at start
+        // beside the record of the settings.
+        let off = self.settings.state.with_file_name("oidc-unreachable");
+        let sign_on_off = match fs::read_to_string(&off) {
+            Ok(problem) => Some(problem.trim().to_owned()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("{}: {error}", off.display())),
+        };
         let Some(state) = server_settings::read_state(&self.settings.state)? else {
-            return Ok(Response::ServerSettings { settings: None });
+            return Ok(Response::ServerSettings {
+                settings: None,
+                servers,
+                sign_on_off,
+            });
         };
         let stored = server_settings::read_stored(&self.settings.stored)?;
         let mut settings = Vec::new();
         for (name, apply, source, running) in state {
-            if spec_of(&name).is_none() {
+            let Some(spec) = spec_of(&name) else {
                 return Err(format!(
                     "{} names {name}, which this panel does not know",
                     self.settings.state.display()
                 ));
-            }
+            };
+            // The web process receives only whether a secret is stored.
+            let secret = spec.kind == server_settings::Kind::Secret;
             settings.push(Setting {
-                stored: stored.get(&name).cloned(),
+                stored: match stored.get(&name) {
+                    Some(_) if secret => Some("set".to_owned()),
+                    Some(value) => Some(value.clone()),
+                    None => None,
+                },
                 name,
                 apply,
                 source,
@@ -4377,6 +5263,8 @@ impl Service {
         }
         Ok(Response::ServerSettings {
             settings: Some(settings),
+            servers,
+            sign_on_off,
         })
     }
 
@@ -4405,7 +5293,7 @@ impl Service {
         };
         let from = session.from.to_string();
         match outcome {
-            Ok((detail, reloaded)) => {
+            Ok((detail, effect)) => {
                 self.audit.record(
                     now,
                     &session.admin,
@@ -4414,7 +5302,7 @@ impl Service {
                     Outcome::Allowed,
                     &detail,
                 )?;
-                Ok(Response::ServerSettingsSaved { reloaded })
+                Ok(Response::ServerSettingsSaved { effect })
             }
             Err(message) => {
                 self.audit.record(
@@ -4430,34 +5318,106 @@ impl Service {
         }
     }
 
+    /// Offers `group` at sign-in, under `label` when it is not empty and not
+    /// the group's own name, or stops offering it, by storing the whole
+    /// SIGN_IN_GROUPS list through the same checks the Settings page uses.
+    fn set_sign_in_group(
+        &mut self,
+        token: &str,
+        csrf: &str,
+        group: &str,
+        offered: bool,
+        label: &str,
+        now: u64,
+    ) -> Result<Response, String> {
+        let mut groups = self.sign_in_offer()?.groups;
+        let label = label.trim();
+        let label = (!label.is_empty() && label != group).then(|| label.to_owned());
+        match (groups.iter().position(|(name, _)| name == group), offered) {
+            (Some(index), true) => groups[index].1 = label,
+            (Some(index), false) => {
+                groups.remove(index);
+            }
+            (None, true) => groups.push((group.to_owned(), label)),
+            (None, false) => {}
+        }
+        let text = server_settings::sign_in_groups_text(&groups);
+        self.set_server_settings(token, csrf, &[("SIGN_IN_GROUPS".to_owned(), text)], now)
+    }
+
+    /// The groups offered at sign-in as the panel changes them: the list it
+    /// stored when the panel may change it, else the one the server uses.
+    fn sign_in_offer(&self) -> Result<SignInOffer, String> {
+        let Some(state) = server_settings::read_state(&self.settings.state)? else {
+            return Ok(SignInOffer {
+                groups: Vec::new(),
+                known: false,
+                locked: Some(
+                    "The server uses its own configuration file, which sets the groups offered \
+                     at sign-in."
+                        .to_owned(),
+                ),
+            });
+        };
+        let Some((_, _, source, running)) = state.iter().find(|line| line.0 == "SIGN_IN_GROUPS")
+        else {
+            return Err(format!(
+                "{} has no line for SIGN_IN_GROUPS",
+                self.settings.state.display()
+            ));
+        };
+        let stored = server_settings::read_stored(&self.settings.stored)?;
+        let text = match stored.get("SIGN_IN_GROUPS") {
+            Some(text) if source.is_open() => text.as_str(),
+            Some(_) | None => running.as_str(),
+        };
+        Ok(SignInOffer {
+            groups: server_settings::sign_in_groups(text)?,
+            known: !matches!(source, Source::Override(_) | Source::Image),
+            locked: source.locked_text(),
+        })
+    }
+
     /// Checks and stores `values`, then builds the configuration again and
     /// reloads ocserv when a reload applies the change. A value the builder
     /// or ocserv refuses leaves the stored values as they were.
     fn change_settings(&mut self, values: &[(String, String)]) -> Result<SettingsOutcome, String> {
         let Some(state) = server_settings::read_state(&self.settings.state)? else {
             return Ok(Err(
-                "the server runs its own configuration file, so its settings are changed there"
-                    .to_owned(),
+                "the server uses its own configuration file; change its settings there".to_owned(),
             ));
         };
         let before = server_settings::read_stored(&self.settings.stored)?;
         let mut stored = before.clone();
         let mut changes = Vec::new();
+        // Whether a changed setting waits for the next start.
+        let mut waits = false;
         for (name, value) in values {
             let Some(spec) = spec_of(name) else {
                 return Ok(Err(format!("{name} is not a setting this page changes")));
             };
-            let Some((_, _, source, running)) = state.iter().find(|line| line.0 == *name) else {
+            let Some((_, apply, source, running)) = state.iter().find(|line| line.0 == *name)
+            else {
                 return Err(format!(
                     "{} has no line for {name}",
                     self.settings.state.display()
                 ));
             };
+            if *source == Source::Image {
+                return Ok(Err(format!(
+                    "{name} needs the image built with single sign-on, published with the -oidc tags"
+                )));
+            }
             if !source.is_open() {
                 return Ok(Err(format!(
                     "{name} is set by {}, so the panel cannot change it",
                     source_text(source)
                 )));
+            }
+            // A secret is never shown, so its empty field keeps it.
+            let secret = spec.kind == server_settings::Kind::Secret;
+            if secret && value.trim().is_empty() {
+                continue;
             }
             let next = match server_settings::check(spec, value) {
                 Ok(Some(value)) if !(*source == Source::Default && value == *running) => {
@@ -4469,9 +5429,14 @@ impl Service {
             if stored.get(name) == next.as_ref() {
                 continue;
             }
+            waits |= *apply == server_settings::Apply::Start;
             match next {
                 Some(value) => {
-                    changes.push(format!("set {name} to {value}"));
+                    changes.push(if secret {
+                        format!("set {name}")
+                    } else {
+                        format!("set {name} to {value}")
+                    });
                     stored.insert(name.clone(), value);
                 }
                 None => {
@@ -4480,8 +5445,20 @@ impl Service {
                 }
             }
         }
+        // A secret goes with the server or provider it belongs to.
+        for (owner, secret) in [
+            ("RADIUS_SERVER", "RADIUS_SECRET"),
+            ("OIDC_ISSUER", "OIDC_CLIENT_SECRET"),
+        ] {
+            if effective(owner, &stored, &state)?.is_empty() && stored.remove(secret).is_some() {
+                changes.push(format!("removed {secret} with {owner}"));
+            }
+        }
         if changes.is_empty() {
-            return Ok(Ok(("nothing changed".to_owned(), false)));
+            return Ok(Ok((
+                "nothing changed".to_owned(),
+                SettingsEffect::Unchanged,
+            )));
         }
         if effective("TUNNEL_MODE", &stored, &state)? == "split-include"
             && effective("TUNNEL_ROUTES", &stored, &state)?.is_empty()
@@ -4490,15 +5467,34 @@ impl Service {
                 "split-include needs at least one network in TUNNEL_ROUTES".to_owned(),
             ));
         }
+        if let Some(problem) = sign_in_problem(&stored, &state)? {
+            return Ok(Err(problem));
+        }
+        if let Some(problem) = metrics_problem(&stored, &state, &self.other_ports)? {
+            return Ok(Err(problem));
+        }
+        if let Some(problem) = backup_problem(&stored, &state) {
+            return Ok(Err(problem));
+        }
+        if let Some(problem) = quota_problem(&stored, &state) {
+            return Ok(Err(problem));
+        }
+        if let Some(problem) = onboarding_problem(&stored, &state) {
+            return Ok(Err(problem));
+        }
         server_settings::write_stored(&self.settings.stored, &stored)?;
         match self.apply_settings() {
             Ok(true) => Ok(Ok((
                 format!("{}; applied with a reload", changes.join("; ")),
-                true,
+                SettingsEffect::Reloaded,
+            ))),
+            Ok(false) if waits => Ok(Ok((
+                format!("{}; applies at the next start", changes.join("; ")),
+                SettingsEffect::NextStart,
             ))),
             Ok(false) => Ok(Ok((
-                format!("{}; applies at the next start", changes.join("; ")),
-                false,
+                format!("{}; applied at once", changes.join("; ")),
+                SettingsEffect::AtOnce,
             ))),
             Err(error) => {
                 server_settings::write_stored(&self.settings.stored, &before)?;
@@ -4822,7 +5818,7 @@ impl Service {
         ];
         if parsed.contains(session.from) {
             return refused(format!(
-                "{parsed} holds your own address, {}, and blocking it would lock you out",
+                "{parsed} includes your own address, {}, and blocking it would lock you out",
                 session.from
             ));
         }
@@ -4832,7 +5828,7 @@ impl Service {
             .find(|kept| parsed.contains(**kept))
         {
             return refused(format!(
-                "{parsed} holds {kept}, which the firewall always admits"
+                "{parsed} includes {kept}, which the firewall always allows"
             ));
         }
         let until = match hours {
@@ -4891,6 +5887,12 @@ impl Service {
                 }
             });
         }
+        self.end_sessions_in(&network)
+    }
+
+    /// Ends every VPN session whose client's address is in `network`, and
+    /// gives how many ended.
+    fn end_sessions_in(&mut self, network: &Network) -> Result<usize, String> {
         let mut ended = 0;
         for vpn in self.control.sessions()? {
             let Some(remote) = vpn.remote_ip.as_deref() else {
@@ -4964,8 +5966,12 @@ impl Service {
         Ok(Response::Done)
     }
 
-    /// Lifts the blocks whose time ran out by `now`.
+    /// Lifts the blocks whose time ran out by `now`. A replica leaves this
+    /// to its primary, whose lifted block reaches it with the blocklist.
     pub fn expire_blocks(&mut self, now: u64) -> Result<(), String> {
+        if self.is_replica() {
+            return Ok(());
+        }
         for lifted in self.blocklist.expire(now)? {
             self.firewall.unblock(&Network::parse(&lifted.network)?)?;
             self.audit.record(
@@ -4981,11 +5987,18 @@ impl Service {
     }
 
     /// Counts ocserv's ban of `address`, and blocks it when the bans within
-    /// the window reach the count.
+    /// the window reach the count. A replica sends the ban to its primary to
+    /// count, whose block reaches it with the blocklist.
     fn count_ban(&mut self, address: &str, now: u64) -> Result<(), String> {
-        let address = address
-            .parse::<IpAddr>()
-            .map_err(|error| format!("ocserv banned '{address}', not an IP address: {error}"))?;
+        if self.is_replica() {
+            return self.forward(Forwarded::Ban {
+                address: address.to_owned(),
+                at: now,
+            });
+        }
+        let address = address.parse::<IpAddr>().map_err(|error| {
+            format!("the VPN server banned '{address}', which is not an IP address: {error}")
+        })?;
         let Some(block) = self.blocklist.count_ban(address, now, &self.docker_hosts)? else {
             return Ok(());
         };
@@ -5005,7 +6018,10 @@ impl Service {
             self.country_words(address),
             blocklist::hours_text(self.blocklist.auto().duration / 3600)
         );
-        self.alerts.raise(now, Topic::Blocks, &text, &|_admin| true);
+        let store = &self.store;
+        let owner = |name: &str| owns(store, name);
+        self.alerts
+            .raise(now, Topic::Blocks, &text, &|_admin| true, &owner);
         Ok(())
     }
 
@@ -5056,6 +6072,36 @@ impl Service {
         Ok((config, directories, server))
     }
 
+    /// Brings the site rules' routes up to date: the server's, by building
+    /// the configuration again and reloading ocserv when they changed, and
+    /// those in the users' and groups' files, which ocserv reads at each
+    /// connection. A server that runs its own configuration file keeps it.
+    fn sync_site_routes(&mut self) -> Result<(), String> {
+        if server_settings::read_state(&self.settings.state)?.is_some() {
+            self.apply_settings()?;
+        }
+        let (config, directories, _server) = self.server_settings()?;
+        let users: Vec<(String, Vec<String>)> = self
+            .users
+            .list()?
+            .into_iter()
+            .map(|user| (user.name, user.groups))
+            .collect();
+        let rules: Vec<(End, End)> = self
+            .sites
+            .rules()
+            .iter()
+            .map(|rule| (rule.from.clone(), rule.to.clone()))
+            .collect();
+        let server_routes: Vec<String> = config
+            .values("route")
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        site_routes::sync_files(&rules, &directories, &users, &server_routes)?;
+        Ok(())
+    }
+
     /// Brings the firewall's site-to-site part up to date with the rules,
     /// the published networks, the pools and the sessions.
     fn sync_sites(&mut self) -> Result<(), String> {
@@ -5101,6 +6147,7 @@ impl Service {
             groups,
             server,
             readable: directories.groups.is_some(),
+            sign_in: self.sign_in_offer()?,
         })
     }
 
@@ -5148,15 +6195,16 @@ impl Service {
     }
 
     /// Replaces a user's or group's settings, or removes its settings file
-    /// when `form` is none. ocserv reads the file at the user's next
-    /// connection.
+    /// when `form` is none. With `section`, `form` is that tab's alone: its
+    /// fields replace the saved ones and every other setting is kept. ocserv
+    /// reads the file at the user's next connection.
     fn set_overrides(
         &mut self,
         token: &str,
         csrf: &str,
-        owner: Owner,
-        name: &str,
+        (owner, name): (Owner, &str),
         form: Option<&OverridesForm>,
+        section: Option<Section>,
         now: u64,
     ) -> Result<Response, String> {
         let action = match (owner, form) {
@@ -5191,7 +6239,20 @@ impl Service {
                 }
                 format!("removed the settings of {} {name}", owner.noun())
             }
-            Some(form) => {
+            Some(posted) => {
+                let form = match section {
+                    None => posted.clone(),
+                    Some(section) => {
+                        let saved = match directories.read(owner, name)? {
+                            Some(saved) => saved.form(),
+                            None => OverridesForm::default(),
+                        };
+                        match saved.with_section(section, posted) {
+                            Ok(form) => form,
+                            Err(message) => return refused(message),
+                        }
+                    }
+                };
                 let pool = overrides::pool(&config)?;
                 let pool6 = match config.last(&["ipv6-network"]) {
                     Some(text) => Some(
@@ -5211,7 +6272,7 @@ impl Service {
                     local: &self.local_networks,
                 };
                 let taken = directories.fixed_addresses(name)?;
-                let settings = match overrides::check(form, owner, &context, &taken) {
+                let settings = match overrides::check(&form, owner, &context, &taken) {
                     Ok(settings) => settings,
                     Err(message) => return refused(message),
                 };
@@ -5232,8 +6293,150 @@ impl Service {
             &detail,
         )?;
         self.sync_sites().map_err(|error| {
-            format!("the settings are saved, but the firewall could not take them in: {error}")
+            format!("the settings are saved, but the firewall could not apply them: {error}")
         })?;
+        self.sync_site_routes().map_err(|error| {
+            format!(
+                "the settings are saved, but the site rules' routes could not be updated: {error}"
+            )
+        })?;
+        Ok(Response::Done)
+    }
+
+    /// A user's or group's own data allowance and last day, and for a user
+    /// the ones that apply to them, each with where it comes from.
+    fn get_limit(
+        &mut self,
+        token: &str,
+        owner: Owner,
+        name: &str,
+        now: u64,
+    ) -> Result<Response, String> {
+        if self.full_session(token, now).is_none() {
+            return Ok(Response::Denied);
+        }
+        if let Err(message) = overrides::check_owner_name(name, owner) {
+            return Ok(Response::Invalid { message });
+        }
+        let quotas = Quotas::read(&self.quotas.place.limits)?;
+        let own = match owner {
+            Owner::User => quotas.users.get(name),
+            Owner::Group => quotas.groups.get(name),
+        };
+        let mut view = LimitView {
+            own: match own {
+                Some(limit) => limit.form(),
+                None => Limit::default().form(),
+            },
+            applies: Vec::new(),
+            last_day: None,
+        };
+        if owner == Owner::User {
+            let Some(user) = self
+                .users
+                .list()?
+                .into_iter()
+                .find(|user| user.name == name)
+            else {
+                return Ok(Response::Invalid {
+                    message: format!("there is no user named {name}"),
+                });
+            };
+            let rules = self.quota_rules()?;
+            let when = When::at(&self.quotas.place.zone, now)?;
+            let verdict = quota::verdict(
+                &quotas,
+                &self.quotas.usage,
+                &rules,
+                name,
+                &user.groups,
+                when,
+            );
+            view.applies = verdict
+                .standings
+                .iter()
+                .map(|standing| AppliedLimit {
+                    what: standing.applies.allowance.words(),
+                    from: standing.applies.from.words(),
+                    usage: Some(allowance_use(standing, &rules)),
+                })
+                .collect();
+            view.last_day = quotas
+                .last_day(name, &user.groups)
+                .map(|(day, from)| AppliedLimit {
+                    what: day,
+                    from: from.words(),
+                    usage: None,
+                });
+        }
+        Ok(Response::Limit {
+            view: Box::new(view),
+        })
+    }
+
+    /// Sets a user's or group's data allowance and last day; an empty field
+    /// clears that one.
+    fn set_limit(
+        &mut self,
+        token: &str,
+        csrf: &str,
+        owner: Owner,
+        name: &str,
+        form: &LimitForm,
+        now: u64,
+    ) -> Result<Response, String> {
+        let action = match owner {
+            Owner::User => "vpn.user.limit",
+            Owner::Group => "vpn.group.limit",
+        };
+        let session = match self.operating_session(token, csrf, action, now)? {
+            Ok(session) => session,
+            Err(refusal) => return Ok(refusal),
+        };
+        let refused = |message: String| Ok(Response::Invalid { message });
+        if let Err(message) = overrides::check_owner_name(name, owner) {
+            return refused(message);
+        }
+        if owner == Owner::User && !self.users.list()?.iter().any(|user| user.name == name) {
+            return refused(format!("there is no user named {name}"));
+        }
+        let limit = match Limit::from_form(form) {
+            Ok(limit) => limit,
+            Err(message) => return refused(message),
+        };
+        let detail = format!(
+            "set the data allowance and last day of {} {name}: {}",
+            owner.noun(),
+            limit.describe()
+        );
+        let mut quotas = Quotas::read(&self.quotas.place.limits)?;
+        let counted = quotas.any_allowance();
+        let limits = match owner {
+            Owner::User => &mut quotas.users,
+            Owner::Group => &mut quotas.groups,
+        };
+        Quotas::set(limits, name, limit);
+        quotas.write(&self.quotas.place.limits)?;
+        self.audit.record(
+            now,
+            &session.admin,
+            &session.from.to_string(),
+            action,
+            Outcome::Allowed,
+            &detail,
+        )?;
+        // ocserv reports traffic every REPORT_SECONDS while an allowance
+        // is set, as the configuration it is given says.
+        if counted != quotas.any_allowance()
+            && server_settings::read_state(&self.settings.state)?.is_some()
+        {
+            self.apply_settings().map_err(|error| {
+                format!(
+                    "the allowance is saved, but the VPN server's traffic reports could not be \
+                     updated: {error}"
+                )
+            })?;
+        }
         Ok(Response::Done)
     }
 
@@ -5311,7 +6514,7 @@ impl Service {
         if self.firewall.backend() == Backend::Iptables && (names_group(&from) || names_group(&to))
         {
             return refused(
-                "this container's firewall is legacy iptables, whose rules can name networks only"
+                "this container's firewall is legacy iptables, and its rules can name networks only"
                     .to_owned(),
             );
         }
@@ -5345,6 +6548,9 @@ impl Service {
             Outcome::Allowed,
             &format!("let {described}"),
         )?;
+        self.sync_site_routes().map_err(|error| {
+            format!("the rule is added, but the routes it gives could not be written: {error}")
+        })?;
         Ok(Response::Done)
     }
 
@@ -5381,6 +6587,9 @@ impl Service {
             Outcome::Allowed,
             &format!("stopped letting {described}"),
         )?;
+        self.sync_site_routes().map_err(|error| {
+            format!("the rule is removed, but the routes it gave could not be taken back: {error}")
+        })?;
         Ok(Response::Done)
     }
 
@@ -5439,7 +6648,7 @@ impl Service {
 
     /// The live session for `token` when `csrf` is its CSRF token, it has
     /// full access, and its admin may change the server: an owner or an
-    /// operator. Otherwise the refusal to answer with.
+    /// operator. Otherwise the refusal to reply with.
     fn operating_session(
         &mut self,
         token: &str,
@@ -5471,7 +6680,7 @@ impl Service {
     }
 
     /// The live session for `token` when it has full access and its admin
-    /// is an owner; otherwise the refusal to answer with, which is audited
+    /// is an owner; otherwise the refusal to reply with, which is audited
     /// as `action` when the admin is not an owner.
     fn owner_session(
         &mut self,
@@ -5500,7 +6709,7 @@ impl Service {
     }
 
     /// The live session for `token` when `csrf` is its CSRF token; otherwise
-    /// the refusal to answer with.
+    /// the refusal to reply with.
     fn checked_session(
         &mut self,
         token: &str,
@@ -5518,7 +6727,7 @@ impl Service {
                 &session.from.to_string(),
                 action,
                 Outcome::Denied,
-                "the request did not carry the session's CSRF token",
+                "the request did not include the session's CSRF token",
             )?;
             return Ok(Err(Response::Denied));
         }
@@ -5606,13 +6815,33 @@ fn mail_from_entry(
     Ok(server)
 }
 
-/// The country rules in force, in words, for the audit log.
-fn country_detail(effective: &countries::Effective) -> String {
-    let listed = countries::codes(&effective.countries).join(", ");
+/// The country rules in force, in words, for the audit log. Each country is
+/// named as the country database names it, by its code when the database
+/// has no name for it, and by codes with the reason when no database is
+/// loaded.
+fn country_detail(
+    effective: &countries::Effective,
+    database: &Result<countries::Named, String>,
+) -> String {
+    let codes = countries::codes(&effective.countries);
+    let listed = match database {
+        Ok(named) => codes
+            .iter()
+            .map(|code| match named.names.get(code) {
+                Some(name) => name.clone(),
+                None => code.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        Err(problem) => format!(
+            "{} (by code, since the country database is not loaded: {problem})",
+            codes.join(", ")
+        ),
+    };
     match effective.rule.as_str() {
         "block" => format!("blocked {listed} at the firewall"),
         "allow" => format!("allowed only {listed} at the firewall"),
-        _ if listed.is_empty() => "turned the country rules off".to_owned(),
+        _ if codes.is_empty() => "turned the country rules off".to_owned(),
         _ => format!("turned the country rules off, keeping {listed} listed"),
     }
 }
@@ -5622,6 +6851,7 @@ fn source_text(source: &Source) -> String {
     match source {
         Source::Environment => "the container's environment".to_owned(),
         Source::Override(by) => by.clone(),
+        Source::Image => "the image's build".to_owned(),
         Source::Panel | Source::Default => "the panel".to_owned(),
     }
 }
@@ -5640,6 +6870,100 @@ fn group_names(
     }
     names.sort();
     Ok(names)
+}
+
+/// Why the plain metrics port the settings would leave stops the next start,
+/// as the panel's start refuses it: a port without networks, networks
+/// without a port, or a port one of `ports` already uses; none when it is
+/// fine.
+fn metrics_problem(
+    stored: &BTreeMap<String, String>,
+    state: &[StateLine],
+    ports: &[(u16, &'static str)],
+) -> Result<Option<String>, String> {
+    let port = effective("METRICS_PORT", stored, state)?;
+    let networks = effective("METRICS_NETWORKS", stored, state)?;
+    if port.is_empty() {
+        return Ok((!networks.is_empty()).then(|| {
+            "METRICS_NETWORKS needs METRICS_PORT, the port those networks reach".to_owned()
+        }));
+    }
+    if networks.is_empty() {
+        return Ok(Some(
+            "METRICS_PORT needs METRICS_NETWORKS, the networks that may reach it".to_owned(),
+        ));
+    }
+    Ok(ports
+        .iter()
+        .find(|(used, _)| used.to_string() == port)
+        .map(|(_, whose)| {
+            format!("{port} is already {whose} port; choose another for METRICS_PORT")
+        }))
+}
+
+/// Why the backup settings would leave a value outside its range, as
+/// backups and restores read them; none when every one is in range.
+fn backup_problem(stored: &BTreeMap<String, String>, state: &[StateLine]) -> Option<String> {
+    crate::backup::Limits::read(&|name| effective(name, stored, state).map(Some)).err()
+}
+
+/// Why the quota settings would leave a value the counting cannot read;
+/// none when every one is one of its choices or in its range.
+fn quota_problem(stored: &BTreeMap<String, String>, state: &[StateLine]) -> Option<String> {
+    crate::quota::Rules::read(&|name| effective(name, stored, state).map(Some)).err()
+}
+
+/// Why the onboarding settings would leave a setup link's lifetime outside
+/// its range; none when it is in range.
+fn onboarding_problem(stored: &BTreeMap<String, String>, state: &[StateLine]) -> Option<String> {
+    crate::onboarding::link_hours(&|name| effective(name, stored, state).map(Some)).err()
+}
+
+/// Why the sign-in settings `stored` contains would stop the next start, or
+/// none: a setting that needs a RADIUS server or an OIDC issuer without it,
+/// a server without its secret, an issuer without its client, or RADIUS
+/// checking passwords while AUTH_MODE requires a certificate alone.
+fn sign_in_problem(
+    stored: &BTreeMap<String, String>,
+    state: &[StateLine],
+) -> Result<Option<String>, String> {
+    let radius = effective("RADIUS_SERVER", stored, state)?;
+    let oidc = effective("OIDC_ISSUER", stored, state)?;
+    for (owner, set, needs) in [
+        ("RADIUS_SERVER", &radius, NEEDS_RADIUS),
+        ("OIDC_ISSUER", &oidc, NEEDS_OIDC),
+    ] {
+        if set.is_empty()
+            && let Some(name) = needs.iter().find(|name| stored.contains_key(**name))
+        {
+            return Ok(Some(format!(
+                "{name} needs {owner}: set {owner} too, or return {name} to its default"
+            )));
+        }
+    }
+    if !radius.is_empty() {
+        if effective("RADIUS_SECRET", stored, state)?.is_empty() {
+            return Ok(Some(
+                "RADIUS_SERVER needs the secret it shares with this server in RADIUS_SECRET"
+                    .to_owned(),
+            ));
+        }
+        if effective("RADIUS_SIGN_IN", stored, state)? == "true"
+            && effective("AUTH_MODE", stored, state)? == "certificate"
+        {
+            return Ok(Some(
+                "RADIUS_SIGN_IN checks passwords, which AUTH_MODE=certificate does not ask for"
+                    .to_owned(),
+            ));
+        }
+    }
+    if !oidc.is_empty() && effective("OIDC_CLIENT_ID", stored, state)?.is_empty() {
+        return Ok(Some(
+            "OIDC_ISSUER needs the client registered with the provider in OIDC_CLIENT_ID"
+                .to_owned(),
+        ));
+    }
+    Ok(None)
 }
 
 /// The value `name` will have at the next start: the stored one, else the
@@ -5696,21 +7020,20 @@ fn summary(admin: &Admin, now: u64, vacation_until: Option<u64>) -> AdminSummary
     }
 }
 
-/// Why `admin` has no room for a passkey named `name`, if they have none: the
-/// name must be valid and not one of their other passkeys', and they must
-/// have fewer than the most an admin may have.
-fn passkey_room(admin: &Admin, name: &str) -> Option<String> {
+/// Why an account with `passkeys` has no room for one named `name`, if it
+/// has none: the name must be valid and not one of its other passkeys', and
+/// it must have fewer than the most an account may have.
+fn passkey_room(passkeys: &[StoredPasskey], name: &str) -> Option<String> {
     if let Some(problem) = passkey::name_problem(name) {
         return Some(problem);
     }
-    if admin.passkeys.len() >= passkey::MAX_PASSKEYS {
+    if passkeys.len() >= passkey::MAX_PASSKEYS {
         return Some(format!(
             "an account has at most {} passkeys; remove one first",
             passkey::MAX_PASSKEYS
         ));
     }
-    if admin
-        .passkeys
+    if passkeys
         .iter()
         .any(|stored| passkey::same_name(&stored.name, name))
     {
@@ -5750,6 +7073,113 @@ fn role_word(role: Role) -> &'static str {
         Role::Operator => "operator",
         Role::Viewer => "viewer",
     }
+}
+
+/// How much of the allowance `standing` is about its user has used, as
+/// `rules` count it.
+fn allowance_use(standing: &quota::Standing, rules: &quota::Rules) -> AllowanceUse {
+    let percent = standing.used.saturating_mul(100) / standing.limit().max(1);
+    let level = match (standing.reached(), standing.passed(rules.warn_percent)) {
+        (true, _) => "over",
+        (false, true) => "warn",
+        (false, false) => "ok",
+    };
+    AllowanceUse {
+        used: format!(
+            "{} of {} GB",
+            quota::gb_text(standing.used),
+            standing.applies.allowance.gb_text()
+        ),
+        period: quota::period_words(standing.applies.allowance.per, rules.periods).to_owned(),
+        from: standing.applies.from.words(),
+        percent,
+        level: level.to_owned(),
+    }
+}
+
+/// A location check's finding as an alert's block: its first two lines,
+/// then one reason a line, then the link to act on it when there is one.
+fn location_block(first: &str, second: &str, reasons: &[String], link: Option<&str>) -> String {
+    let reasons = reasons
+        .iter()
+        .map(|reason| format!("• {}", capitalized(reason)));
+    let lines: Vec<String> = [first.to_owned(), second.to_owned()]
+        .into_iter()
+        .chain(reasons)
+        .chain(link.map(str::to_owned))
+        .collect();
+    lines.join("\n")
+}
+
+/// A country as the words that follow an address in an alert: " (China)",
+/// nothing for an address in no country, or why its country is unknown.
+fn place_words(country: &Result<Option<String>, String>) -> String {
+    match country {
+        Ok(Some(name)) => format!(" ({name})"),
+        Ok(None) => String::new(),
+        Err(problem) => format!(" (its country is unknown: {problem})"),
+    }
+}
+
+/// The first line of a location check's audit entry: the country and the
+/// score, as "China · Score 85"; the score alone for an address in no
+/// country.
+fn score_line(country: &Result<Option<String>, String>, points: u32) -> String {
+    match country {
+        Ok(Some(name)) => format!("{name} · Score {points}"),
+        Ok(None) => format!("Score {points}"),
+        Err(problem) => format!("Country unknown: {problem} · Score {points}"),
+    }
+}
+
+/// `text` with its first letter capitalized.
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// The address an event names, if any.
+fn event_address(logged: &Logged) -> Option<&str> {
+    match &logged.event.what {
+        What::Connected { from, .. }
+        | What::Disconnected { from, .. }
+        | What::SignInFailed { from, .. }
+        | What::LocationUnchecked { from, .. } => from.as_deref(),
+        What::Banned { address, .. } => Some(address.as_str()),
+        What::LocationRefused { from, .. } | What::LocationFlagged { from, .. } => {
+            Some(from.as_str())
+        }
+    }
+}
+
+/// Whether the admin named `name` in `store` is an owner.
+fn owns(store: &Store, name: &str) -> bool {
+    store
+        .get(name)
+        .is_some_and(|admin| matches!(admin.role, Role::Owner))
+}
+
+/// The groups of the VPN user `name`: those the password file gives them,
+/// or for a user it does not list, as RADIUS and single sign-on users are,
+/// the groups their `sessions` signed in to.
+fn groups_of(name: &str, users: &[vpnusers::VpnUser], sessions: &[VpnSession]) -> Vec<String> {
+    if let Some(user) = users.iter().find(|user| user.name == name) {
+        return user.groups.clone();
+    }
+    let mut groups: Vec<String> = Vec::new();
+    for group in sessions
+        .iter()
+        .filter(|session| session.user == name)
+        .filter_map(|session| session.group.clone())
+    {
+        if !groups.contains(&group) {
+            groups.push(group);
+        }
+    }
+    groups
 }
 
 fn role_with_article(role: Role) -> &'static str {
@@ -5930,6 +7360,54 @@ mod tests {
     const LAN: &str = "192.168.1.20";
     const VPN: &str = "192.168.255.40";
     const DOCKER_HOST: &str = "10.89.0.1";
+    /// The user portal's origin in the fixture, which setup links begin with.
+    const PORTAL_ORIGIN: &str = "https://vpn.example.com:8444";
+
+    /// The port of `PORTAL_ORIGIN`, which portal passkeys are bound to.
+    const PORTAL_PORT: u16 = 8444;
+
+    /// An email the fixture's stand-in sent: its address, subject and text.
+    type Mailed = (String, String, String);
+
+    thread_local! {
+        /// The emails the fixture's stand-in sent on this thread.
+        static MAILED: std::cell::RefCell<Vec<Mailed>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
+
+    /// The fixture's stand-in for sending an email, which keeps it for the
+    /// test to read.
+    fn keep_mail(
+        _server: &crate::alerts::MailServer,
+        address: &str,
+        subject: &str,
+        text: &str,
+        _hello: &crate::config::Host,
+    ) -> Result<(), String> {
+        MAILED.with(|mailed| {
+            mailed
+                .borrow_mut()
+                .push((address.to_owned(), subject.to_owned(), text.to_owned()));
+        });
+        Ok(())
+    }
+
+    /// A stand-in for a mail server that refuses every email.
+    fn refuse_mail(
+        _server: &crate::alerts::MailServer,
+        _address: &str,
+        _subject: &str,
+        _text: &str,
+        _hello: &crate::config::Host,
+    ) -> Result<(), String> {
+        Err("the mail server refused the message".to_owned())
+    }
+
+    /// Takes the emails the stand-in sent on this thread.
+    fn mailed() -> Vec<Mailed> {
+        MAILED.with(std::cell::RefCell::take)
+    }
 
     /// Writes the configuration ocserv runs with into `dir`, with a
     /// one-time password file in its sign-in method when `codes`.
@@ -6008,7 +7486,14 @@ mod tests {
                  IDLE_TIMEOUT\treload\tOCSERV_CONF_IDLE_TIMEOUT\t\n\
                  NAT\tstart\tdefault\ttrue\n\
                  TUNNEL_MODE\tstart\tdefault\tall\n\
-                 TUNNEL_ROUTES\tstart\tdefault\t\n",
+                 TUNNEL_ROUTES\tstart\tdefault\t\n\
+                 SIGN_IN_GROUPS\treload\tdefault\t\n\
+                 AUTH_MODE\tstart\tdefault\tpassword\n\
+                 RADIUS_SERVER\tstart\tdefault\t\n\
+                 RADIUS_SECRET\tstart\tdefault\t\n\
+                 RADIUS_SIGN_IN\tstart\tdefault\ttrue\n\
+                 OIDC_ISSUER\tstart\tdefault\t\n\
+                 OIDC_CLIENT_ID\tstart\tdefault\t\n",
             )
             .unwrap();
             let renderer = server_settings::Fake {
@@ -6094,8 +7579,15 @@ mod tests {
                     )
                     .unwrap(),
                     passkeys: passkey::relying_party(
+                        passkey::PANEL_NAME,
                         &crate::config::Host::Name("vpn.example.com".to_owned()),
                         8443,
+                        std::time::Duration::from_secs(300),
+                    ),
+                    portal_passkeys: passkey::relying_party(
+                        passkey::PORTAL_NAME,
+                        &crate::config::Host::Name("vpn.example.com".to_owned()),
+                        PORTAL_PORT,
                         std::time::Duration::from_secs(300),
                     ),
                     locations: Locations {
@@ -6107,6 +7599,40 @@ mod tests {
                         wake: None,
                         last: None,
                         users_page: "https://vpn.example.com:8443/users".to_owned(),
+                    },
+                    failover: None,
+                    metrics_tokens: crate::metrics::Tokens::open(
+                        &dir.path().join("metrics-tokens.json"),
+                    )
+                    .unwrap(),
+                    read_drops: || Counter::Read {
+                        packets: 5,
+                        bytes: 300,
+                    },
+                    other_ports: vec![(8443, "the panel's"), (4443, "the VPN's")],
+                    backups: Backups::new(
+                        crate::backup::Places {
+                            config_dir: dir.path().to_path_buf(),
+                        },
+                        "vpn-test".to_owned(),
+                    ),
+                    quotas: Keeper::open(quota::Place {
+                        limits: dir.path().join(quota::FILE),
+                        usage: dir.path().join(quota::USAGE_FILE),
+                        counted: dir.path().join(quota::COUNTED_FILE),
+                        refused: dir.path().join(quota::REFUSED_FILE),
+                        zone: quota::server_zone(Some("UTC0")).unwrap(),
+                    })
+                    .unwrap(),
+                    profiles: Profiles::open(&dir.path().join(crate::profiles::FILE)).unwrap(),
+                    onboarding: Onboarding {
+                        links: crate::onboarding::Links::open(
+                            &dir.path().join(crate::onboarding::FILE),
+                        )
+                        .unwrap(),
+                        portal: Some(PORTAL_ORIGIN.to_owned()),
+                        hello: crate::config::Host::Name("vpn.example.com".to_owned()),
+                        send: keep_mail,
                     },
                 },
             );
@@ -6182,7 +7708,7 @@ mod tests {
         assert!(
             fixture
                 .audit()
-                .contains("password only, from a LAN network")
+                .contains("password only, from a trusted network")
         );
     }
 
@@ -6230,7 +7756,7 @@ mod tests {
         ));
         let (_session, _csrf, scope) = signed_in(response);
         assert_eq!(scope, Scope::Enrollment);
-        assert!(fixture.audit().contains("enrollment-only session"));
+        assert!(fixture.audit().contains("may only set up a second factor"));
     }
 
     #[test]
@@ -6499,7 +8025,7 @@ mod tests {
             second(&mut fixture, &again, "005924", MOMENT + 1),
             Response::Denied
         );
-        assert!(fixture.audit().contains("password and TOTP code"));
+        assert!(fixture.audit().contains("password and authenticator code"));
     }
 
     #[test]
@@ -6517,7 +8043,7 @@ mod tests {
             second(&mut fixture, &pending, "000000", MOMENT + 2),
             Response::Locked { retry_after: 900 }
         );
-        assert!(fixture.audit().contains("wrong TOTP code"));
+        assert!(fixture.audit().contains("wrong authenticator code"));
     }
 
     #[test]
@@ -6602,6 +8128,40 @@ mod tests {
             },
             MOMENT,
         )
+    }
+
+    #[test]
+    fn each_session_names_how_it_signed_in_from_its_latest_connect_event() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, _csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let connected = |id: u64, method: &str| What::Connected {
+            user: "alex".to_owned(),
+            group: None,
+            session: Some(id),
+            from: None,
+            vpn_ipv4: None,
+            vpn_ipv6: None,
+            client: None,
+            method: Some(method.to_owned()),
+            device: None,
+        };
+        for (time, what) in [
+            (MOMENT - 60, connected(245, "plain")),
+            (MOMENT - 30, connected(245, "radius")),
+        ] {
+            fixture.service.events.add(Event { time, what }, None);
+        }
+        let Response::Sessions { sessions, .. } = vpn_sessions(&mut fixture, &session) else {
+            panic!("expected the sessions");
+        };
+        let method = |id: u64| {
+            sessions
+                .iter()
+                .find(|vpn| vpn.id == id)
+                .and_then(|vpn| vpn.method.clone())
+        };
+        assert_eq!(method(245).as_deref(), Some("radius"));
+        assert_eq!(method(246), None);
     }
 
     #[test]
@@ -6781,7 +8341,7 @@ mod tests {
         assert_eq!(key_file.cipher, Cipher::Aes256);
         assert!(
             key_file.passphrase.split('-').count() >= 6,
-            "five words, which may hold hyphens, and a number"
+            "five words, which may contain hyphens, and a number"
         );
         let p12 = data_encoding::BASE64
             .decode(key_file.p12_base64.as_bytes())
@@ -6910,10 +8470,10 @@ mod tests {
         assert!(matches!(revoked, Response::Invalid { .. }), "{revoked:?}");
     }
 
-    /// The kit a change answers with.
+    /// The kit a change returns.
     fn kit_of(response: Response) -> Kit {
         match response {
-            Response::Kit { kit } => *kit,
+            Response::Kit { kit, .. } => *kit,
             other => panic!("expected an onboarding kit, got {other:?}"),
         }
     }
@@ -7190,14 +8750,14 @@ mod tests {
         };
         match fixture.service.handle(Request::Portal { request }, MOMENT) {
             Response::Portal { response } => response,
-            other => panic!("expected a portal answer, got {other:?}"),
+            other => panic!("expected a portal reply, got {other:?}"),
         }
     }
 
     fn portal(fixture: &mut Fixture, request: PortalRequest) -> PortalResponse {
         match fixture.service.handle(Request::Portal { request }, MOMENT) {
             Response::Portal { response } => response,
-            other => panic!("expected a portal answer, got {other:?}"),
+            other => panic!("expected a portal reply, got {other:?}"),
         }
     }
 
@@ -7726,7 +9286,11 @@ mod tests {
             (&input.codes[..], &input.ports[..]),
             (&["CN".to_owned(), "RU".to_owned()][..], &[4443, 8443][..])
         );
-        assert!(fixture.audit().contains("blocked CN, RU at the firewall"));
+        assert!(
+            fixture
+                .audit()
+                .contains("blocked China, RU at the firewall")
+        );
         let same = ["CN", "RU"];
         assert_eq!(
             set_countries(&mut fixture, &session, &csrf, Some("block"), Some(&same)),
@@ -7755,7 +9319,7 @@ mod tests {
         assert!(
             fixture
                 .audit()
-                .contains("turned the country rules off, keeping CN listed")
+                .contains("turned the country rules off, keeping China listed")
         );
         let view = country_view(&mut fixture, &session);
         assert_eq!(
@@ -7792,7 +9356,7 @@ mod tests {
     }
 
     #[test]
-    fn the_environment_wins_over_the_panels_country_rules() {
+    fn the_environment_overrides_the_panels_country_rules() {
         let mut fixture = Fixture::new(|_| {});
         fixture.service.countries.environment.rule = Some("block".to_owned());
         let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
@@ -7833,6 +9397,8 @@ mod tests {
             vpn_ipv4: None,
             vpn_ipv6: None,
             client: None,
+            method: None,
+            device: None,
         };
         fixture
             .service
@@ -7852,7 +9418,7 @@ mod tests {
     }
 
     #[test]
-    fn sessions_and_events_carry_the_countries_of_their_addresses() {
+    fn sessions_and_events_show_the_countries_of_their_addresses() {
         let mut fixture = Fixture::new(|_| {});
         let (session, _csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
         let place = |address: &str, code: &str, name: &str| Place {
@@ -7998,7 +9564,7 @@ mod tests {
     }
 
     #[test]
-    fn the_environment_wins_over_the_panels_maxmind_key() {
+    fn the_environment_overrides_the_panels_maxmind_key() {
         let mut fixture = Fixture::new(|_| {});
         fixture.service.countries.maxmind.environment = Some(maxmind_key("abc_DEF_123"));
         let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
@@ -8118,6 +9684,7 @@ mod tests {
         ) {
             Response::ServerSettings {
                 settings: Some(settings),
+                ..
             } => settings,
             other => panic!("expected the settings, got {other:?}"),
         }
@@ -8158,6 +9725,221 @@ mod tests {
     }
 
     #[test]
+    fn an_owner_offers_a_group_at_sign_in_names_it_and_stops_offering_it() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let rendered = fixture.dir.path().join("rendered.conf");
+        let mut next = fs::read_to_string(&rendered).unwrap();
+        next.push_str("select-group = \"staff[Staff network]\"\n");
+        fs::write(&rendered, next).unwrap();
+        let offer = |fixture: &mut Fixture, group: &str, offered: bool, label: &str| {
+            fixture.service.handle(
+                Request::SetSignInGroup {
+                    session: session.clone(),
+                    csrf: csrf.clone(),
+                    group: group.to_owned(),
+                    offered,
+                    label: label.to_owned(),
+                },
+                MOMENT,
+            )
+        };
+        let stored = |fixture: &Fixture| {
+            server_settings::read_stored(&fixture.dir.path().join("settings.env"))
+                .unwrap()
+                .get("SIGN_IN_GROUPS")
+                .cloned()
+        };
+        assert_eq!(
+            offer(&mut fixture, "staff", true, " Staff network "),
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::Reloaded
+            }
+        );
+        assert_eq!(
+            offer(&mut fixture, "guests", true, "guests"),
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::AtOnce
+            }
+        );
+        assert_eq!(
+            stored(&fixture).as_deref(),
+            Some("staff[Staff network],guests")
+        );
+        assert!(matches!(
+            offer(&mut fixture, "guests", true, "Guests [Wi-Fi]"),
+            Response::Invalid { .. }
+        ));
+        assert_eq!(
+            offer(&mut fixture, "staff", false, ""),
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::AtOnce
+            }
+        );
+        assert_eq!(stored(&fixture).as_deref(), Some("guests"));
+        let Response::Groups { sign_in, .. } = fixture.service.handle(
+            Request::ListGroups {
+                session: session.clone(),
+            },
+            MOMENT,
+        ) else {
+            panic!("expected the groups");
+        };
+        assert_eq!(sign_in.groups, [("guests".to_owned(), None)]);
+    }
+
+    #[test]
+    fn only_an_owner_offers_a_group_at_sign_in() {
+        let mut fixture = Fixture::new(|admin| admin.role = Role::Viewer);
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        assert!(matches!(
+            fixture.service.handle(
+                Request::SetSignInGroup {
+                    session,
+                    csrf,
+                    group: "staff".to_owned(),
+                    offered: true,
+                    label: String::new(),
+                },
+                MOMENT,
+            ),
+            Response::Invalid { .. }
+        ));
+        assert!(!fixture.dir.path().join("settings.env").exists());
+    }
+
+    #[test]
+    fn single_sign_on_is_refused_on_an_image_without_the_module() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let state = fixture.dir.path().join("panel-settings");
+        let before = fs::read_to_string(&state).unwrap();
+        assert!(before.contains("OIDC_ISSUER\tstart\tdefault\t\n"));
+        fs::write(
+            &state,
+            before.replace(
+                "OIDC_ISSUER\tstart\tdefault\t\n",
+                "OIDC_ISSUER\tstart\timage\t\n",
+            ),
+        )
+        .unwrap();
+        match change_settings(
+            &mut fixture,
+            &session,
+            &csrf,
+            &[("OIDC_ISSUER", "https://id.example.com")],
+        ) {
+            Response::Invalid { message } => {
+                assert!(
+                    message.contains("published with the -oidc tags"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a refusal naming the -oidc tags, got {other:?}"),
+        }
+        let issuer = listed_settings(&mut fixture, &session)
+            .into_iter()
+            .find(|setting| setting.name == "OIDC_ISSUER")
+            .unwrap();
+        assert_eq!(issuer.source, Source::Image);
+        assert_eq!(
+            issuer.source.locked_text().as_deref(),
+            Some("Not in this image.")
+        );
+    }
+
+    #[test]
+    fn a_secret_stays_hidden_and_goes_with_its_server() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let stored = |fixture: &Fixture| {
+            fs::read_to_string(fixture.dir.path().join("settings.env")).unwrap()
+        };
+        let refused = |response: Response, problem: &str| match response {
+            Response::Invalid { message } => assert!(message.contains(problem), "{message}"),
+            other => panic!("expected a refusal naming {problem}, got {other:?}"),
+        };
+        refused(
+            change_settings(
+                &mut fixture,
+                &session,
+                &csrf,
+                &[("RADIUS_SERVER", "radius.example.com")],
+            ),
+            "RADIUS_SECRET",
+        );
+        assert_eq!(
+            change_settings(
+                &mut fixture,
+                &session,
+                &csrf,
+                &[
+                    ("RADIUS_SERVER", "radius.example.com"),
+                    ("RADIUS_SECRET", "s3cret-value")
+                ]
+            ),
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::NextStart
+            }
+        );
+        assert!(stored(&fixture).contains("RADIUS_SECRET=s3cret-value\n"));
+        assert!(!fixture.audit().contains("s3cret-value"));
+        assert!(fixture.audit().contains("set RADIUS_SECRET;"));
+        let listed = listed_settings(&mut fixture, &session);
+        let secret = listed
+            .iter()
+            .find(|setting| setting.name == "RADIUS_SECRET")
+            .unwrap();
+        assert_eq!(secret.stored.as_deref(), Some("set"));
+        assert_eq!(
+            change_settings(&mut fixture, &session, &csrf, &[("RADIUS_SECRET", "")]),
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::Unchanged
+            }
+        );
+        assert!(stored(&fixture).contains("RADIUS_SECRET=s3cret-value\n"));
+        refused(
+            change_settings(
+                &mut fixture,
+                &session,
+                &csrf,
+                &[("AUTH_MODE", "certificate")],
+            ),
+            "RADIUS_SIGN_IN",
+        );
+        assert_eq!(
+            change_settings(&mut fixture, &session, &csrf, &[("RADIUS_SERVER", "")]),
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::NextStart
+            }
+        );
+        assert!(!stored(&fixture).contains("RADIUS_SECRET"));
+        assert!(
+            fixture
+                .audit()
+                .contains("removed RADIUS_SECRET with RADIUS_SERVER")
+        );
+        refused(
+            change_settings(
+                &mut fixture,
+                &session,
+                &csrf,
+                &[("OIDC_ISSUER", "https://id.example.com")],
+            ),
+            "OIDC_CLIENT_ID",
+        );
+        refused(
+            change_settings(
+                &mut fixture,
+                &session,
+                &csrf,
+                &[("OIDC_CLIENT_ID", "openconnect")],
+            ),
+            "needs OIDC_ISSUER",
+        );
+    }
+
+    #[test]
     fn a_reloadable_setting_is_stored_and_applied_with_a_reload() {
         let mut fixture = Fixture::new(|_| {});
         let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
@@ -8173,7 +9955,9 @@ mod tests {
                 &csrf,
                 &[("DNS_SERVERS", " 10.0.0.53 ")]
             ),
-            Response::ServerSettingsSaved { reloaded: true }
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::Reloaded
+            }
         );
         let stored = fs::read_to_string(fixture.dir.path().join("settings.env")).unwrap();
         assert!(stored.contains("DNS_SERVERS=10.0.0.53\n"), "{stored}");
@@ -8200,7 +9984,9 @@ mod tests {
         let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
         assert_eq!(
             change_settings(&mut fixture, &session, &csrf, &[("NAT", "false")]),
-            Response::ServerSettingsSaved { reloaded: false }
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::NextStart
+            }
         );
         let nat = listed_settings(&mut fixture, &session)
             .into_iter()
@@ -8214,7 +10000,9 @@ mod tests {
         );
         assert_eq!(
             change_settings(&mut fixture, &session, &csrf, &[("NAT", "true")]),
-            Response::ServerSettingsSaved { reloaded: false }
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::NextStart
+            }
         );
         assert!(fixture.audit().contains("returned NAT to its default"));
     }
@@ -8562,11 +10350,12 @@ mod tests {
             csrf: csrf.clone(),
             network: network.to_owned(),
             hours,
+            refusal: None,
         };
         for (network, refusal) in [
             ("192.168.1.0/24", "your own address"),
-            (DOCKER_HOST, "always admits"),
-            ("127.0.0.1", "always admits"),
+            (DOCKER_HOST, "always allows"),
+            ("127.0.0.1", "always allows"),
             ("not a network", "not an IP network"),
         ] {
             match fixture.service.handle(block(network, Some(24)), MOMENT) {
@@ -8626,6 +10415,7 @@ mod tests {
             csrf,
             network: "198.51.100.0/24".to_owned(),
             hours: None,
+            refusal: None,
         };
         assert!(matches!(
             viewer.service.handle(refused, MOMENT),
@@ -8783,10 +10573,10 @@ mod tests {
         assert_eq!(
             reasons,
             [
-                Some("the account is locked"),
-                Some("there is no VPN user by that name"),
-                Some("the password or the authenticator code was wrong"),
-                Some("the password was wrong"),
+                Some("account locked"),
+                Some("no VPN user by that name"),
+                Some("wrong password or authenticator code"),
+                Some("wrong password"),
                 None,
             ]
         );
@@ -8826,6 +10616,7 @@ mod tests {
                 owner,
                 name: name.to_owned(),
                 form,
+                section: None,
             },
             MOMENT,
         )
@@ -8840,6 +10631,310 @@ mod tests {
             },
             MOMENT,
         )
+    }
+
+    #[test]
+    fn a_settings_tab_saves_its_own_fields_and_keeps_every_other() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let full = OverridesForm {
+            routes: "10.1.0.0/16".to_owned(),
+            dns: "10.1.0.53".to_owned(),
+            extra: BTreeMap::from([("idle-timeout".to_owned(), "600".to_owned())]),
+            ..OverridesForm::default()
+        };
+        assert_eq!(
+            set_settings(
+                &mut fixture,
+                &session,
+                &csrf,
+                Owner::User,
+                "sam",
+                Some(full)
+            ),
+            Response::Done
+        );
+        let tab = |form: OverridesForm, section: Section| Request::SetOverrides {
+            session: session.clone(),
+            csrf: csrf.clone(),
+            owner: Owner::User,
+            name: "sam".to_owned(),
+            form: Some(form),
+            section: Some(section),
+        };
+        let dns = OverridesForm {
+            dns: "10.2.0.53".to_owned(),
+            ..OverridesForm::default()
+        };
+        assert_eq!(
+            fixture.service.handle(tab(dns, Section::Dns), MOMENT),
+            Response::Done
+        );
+        let Response::Overrides { own: Some(own), .. } =
+            settings_of(&mut fixture, &session, Owner::User, "sam")
+        else {
+            panic!("sam has no settings");
+        };
+        assert_eq!(own.dns, ["10.2.0.53"]);
+        assert_eq!(own.routes, ["10.1.0.0/16"]);
+        assert_eq!(own.extra["idle-timeout"], ["600"]);
+        let stray = OverridesForm {
+            extra: BTreeMap::from([("idle-timeout".to_owned(), "60".to_owned())]),
+            ..OverridesForm::default()
+        };
+        let refused = fixture.service.handle(tab(stray, Section::Dns), MOMENT);
+        assert!(
+            matches!(&refused, Response::Invalid { message } if message.contains("idle-timeout")),
+            "{refused:?}"
+        );
+        let sessions = OverridesForm::default();
+        assert_eq!(
+            fixture
+                .service
+                .handle(tab(sessions, Section::Sessions), MOMENT),
+            Response::Done
+        );
+        let Response::Overrides { own: Some(own), .. } =
+            settings_of(&mut fixture, &session, Owner::User, "sam")
+        else {
+            panic!("sam has no settings");
+        };
+        assert!(!own.extra.contains_key("idle-timeout"), "{own:?}");
+        assert_eq!(own.dns, ["10.2.0.53"]);
+    }
+
+    fn set_limit(
+        fixture: &mut Fixture,
+        (session, csrf): (&str, &str),
+        owner: Owner,
+        name: &str,
+        [allowance, per, last_day]: [&str; 3],
+    ) -> Response {
+        fixture.service.handle(
+            Request::SetLimit {
+                session: session.to_owned(),
+                csrf: csrf.to_owned(),
+                owner,
+                name: name.to_owned(),
+                form: LimitForm {
+                    allowance: allowance.to_owned(),
+                    per: per.to_owned(),
+                    last_day: last_day.to_owned(),
+                },
+            },
+            MOMENT,
+        )
+    }
+
+    fn limit_of(fixture: &mut Fixture, session: &str, owner: Owner, name: &str) -> LimitView {
+        let response = fixture.service.handle(
+            Request::GetLimit {
+                session: session.to_owned(),
+                owner,
+                name: name.to_owned(),
+            },
+            MOMENT,
+        );
+        let Response::Limit { view } = response else {
+            panic!("expected a data allowance, got {response:?}");
+        };
+        *view
+    }
+
+    #[test]
+    fn a_users_allowances_are_their_own_or_else_every_one_their_groups_set() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let admin = (session.as_str(), csrf.as_str());
+        let two_groups = UserChange::SetGroups {
+            name: "sam".to_owned(),
+            groups: "staff, admins".to_owned(),
+        };
+        assert_eq!(
+            change_user(&mut fixture, &session, &csrf, two_groups),
+            Response::Done
+        );
+        for (group, form) in [
+            ("staff", ["100", "month", ""]),
+            ("admins", ["2.5", "day", "2027-01-31"]),
+        ] {
+            assert_eq!(
+                set_limit(&mut fixture, admin, Owner::Group, group, form),
+                Response::Done
+            );
+        }
+        let sam = limit_of(&mut fixture, &session, Owner::User, "sam");
+        assert_eq!(sam.own.allowance, "");
+        assert_eq!(sam.own.per, "month");
+        let applies: Vec<(&str, &str)> = sam
+            .applies
+            .iter()
+            .map(|applied| (applied.what.as_str(), applied.from.as_str()))
+            .collect();
+        assert_eq!(
+            applies,
+            [
+                ("100 GB a month", "the group staff"),
+                ("2.5 GB a day", "the group admins"),
+            ]
+        );
+        assert_eq!(
+            sam.last_day,
+            Some(AppliedLimit {
+                what: "2027-01-31".to_owned(),
+                from: "the group admins".to_owned(),
+                usage: None,
+            })
+        );
+        let staff = sam.applies[0].usage.as_ref().unwrap();
+        assert_eq!(
+            (
+                staff.used.as_str(),
+                staff.period.as_str(),
+                staff.level.as_str()
+            ),
+            ("0 of 100 GB", "this month", "ok")
+        );
+        let own = ["50", "month", ""];
+        assert_eq!(
+            set_limit(&mut fixture, admin, Owner::User, "sam", own),
+            Response::Done
+        );
+        let sam = limit_of(&mut fixture, &session, Owner::User, "sam");
+        assert_eq!(sam.own.allowance, "50");
+        assert_eq!(sam.applies.len(), 1);
+        assert_eq!(sam.applies[0].from, "their own settings");
+        assert!(
+            fixture
+                .audit()
+                .contains("of user sam: 50 GB a month, no last day")
+        );
+        let admins = limit_of(&mut fixture, &session, Owner::Group, "admins");
+        assert_eq!(admins.own.last_day, "2027-01-31");
+        assert!(admins.applies.is_empty());
+        for (name, form) in [
+            ("sam", ["0", "month", ""]),
+            ("sam", ["5", "week", ""]),
+            ("sam", ["", "month", "2027-13-01"]),
+            ("nobody", ["5", "month", ""]),
+        ] {
+            let answer = set_limit(&mut fixture, admin, Owner::User, name, form);
+            assert!(
+                matches!(answer, Response::Invalid { .. }),
+                "{name} {form:?}"
+            );
+        }
+        let forged = (session.as_str(), "forged");
+        assert_eq!(
+            set_limit(&mut fixture, forged, Owner::User, "sam", own),
+            Response::Denied
+        );
+        assert_eq!(
+            set_limit(&mut fixture, admin, Owner::User, "sam", ["", "month", ""]),
+            Response::Done
+        );
+        let sam = limit_of(&mut fixture, &session, Owner::User, "sam");
+        assert_eq!(sam.applies.len(), 2);
+    }
+
+    #[test]
+    fn a_user_past_an_allowance_or_their_last_day_is_cut_off_and_refused() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let admin = (session.as_str(), csrf.as_str());
+        for (owner, name, form) in [
+            (Owner::User, "alex", ["0.5", "day", ""]),
+            (Owner::Group, "staff", ["0.1", "day", ""]),
+            (Owner::User, "riley", ["", "month", "2009-02-12"]),
+        ] {
+            assert_eq!(
+                set_limit(&mut fixture, admin, owner, name, form),
+                Response::Done
+            );
+        }
+        let refused_file = fixture.dir.path().join(quota::REFUSED_FILE);
+        let sessions = fixture.service.control.sessions().unwrap();
+        fixture.service.keep_quotas(MOMENT, &sessions).unwrap();
+        let refused = quota::read_refused(&refused_file).unwrap();
+        assert_eq!(
+            refused.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["alex", "riley"]
+        );
+        assert_eq!(
+            refused["alex"],
+            "alex has used all of 0.5 GB a day, from their own settings"
+        );
+        assert_eq!(
+            refused["riley"],
+            "riley's last day, 2009-02-12, from their own settings, has passed"
+        );
+        let left = fixture.service.control.sessions().unwrap();
+        let users: Vec<&str> = left.iter().map(|session| session.user.as_str()).collect();
+        assert_eq!(users, ["sam"]);
+        let audit = fixture.audit();
+        assert!(audit.contains("ended VPN session 245 of alex"), "{audit}");
+        assert_eq!(audit.matches("alex has used all of").count(), 2);
+        fixture.service.keep_quotas(MOMENT + 10, &left).unwrap();
+        assert_eq!(fixture.audit().matches("alex has used all of").count(), 2);
+        let ended = Event {
+            time: MOMENT + 20,
+            what: What::Disconnected {
+                user: "sam".to_owned(),
+                session: Some(246),
+                from: None,
+                seconds: Some(600),
+                received: Some(40_000_000),
+                sent: Some(70_000_000),
+            },
+        };
+        fixture
+            .service
+            .record_events(MOMENT + 20, vec![ended])
+            .unwrap();
+        fixture.service.keep_quotas(MOMENT + 30, &[]).unwrap();
+        let refused = quota::read_refused(&refused_file).unwrap();
+        assert_eq!(
+            refused.get("sam").map(String::as_str),
+            Some("sam has used all of 0.1 GB a day, from the group staff")
+        );
+        assert!(fixture.dir.path().join(quota::USAGE_FILE).exists());
+        let Response::VpnUsers { usage, .. } = fixture.service.handle(
+            Request::ListVpnUsers {
+                session: session.clone(),
+            },
+            MOMENT + 40,
+        ) else {
+            panic!("expected the VPN users");
+        };
+        assert_eq!(usage["sam"].allowances[0].level, "over");
+        assert!(usage["riley"].expired);
+        let reset = UserChange::ResetUsage {
+            name: "sam".to_owned(),
+        };
+        assert_eq!(
+            change_user(&mut fixture, &session, &csrf, reset),
+            Response::Done
+        );
+        let refused = quota::read_refused(&refused_file).unwrap();
+        assert!(!refused.contains_key("sam"), "{refused:?}");
+        assert!(fixture.audit().contains("reset the data counted for sam"));
+    }
+
+    #[test]
+    fn a_viewer_reads_allowances_and_cannot_set_them() {
+        let mut fixture = Fixture::new(|admin| admin.role = Role::Viewer);
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let viewer = (session.as_str(), csrf.as_str());
+        let answer = set_limit(
+            &mut fixture,
+            viewer,
+            Owner::Group,
+            "staff",
+            ["5", "month", ""],
+        );
+        assert!(matches!(answer, Response::Invalid { .. }), "{answer:?}");
+        let staff = limit_of(&mut fixture, &session, Owner::Group, "staff");
+        assert!(staff.own.allowance.is_empty());
     }
 
     #[test]
@@ -9105,6 +11200,7 @@ mod tests {
             groups,
             server,
             readable,
+            sign_in,
         } = fixture.service.handle(
             Request::ListGroups {
                 session: session.clone(),
@@ -9115,6 +11211,14 @@ mod tests {
             panic!("expected the groups");
         };
         assert!(readable);
+        assert_eq!(
+            sign_in,
+            SignInOffer {
+                groups: Vec::new(),
+                known: true,
+                locked: None,
+            }
+        );
         assert_eq!(server.routes, ["default"]);
         let names: Vec<(&str, usize, bool)> = groups
             .iter()
@@ -9411,7 +11515,7 @@ mod tests {
         assert_eq!(
             stale,
             Response::Denied,
-            "an answer to an earlier prompt signed in"
+            "a reply to an earlier prompt signed in"
         );
         assert_eq!(fixture.stored().failed_logins, 1);
         assert_eq!(
@@ -9663,8 +11767,20 @@ mod tests {
         .unwrap();
     }
 
+    /// The details of the audit log's location-check entries with `result`,
+    /// oldest first.
+    fn location_details(fixture: &Fixture, result: Outcome) -> Vec<String> {
+        fixture
+            .audit()
+            .lines()
+            .map(|line| serde_json::from_str::<crate::audit::Record>(line).unwrap())
+            .filter(|record| record.action == "login.location" && record.result == result)
+            .map(|record| record.detail)
+            .collect()
+    }
+
     #[test]
-    fn an_implausible_admin_sign_in_is_refused_once_learned_and_flagged_before() {
+    fn an_implausible_admin_sign_in_is_refused_with_enough_history_and_flagged_before() {
         let secret = "JBSWY3DPEHPK3PXP";
         let mut fixture = Fixture::new(|admin| admin.totp_secret = Some(secret.to_owned()));
         locations_on(&fixture);
@@ -9695,6 +11811,7 @@ mod tests {
                 time: MOMENT + day * 86_400,
                 place: Some(denver.clone()),
                 devices: Vec::new(),
+                device: None,
             });
         }
         let now = MOMENT + 39 * 86_400 + 3600;
@@ -9702,10 +11819,22 @@ mod tests {
             fixture.login("alex", PASSWORD, MOSCOW, now),
             Response::LocationRefused
         );
+        let refused = location_details(&fixture, Outcome::Denied);
+        let [detail] = refused.as_slice() else {
+            panic!("one refused location entry, not {refused:?}");
+        };
+        let lines: Vec<&str> = detail.lines().collect();
+        let Some(points) = lines[0].strip_prefix("China · Score ") else {
+            panic!("no score line: {lines:?}");
+        };
+        assert!(points.parse::<u32>().unwrap() >= 80, "{lines:?}");
+        assert!(lines.len() > 1, "{lines:?}");
+        assert!(!detail.contains("; "), "{lines:?}");
         assert!(
-            fixture
-                .audit()
-                .contains("Refused alex's sign-in to the panel from 192.0.2.9")
+            lines[1..]
+                .iter()
+                .all(|line| !line.starts_with(char::is_lowercase)),
+            "{lines:?}"
         );
         assert!(matches!(
             fixture.login("alex", PASSWORD, DENVER, now + 60),
@@ -9721,7 +11850,13 @@ mod tests {
             fixture.login("alex", PASSWORD, MOSCOW, now + 120),
             Response::SecondFactorRequired { .. }
         ));
-        assert!(fixture.audit().contains("which is unusual"));
+        assert!(
+            location_details(&fixture, Outcome::Allowed)
+                .iter()
+                .any(|detail| detail.starts_with("China · Score ")),
+            "{}",
+            fixture.audit()
+        );
     }
 
     #[test]
@@ -9786,14 +11921,24 @@ mod tests {
         );
     }
 
-    /// alex's VPN sign-in from `from` in session 300, with the client alex
+    /// The device alex signs in to the VPN from.
+    fn alex_device() -> location::Device {
+        location::Device {
+            name: Some("alex-laptop".to_owned()),
+            kind: None,
+            platform: Some("linux-64".to_owned()),
+            agent: Some("Open AnyConnect VPN Agent v9.12".to_owned()),
+        }
+    }
+
+    /// alex's VPN sign-in from `from` in session 300, on the device alex
     /// uses.
     fn vpn_sign_in(from: &str) -> VpnSignIn {
         VpnSignIn {
             user: "alex".to_owned(),
             from: from.to_owned(),
             session: Some(300),
-            devices: vec!["Open AnyConnect VPN Agent v9.12".to_owned()],
+            device: alex_device(),
         }
     }
 
@@ -9849,7 +11994,8 @@ mod tests {
                     country: Some("US".to_owned()),
                     asn: Some(7922),
                 }),
-                devices: vec!["Open AnyConnect VPN Agent v9.12".to_owned()],
+                devices: alex_device().legacy(),
+                device: Some(alex_device()),
             });
         }
     }
@@ -9865,7 +12011,7 @@ mod tests {
     }
 
     #[test]
-    fn an_implausible_vpn_sign_in_is_refused_once_learned_and_flagged_on_vacation() {
+    fn an_implausible_vpn_sign_in_is_refused_with_enough_history_and_flagged_on_vacation() {
         let mut fixture = Fixture::new(|_admin| {});
         let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
         choose(&mut fixture, &session, &csrf, &[Topic::Locations]);
@@ -9886,7 +12032,8 @@ mod tests {
         let messages = sent(&mut fixture, now + 60);
         assert_eq!(messages.len(), 1, "{messages:?}");
         assert!(
-            messages[0].contains("Refused alex's VPN sign-in from 192.0.2.9"),
+            messages[0].contains("UTC  Refused: alex\n192.0.2.9")
+                && messages[0].contains(" · Score 100\n• A session is open"),
             "{messages:?}"
         );
         assert_eq!(vpn_history(&fixture).sign_ins, 41);
@@ -9913,7 +12060,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vpn_check_answered_too_late_records_and_learns_nothing() {
+    fn a_vpn_check_replied_to_too_late_records_nothing() {
         let mut fixture = Fixture::new(|_admin| {});
         locations_on(&fixture);
         learn_denver(&mut fixture);
@@ -9946,7 +12093,7 @@ mod tests {
         let unanswered = What::LocationUnchecked {
             user: "sam".to_owned(),
             from: Some("198.51.100.7".to_owned()),
-            problem: "the admin panel's helper gave no answer within 5 seconds".to_owned(),
+            problem: "the admin panel's helper did not reply within 5 seconds".to_owned(),
         };
         fixture
             .service
@@ -9970,15 +12117,18 @@ mod tests {
 
     #[test]
     fn an_admin_allows_the_place_of_a_refused_vpn_sign_in() {
+        const NEARBY: &str = "192.0.2.10";
         let mut fixture = Fixture::new(|_admin| {});
         locations_on(&fixture);
         learn_denver(&mut fixture);
         let now = MOMENT + 39 * 86_400 + 3600;
         let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, now));
-        assert!(matches!(
-            check_vpn(&mut fixture, &vpn_sign_in(MOSCOW), now),
-            LocationVerdict::Refuse { .. }
-        ));
+        for (from, at) in [(MOSCOW, now), (NEARBY, now + 10)] {
+            assert!(matches!(
+                check_vpn(&mut fixture, &vpn_sign_in(from), at),
+                LocationVerdict::Refuse { .. }
+            ));
+        }
         let refused = |fixture: &mut Fixture| {
             let request = Request::ListVpnUsers {
                 session: session.clone(),
@@ -9990,8 +12140,10 @@ mod tests {
         };
         let listed = refused(&mut fixture);
         assert!(
-            matches!(&listed[..], [RefusedSignIn { user, from, known: false, .. }]
-                if user == "alex" && from == MOSCOW),
+            matches!(&listed[..], [
+                RefusedSignIn { from: nearby, known: false, .. },
+                RefusedSignIn { user, from, known: false, .. },
+            ] if user == "alex" && from == MOSCOW && nearby == NEARBY),
             "{listed:?}"
         );
         let allow = |fixture: &mut Fixture, user: &str| {
@@ -10008,10 +12160,11 @@ mod tests {
             Response::Invalid { message } if message.contains("no VPN user")
         ));
         assert_eq!(allow(&mut fixture, "alex"), Response::Done);
-        assert!(matches!(
-            &refused(&mut fixture)[..],
-            [RefusedSignIn { known: true, .. }]
-        ));
+        let listed = refused(&mut fixture);
+        assert!(
+            matches!(&listed[..], [RefusedSignIn { from, known: true, .. }] if from == NEARBY),
+            "{listed:?}"
+        );
         let audit = fixture.audit();
         assert!(
             audit.contains("allowed 192.0.2.9") && audit.contains("for alex's VPN sign-ins"),
@@ -10025,6 +12178,288 @@ mod tests {
             check_vpn(&mut fixture, &vpn_sign_in(MOSCOW), now + 120),
             LocationVerdict::Allow
         );
+    }
+
+    #[test]
+    fn an_operator_clears_refusals_one_or_all_and_live_events_keep_them() {
+        let mut fixture = Fixture::new(|_admin| {});
+        locations_on(&fixture);
+        learn_denver(&mut fixture);
+        let now = MOMENT + 39 * 86_400 + 3600;
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, now));
+        for (from, at) in [
+            (MOSCOW, now),
+            ("192.0.2.10", now + 10),
+            ("192.0.2.11", now + 20),
+        ] {
+            assert!(matches!(
+                check_vpn(&mut fixture, &vpn_sign_in(from), at),
+                LocationVerdict::Refuse { .. }
+            ));
+        }
+        let refused = |fixture: &mut Fixture| {
+            let request = Request::ListVpnUsers {
+                session: session.clone(),
+            };
+            match fixture.service.handle(request, now + 30) {
+                Response::VpnUsers { refused, .. } => refused,
+                other => panic!("expected the VPN users, got {other:?}"),
+            }
+        };
+        let froms = |listed: &[RefusedSignIn]| -> Vec<String> {
+            listed.iter().map(|refusal| refusal.from.clone()).collect()
+        };
+        let clear = |fixture: &mut Fixture, number: Option<u64>| {
+            let request = Request::ClearRefusals {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                number,
+            };
+            fixture.service.handle(request, now + 60)
+        };
+        let listed = refused(&mut fixture);
+        assert_eq!(froms(&listed), ["192.0.2.11", "192.0.2.10", MOSCOW]);
+        assert_eq!(clear(&mut fixture, Some(listed[1].number)), Response::Done);
+        assert_eq!(froms(&refused(&mut fixture)), ["192.0.2.11", MOSCOW]);
+        assert!(matches!(
+            clear(&mut fixture, Some(listed[1].number)),
+            Response::Invalid { message } if message.contains("no such refusal")
+        ));
+        assert_eq!(clear(&mut fixture, None), Response::Done);
+        assert!(refused(&mut fixture).is_empty());
+        assert!(matches!(
+            clear(&mut fixture, None),
+            Response::Invalid { .. }
+        ));
+        let kept = location_events(&fixture)
+            .into_iter()
+            .filter(|what| matches!(what, What::LocationRefused { .. }))
+            .count();
+        assert_eq!(kept, 3);
+        let audit = fixture.audit();
+        for detail in [
+            "cleared the refusal of alex from 192.0.2.10",
+            "cleared 2 refusals: alex from 192.0.2.11, alex from 192.0.2.9",
+        ] {
+            assert!(audit.contains(detail), "{detail}: {audit}");
+        }
+        let mut viewer = Fixture::new(|admin| admin.role = Role::Viewer);
+        let (session, csrf, _scope) = signed_in(viewer.login("alex", PASSWORD, LAN, MOMENT));
+        let request = Request::ClearRefusals {
+            session,
+            csrf,
+            number: None,
+        };
+        assert!(matches!(
+            viewer.service.handle(request, MOMENT),
+            Response::Invalid { message } if !message.contains("no such refusal")
+        ));
+    }
+
+    #[test]
+    fn blocking_a_refused_address_clears_its_refusal_once_the_block_holds() {
+        let mut fixture = Fixture::new(|_admin| {});
+        locations_on(&fixture);
+        learn_denver(&mut fixture);
+        let now = MOMENT + 39 * 86_400 + 3600;
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, now));
+        for (from, at) in [(MOSCOW, now), ("192.0.2.10", now + 10)] {
+            assert!(matches!(
+                check_vpn(&mut fixture, &vpn_sign_in(from), at),
+                LocationVerdict::Refuse { .. }
+            ));
+        }
+        let refused = |fixture: &mut Fixture| {
+            let request = Request::ListVpnUsers {
+                session: session.clone(),
+            };
+            match fixture.service.handle(request, now + 30) {
+                Response::VpnUsers { refused, .. } => refused,
+                other => panic!("expected the VPN users, got {other:?}"),
+            }
+        };
+        let block = |fixture: &mut Fixture, network: &str, refusal: u64| {
+            let request = Request::Block {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                network: network.to_owned(),
+                hours: Some(24),
+                refusal: Some(refusal),
+            };
+            fixture.service.handle(request, now + 60)
+        };
+        let listed = refused(&mut fixture);
+        let (nearby, moscow) = (listed[0].number, listed[1].number);
+        assert!(matches!(
+            block(&mut fixture, "not a network", nearby),
+            Response::Invalid { .. }
+        ));
+        assert_eq!(refused(&mut fixture).len(), 2);
+        assert_eq!(block(&mut fixture, MOSCOW, moscow), Response::Done);
+        assert_eq!(fixture.dropped().len(), 1);
+        let listed = refused(&mut fixture);
+        assert!(
+            matches!(&listed[..], [RefusedSignIn { number, .. }] if *number == nearby),
+            "{listed:?}"
+        );
+    }
+
+    #[test]
+    fn a_users_events_are_theirs_alone_newest_first() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, _csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let connected = |user: &str| What::Connected {
+            user: user.to_owned(),
+            group: None,
+            session: None,
+            from: Some("198.51.100.7".to_owned()),
+            vpn_ipv4: None,
+            vpn_ipv6: None,
+            client: None,
+            method: None,
+            device: None,
+        };
+        let happened = [
+            connected("alex"),
+            connected("sam"),
+            What::SignInFailed {
+                user: "alex".to_owned(),
+                from: None,
+            },
+            What::Banned {
+                address: "198.51.100.7".to_owned(),
+                score: 80,
+            },
+            What::Disconnected {
+                user: "alex".to_owned(),
+                session: None,
+                from: None,
+                seconds: Some(60),
+                received: None,
+                sent: None,
+            },
+        ];
+        fixture
+            .service
+            .record_events(
+                MOMENT + 5,
+                happened
+                    .into_iter()
+                    .map(|what| Event {
+                        time: MOMENT + 5,
+                        what,
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        let request = |session: &str| Request::UserEvents {
+            session: session.to_owned(),
+            name: "alex".to_owned(),
+        };
+        let Response::Events { events, .. } =
+            fixture.service.handle(request(&session), MOMENT + 10)
+        else {
+            panic!("no events");
+        };
+        let shown: Vec<(&str, &str)> = events
+            .iter()
+            .map(|logged| match &logged.event.what {
+                What::Connected { user, .. } => ("connected", user.as_str()),
+                What::Disconnected { user, .. } => ("disconnected", user.as_str()),
+                What::SignInFailed { user, .. } => ("failed", user.as_str()),
+                other => panic!("an event naming no user was shown: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("disconnected", "alex"),
+                ("failed", "alex"),
+                ("connected", "alex")
+            ]
+        );
+        assert_eq!(
+            fixture.service.handle(request("signed out"), MOMENT + 10),
+            Response::Denied
+        );
+    }
+
+    #[test]
+    fn a_new_vpn_device_is_named_in_the_reasons_listed_and_forgotten() {
+        let mut fixture = Fixture::new(|_admin| {});
+        locations_on(&fixture);
+        learn_denver(&mut fixture);
+        let now = MOMENT + 39 * 86_400 + 3600;
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, now));
+        let phone = location::Device {
+            name: Some("alex-phone".to_owned()),
+            kind: Some("iPhone14,2".to_owned()),
+            platform: Some("apple-ios".to_owned()),
+            agent: Some("AnyConnect iPhone 4.10".to_owned()),
+        };
+        let from = |address: &str| VpnSignIn {
+            device: phone.clone(),
+            ..vpn_sign_in(address)
+        };
+        let named = "a device not used before: alex-phone, iOS (iPhone14,2), AnyConnect iPhone";
+        let refused = check_vpn(&mut fixture, &from(MOSCOW), now);
+        assert!(
+            matches!(&refused, LocationVerdict::Refuse { reasons, .. }
+                if reasons.iter().any(|reason| reason == named)),
+            "{refused:?}"
+        );
+        assert_eq!(
+            check_vpn(&mut fixture, &from(DENVER), now + 60),
+            LocationVerdict::Allow
+        );
+        let devices = |fixture: &mut Fixture| {
+            let request = Request::UserDevices {
+                session: session.clone(),
+                name: "alex".to_owned(),
+            };
+            match fixture.service.handle(request, now + 90) {
+                Response::Devices { devices } => devices,
+                other => panic!("expected the devices, got {other:?}"),
+            }
+        };
+        let listed = devices(&mut fixture);
+        let names: Vec<Option<&str>> = listed
+            .iter()
+            .map(|view| view.device.name.as_deref())
+            .collect();
+        assert_eq!(names, [Some("alex-phone"), Some("alex-laptop")]);
+        let forget = |fixture: &mut Fixture, fingerprint: &str| {
+            let request = Request::ForgetDevice {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                name: "alex".to_owned(),
+                fingerprint: fingerprint.to_owned(),
+            };
+            fixture.service.handle(request, now + 120)
+        };
+        assert_eq!(forget(&mut fixture, &listed[0].fingerprint), Response::Done);
+        assert_eq!(devices(&mut fixture).len(), 1);
+        assert!(matches!(
+            forget(&mut fixture, &listed[0].fingerprint),
+            Response::Invalid { message } if message.contains("no such device")
+        ));
+        let audit = fixture.audit();
+        assert!(
+            audit.contains("forgot alex's device alex-phone, iOS (iPhone14,2), AnyConnect iPhone"),
+            "{audit}"
+        );
+        let mut viewer = Fixture::new(|admin| admin.role = Role::Viewer);
+        let (session, csrf, _scope) = signed_in(viewer.login("alex", PASSWORD, LAN, MOMENT));
+        let request = Request::ForgetDevice {
+            session,
+            csrf,
+            name: "alex".to_owned(),
+            fingerprint: "alex-laptop||linux-64|open anyconnect vpn agent".to_owned(),
+        };
+        assert!(matches!(
+            viewer.service.handle(request, MOMENT),
+            Response::Invalid { message } if !message.contains("no such device")
+        ));
     }
 
     #[test]
@@ -10560,5 +12995,1966 @@ mod tests {
         assert_eq!(change_admin(&mut fixture, &alex, &csrf, remove), CHANGED);
         let saved = fs::read_to_string(fixture.dir.path().join("alerts.json")).unwrap();
         assert!(!saved.contains("\"sam\""), "{saved}");
+    }
+
+    /// Makes the fixture's server `name`, alpha or beta, a member of a
+    /// cluster of the two whose primary is alpha, with the fixtures'
+    /// certificates.
+    fn in_cluster(fixture: &mut Fixture, name: &str) {
+        in_cluster_of(fixture, name, false);
+    }
+
+    /// As [`in_cluster`], with a witness in the cluster when `witnessed`.
+    fn in_cluster_of(fixture: &mut Fixture, name: &str, witnessed: bool) {
+        use crate::cluster::{Cluster, Joined};
+        use crate::failover::{Kind, Member as ClusterMember, Term};
+        use crate::failover_fixtures as fixtures;
+        let dir = fixture.dir.path().to_owned();
+        let member = |member: &str, kind: Kind, certificate: &str| ClusterMember {
+            name: member.to_owned(),
+            kind,
+            address: format!("{member}.example:8445"),
+            fingerprint: crate::peer::fingerprint_of(certificate).unwrap(),
+            joined: MOMENT,
+        };
+        let mut members = vec![
+            member("alpha", Kind::Server, fixtures::ALPHA),
+            member("beta", Kind::Server, fixtures::BETA),
+        ];
+        if witnessed {
+            members.push(member("witness", Kind::Witness, fixtures::WITNESS));
+        }
+        let cluster = match name {
+            "alpha" => {
+                let mut founded = Cluster::found(
+                    &dir,
+                    "alpha",
+                    "alpha.example:8445",
+                    &mut crate::cluster::Fake,
+                    MOMENT,
+                )
+                .unwrap();
+                founded.members = members;
+                founded.save_members().unwrap();
+                founded
+            }
+            "beta" => Cluster::joined(
+                &dir,
+                "beta",
+                Kind::Server,
+                Joined {
+                    certificate: fixtures::BETA.to_owned(),
+                    key: Zeroizing::new(fixtures::BETA_KEY.to_owned()),
+                    ca: fixtures::CA.to_owned(),
+                    members,
+                    term: Term::founded("alpha"),
+                },
+            )
+            .unwrap(),
+            other => unreachable!("no fixture for {other}"),
+        };
+        let failover = Failover {
+            name: name.to_owned(),
+            port: 8445,
+            host: None,
+            data_dir: dir.clone(),
+            places: crate::replication::Places {
+                config_dir: dir.clone(),
+                data_dir: dir.clone(),
+                passwd_file: dir.join("ocpasswd"),
+                otp_file: dir.join("users.oath"),
+            },
+            certificates: Box::new(crate::cluster::Fake),
+            started: MOMENT,
+            timings: crate::failover::Timings::DEFAULT,
+            member: Some(roles::Membership::new(cluster).unwrap()),
+        };
+        roles::prepare_audit(&mut fixture.service.audit, &failover).unwrap();
+        fixture.service.failover = Some(failover);
+    }
+
+    fn is_pull(request: &crate::peer::Request) -> bool {
+        matches!(request, crate::peer::Request::Pull(_))
+    }
+
+    /// The exchange of the fixture's next beat, at `now`, whose request
+    /// `wanted` picks.
+    fn next_exchange(
+        fixture: &mut Fixture,
+        now: u64,
+        wanted: fn(&crate::peer::Request) -> bool,
+    ) -> roles::Exchange {
+        let beat = fixture.service.failover_beat(now).unwrap().unwrap();
+        beat.exchanges
+            .into_iter()
+            .find(|exchange| wanted(&exchange.request))
+            .unwrap()
+    }
+
+    /// Sends `exchange` from `from`, whose member certificate is
+    /// `certificate`, to `to`, and gives `from` the reply.
+    fn deliver(
+        from: &mut Fixture,
+        to: &mut Fixture,
+        certificate: &str,
+        exchange: roles::Exchange,
+        now: u64,
+    ) -> crate::peer::Answer {
+        let answer = to.service.failover_answer(
+            Some(&crate::peer::fingerprint_of(certificate).unwrap()),
+            "192.0.2.9".parse().unwrap(),
+            exchange.request.clone(),
+            now,
+        );
+        from.service
+            .failover_heard(
+                vec![roles::Heard {
+                    exchange,
+                    answer: Ok(answer.clone()),
+                }],
+                now,
+            )
+            .unwrap();
+        answer
+    }
+
+    #[test]
+    fn a_replica_takes_its_primarys_files_and_its_sign_ins_reach_the_primary_once() {
+        use crate::failover_fixtures::BETA;
+        let mut primary = Fixture::new(|_| {});
+        in_cluster(&mut primary, "alpha");
+        let mut replica = Fixture::new(|_| {});
+        in_cluster(&mut replica, "beta");
+        fs::write(
+            primary.dir.path().join("config-per-user").join("sam"),
+            "route = 10.9.0.0/16\n",
+        )
+        .unwrap();
+        assert_eq!(
+            replica.login("alex", "not the password", "192.168.1.20", MOMENT),
+            Response::Denied
+        );
+        assert_eq!(replica.service.audit.outbox().unwrap().pending().len(), 2);
+        let pull = next_exchange(&mut replica, MOMENT, is_pull);
+        let again = pull.request.clone();
+        let answer = deliver(&mut replica, &mut primary, BETA, pull, MOMENT);
+        let changes = matches!(answer, crate::peer::Answer::Changes(_));
+        assert!(changes, "{answer:?}");
+        assert_eq!(
+            fs::read_to_string(replica.dir.path().join("config-per-user").join("sam")).unwrap(),
+            "route = 10.9.0.0/16\n"
+        );
+        assert_eq!(primary.stored().failed_logins, 1);
+        let audit = primary.audit();
+        assert!(audit.contains("\"server\":\"beta\""), "{audit}");
+        assert!(replica.service.audit.outbox().unwrap().pending().is_empty());
+        let (taken, held) = (replica.stored(), primary.stored());
+        assert_eq!(taken.failed_logins, 1);
+        assert_eq!(taken.password_hash, held.password_hash);
+        primary.service.failover_answer(
+            Some(&crate::peer::fingerprint_of(BETA).unwrap()),
+            "192.0.2.9".parse().unwrap(),
+            again,
+            MOMENT + 1,
+        );
+        assert_eq!(primary.stored().failed_logins, 1);
+        assert_eq!(primary.audit().matches("\"server\":\"beta\"").count(), 1);
+    }
+
+    #[test]
+    fn a_vpn_users_email_is_checked_kept_and_forgotten_with_the_user() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf, _) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let set = |email: &str| UserChange::SetEmail {
+            name: "sam".to_owned(),
+            email: email.to_owned(),
+        };
+        let refused = change_user(&mut fixture, &session, &csrf, set("not an address"));
+        assert!(matches!(refused, Response::Invalid { .. }), "{refused:?}");
+        assert_eq!(
+            change_user(&mut fixture, &session, &csrf, set(" sam@example.com ")),
+            Response::Done
+        );
+        let profile = |fixture: &mut Fixture| {
+            fixture.service.handle(
+                Request::UserProfile {
+                    session: session.clone(),
+                    name: "sam".to_owned(),
+                },
+                MOMENT,
+            )
+        };
+        assert_eq!(
+            profile(&mut fixture),
+            Response::Profile {
+                email: Some("sam@example.com".to_owned()),
+                others: Vec::new(),
+                passkeys: Vec::new(),
+                passkeys_offered: true,
+            }
+        );
+        assert!(
+            fixture
+                .audit()
+                .contains("set sam's email to sam@example.com")
+        );
+        let removed = UserChange::Remove {
+            name: "sam".to_owned(),
+        };
+        assert_eq!(
+            change_user(&mut fixture, &session, &csrf, removed),
+            Response::Done
+        );
+        assert_eq!(
+            profile(&mut fixture),
+            Response::Profile {
+                email: None,
+                others: Vec::new(),
+                passkeys: Vec::new(),
+                passkeys_offered: true,
+            }
+        );
+    }
+
+    /// The response to a portal request at `now`.
+    fn portal_at(fixture: &mut Fixture, request: PortalRequest, now: u64) -> PortalResponse {
+        match fixture.service.handle(Request::Portal { request }, now) {
+            Response::Portal { response } => response,
+            other => panic!("expected a portal reply, got {other:?}"),
+        }
+    }
+
+    /// Signs `name` in to the portal with their password while the VPN asks
+    /// for no codes: the session and its CSRF token.
+    fn portal_password_session(fixture: &mut Fixture, name: &str) -> (String, String) {
+        match portal_login(fixture, name, &format!("{name}-password"), None, VPN) {
+            PortalResponse::SignedIn { session, csrf, .. } => (session, csrf),
+            other => panic!("{name} did not sign in: {other:?}"),
+        }
+    }
+
+    /// Adds the portal passkey named `name` that `browser` makes, through
+    /// the portal session `session`, at `now`.
+    fn add_portal_passkey(
+        fixture: &mut Fixture,
+        (session, csrf): (&str, &str),
+        browser: &mut crate::passkey::tests::Browser,
+        name: &str,
+        now: u64,
+    ) -> PortalResponse {
+        let begin = PortalRequest::PasskeyAddBegin {
+            session: session.to_owned(),
+            csrf: csrf.to_owned(),
+            name: name.to_owned(),
+        };
+        let options = match portal_at(fixture, begin, now) {
+            PortalResponse::PasskeyOptions {
+                options,
+                pending: None,
+            } => options,
+            other => return other,
+        };
+        let add = PortalRequest::PasskeyAdd {
+            session: session.to_owned(),
+            csrf: csrf.to_owned(),
+            credential: browser.register_discoverable(&options),
+        };
+        portal_at(fixture, add, now)
+    }
+
+    /// What the portal replies when a passkey sign-in as `name` from `from`
+    /// starts: the prompt, or why there is none.
+    fn portal_passkey_begin(fixture: &mut Fixture, name: &str, from: &str) -> PortalResponse {
+        let begin = PortalRequest::PasskeyBegin {
+            name: name.to_owned(),
+            from: from.to_owned(),
+        };
+        portal(fixture, begin)
+    }
+
+    /// Signs in as `name` from `from` with whichever passkey `browser`
+    /// offers at a prompt that lists none.
+    fn portal_passkey_sign_in(
+        fixture: &mut Fixture,
+        browser: &mut crate::passkey::tests::Browser,
+        name: &str,
+        from: &str,
+    ) -> PortalResponse {
+        let (options, pending) = match portal_passkey_begin(fixture, name, from) {
+            PortalResponse::PasskeyOptions {
+                options,
+                pending: Some(pending),
+            } => (options, pending),
+            other => return other,
+        };
+        let credential = browser.sign_unlisted(&options);
+        portal(
+            fixture,
+            PortalRequest::PasskeySignIn {
+                pending,
+                credential,
+            },
+        )
+    }
+
+    /// A portal passkey named `name` for `user`, registered with `browser`
+    /// as the portal registers one.
+    fn portal_passkey_for(
+        fixture: &Fixture,
+        browser: &mut crate::passkey::tests::Browser,
+        user: &str,
+        name: &str,
+    ) -> StoredPasskey {
+        let party = fixture.service.portal_passkeys.clone().unwrap();
+        let (options, state) = party
+            .begin_discoverable_registration(Uuid::new_v4(), user, &[])
+            .unwrap();
+        let key = party
+            .finish_registration(&browser.register_discoverable(&options), &state)
+            .unwrap();
+        StoredPasskey {
+            name: name.to_owned(),
+            created: MOMENT,
+            last_used: None,
+            credential: passkey::stored_form(&key).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_portal_passkey_signs_its_own_user_in_to_the_full_portal_and_no_one_else() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf) = portal_password_session(&mut fixture, "sam");
+        let mut browser = crate::passkey::tests::Browser::at(PORTAL_ORIGIN);
+        assert_eq!(
+            add_portal_passkey(
+                &mut fixture,
+                (&session, &csrf),
+                &mut browser,
+                "Phone",
+                MOMENT
+            ),
+            PortalResponse::Done
+        );
+        let signed = portal_passkey_sign_in(&mut fixture, &mut browser, "sam", VPN);
+        let PortalResponse::SignedIn { user, scope, .. } = signed else {
+            panic!("sam's passkey did not sign them in: {signed:?}");
+        };
+        assert_eq!((user.as_str(), scope), ("sam", PortalScope::Full));
+        let without_challenge = |options: &str| {
+            let mut options: serde_json::Value = serde_json::from_str(options).unwrap();
+            options["publicKey"]["challenge"] = serde_json::Value::Null;
+            options
+        };
+        let PortalResponse::PasskeyOptions { options: with, .. } =
+            portal_passkey_begin(&mut fixture, "sam", VPN)
+        else {
+            panic!("no passkey prompt for sam");
+        };
+        let PortalResponse::PasskeyOptions {
+            options: without, ..
+        } = portal_passkey_begin(&mut fixture, "nobody", VPN)
+        else {
+            panic!("no passkey prompt for a name without a user");
+        };
+        assert_eq!(without_challenge(&with), without_challenge(&without));
+        for name in ["alex", "nobody", "riley"] {
+            assert_eq!(
+                portal_passkey_sign_in(&mut fixture, &mut browser, name, VPN),
+                PortalResponse::Denied,
+                "{name}"
+            );
+        }
+        let account = portal(&mut fixture, PortalRequest::Account { session });
+        let PortalResponse::Account {
+            passkeys,
+            passkeys_unavailable,
+            ..
+        } = account
+        else {
+            panic!("no account page: {account:?}");
+        };
+        assert_eq!(passkeys_unavailable, None);
+        let used: Vec<(&str, Option<u64>)> = passkeys
+            .iter()
+            .map(|key| (key.name.as_str(), key.last_used))
+            .collect();
+        assert_eq!(used, [("Phone", Some(MOMENT))]);
+        let audit = fixture.audit();
+        for detail in [
+            "added the passkey 'Phone'",
+            "\"detail\":\"passkey 'Phone'\"",
+            "the user has no passkey",
+            "no VPN user of that name",
+        ] {
+            assert!(audit.contains(detail), "{detail}: {audit}");
+        }
+    }
+
+    #[test]
+    fn a_portal_passkey_is_held_to_both_lockouts_and_refused_for_a_locked_user() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let mut browser = crate::passkey::tests::Browser::at(PORTAL_ORIGIN);
+        let key = portal_passkey_for(&fixture, &mut browser, "riley", "Key");
+        fixture
+            .service
+            .profiles
+            .add_passkey("riley", &Uuid::new_v4().to_string(), key)
+            .unwrap();
+        assert_eq!(
+            portal_passkey_sign_in(&mut fixture, &mut browser, "riley", "203.0.113.30"),
+            PortalResponse::Denied
+        );
+        assert!(fixture.audit().contains("the VPN user is locked"));
+        for from in ["203.0.113.31", "203.0.113.32", "203.0.113.33"] {
+            assert_eq!(
+                portal_passkey_sign_in(&mut fixture, &mut browser, "alex", from),
+                PortalResponse::Denied
+            );
+        }
+        assert!(matches!(
+            portal_passkey_begin(&mut fixture, "alex", "203.0.113.34"),
+            PortalResponse::Locked { .. }
+        ));
+        assert!(matches!(
+            portal_passkey_begin(&mut fixture, "sam", "203.0.113.34"),
+            PortalResponse::PasskeyOptions { .. }
+        ));
+        for name in ["kim", "lee", "max"] {
+            assert_eq!(
+                portal_passkey_sign_in(&mut fixture, &mut browser, name, "203.0.113.35"),
+                PortalResponse::Denied
+            );
+        }
+        assert!(matches!(
+            portal_passkey_begin(&mut fixture, "sam", "203.0.113.35"),
+            PortalResponse::Locked { .. }
+        ));
+    }
+
+    #[test]
+    fn portal_passkeys_go_with_a_recent_sign_in_or_an_operator_and_end_portal_sessions() {
+        let mut fixture = Fixture::new(|_admin| {});
+        let (session, csrf) = portal_password_session(&mut fixture, "sam");
+        let (other, _other_csrf) = portal_password_session(&mut fixture, "sam");
+        let mut browser = crate::passkey::tests::Browser::at(PORTAL_ORIGIN);
+        for name in ["Phone", "Laptop"] {
+            assert_eq!(
+                add_portal_passkey(&mut fixture, (&session, &csrf), &mut browser, name, MOMENT),
+                PortalResponse::Done
+            );
+        }
+        let taken = add_portal_passkey(
+            &mut fixture,
+            (&session, &csrf),
+            &mut browser,
+            "phone",
+            MOMENT,
+        );
+        assert!(matches!(taken, PortalResponse::Invalid { .. }), "{taken:?}");
+        let late = MOMENT + fixture.service.policy.reauth;
+        let stale = add_portal_passkey(
+            &mut fixture,
+            (&session, &csrf),
+            &mut browser,
+            "Tablet",
+            late,
+        );
+        assert!(
+            matches!(&stale, PortalResponse::Invalid { message } if message.contains("sign in again")),
+            "{stale:?}"
+        );
+        let remove = |name: &str| PortalRequest::PasskeyRemove {
+            session: session.clone(),
+            csrf: csrf.clone(),
+            name: name.to_owned(),
+        };
+        let stale = portal_at(&mut fixture, remove("Phone"), late);
+        assert!(
+            matches!(&stale, PortalResponse::Invalid { message } if message.contains("sign in again")),
+            "{stale:?}"
+        );
+        assert_eq!(portal(&mut fixture, remove("Phone")), PortalResponse::Done);
+        assert_eq!(
+            portal(&mut fixture, PortalRequest::Whoami { session: other }),
+            PortalResponse::Denied
+        );
+        let mut viewer = Fixture::new(|admin| admin.role = Role::Viewer);
+        let (watching, watching_csrf, _scope) =
+            signed_in(viewer.login("alex", PASSWORD, LAN, MOMENT));
+        let refused = viewer.service.handle(
+            Request::RemovePortalPasskey {
+                session: watching,
+                csrf: watching_csrf,
+                name: "sam".to_owned(),
+                passkey: "Laptop".to_owned(),
+            },
+            MOMENT,
+        );
+        assert!(matches!(refused, Response::Invalid { .. }), "{refused:?}");
+        let (admin, admin_csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let removed = Request::RemovePortalPasskey {
+            session: admin,
+            csrf: admin_csrf,
+            name: "sam".to_owned(),
+            passkey: "Laptop".to_owned(),
+        };
+        assert_eq!(
+            fixture.service.handle(removed.clone(), MOMENT),
+            Response::Done
+        );
+        assert!(matches!(
+            fixture.service.handle(removed, MOMENT),
+            Response::Invalid { .. }
+        ));
+        assert_eq!(
+            portal(&mut fixture, PortalRequest::Whoami { session }),
+            PortalResponse::Denied
+        );
+        assert_eq!(
+            portal_passkey_sign_in(&mut fixture, &mut browser, "sam", VPN),
+            PortalResponse::Denied
+        );
+        let audit = fixture.audit();
+        for detail in [
+            "removed the passkey 'Phone' and ended their other portal session",
+            "removed sam's portal passkey 'Laptop' and ended their portal session",
+        ] {
+            assert!(audit.contains(detail), "{detail}: {audit}");
+        }
+    }
+
+    #[test]
+    fn a_portal_passkey_used_on_a_replica_is_recorded_on_its_primary() {
+        use crate::failover_fixtures::BETA;
+        let mut primary = Fixture::new(|_| {});
+        in_cluster(&mut primary, "alpha");
+        let mut replica = Fixture::new(|_| {});
+        in_cluster(&mut replica, "beta");
+        let mut browser = crate::passkey::tests::Browser::at(PORTAL_ORIGIN);
+        let key = portal_passkey_for(&primary, &mut browser, "sam", "Phone");
+        for fixture in [&mut primary, &mut replica] {
+            fixture
+                .service
+                .profiles
+                .add_passkey("sam", "sam-handle", key.clone())
+                .unwrap();
+        }
+        let signed = portal_passkey_sign_in(&mut replica, &mut browser, "sam", VPN);
+        assert!(
+            matches!(signed, PortalResponse::SignedIn { .. }),
+            "{signed:?}"
+        );
+        let pull = next_exchange(&mut replica, MOMENT, is_pull);
+        deliver(&mut replica, &mut primary, BETA, pull, MOMENT);
+        let kept = primary.service.profiles.passkeys("sam")[0].clone();
+        assert_eq!(kept.last_used, Some(MOMENT));
+        assert_eq!(
+            replica.service.profiles.passkeys("sam")[0].last_used,
+            Some(MOMENT)
+        );
+    }
+
+    /// Gives the fixture a mail server, which its stand-in never reaches.
+    fn mail_server(fixture: &mut Fixture) {
+        fixture
+            .service
+            .alerts
+            .set_mail(Some(crate::alerts::MailServer {
+                host: "smtp.example.com".to_owned(),
+                port: 587,
+                security: crate::alerts::Security::Starttls,
+                user: None,
+                password: None,
+                from: "vpn@example.com".to_owned(),
+            }))
+            .unwrap();
+    }
+
+    /// Requests a setup link from the fixture for `name` to `email`: a user
+    /// added in `groups` when that is some.
+    fn setup_link(
+        fixture: &mut Fixture,
+        (session, csrf): (&str, &str),
+        name: &str,
+        groups: Option<&str>,
+        email: &str,
+    ) -> Response {
+        fixture.service.handle(
+            Request::EmailSetupLink {
+                session: session.to_owned(),
+                csrf: csrf.to_owned(),
+                name: name.to_owned(),
+                groups: groups.map(str::to_owned),
+                email: email.to_owned(),
+            },
+            MOMENT,
+        )
+    }
+
+    /// The token of the setup link an email's text contains.
+    fn link_token(text: &str) -> String {
+        let marker = format!("{PORTAL_ORIGIN}/setup/");
+        let start = text.find(&marker).unwrap() + marker.len();
+        text[start..].split_whitespace().next().unwrap().to_owned()
+    }
+
+    /// What the VPN users page says of setup links: whether one can be sent,
+    /// each user's addresses, and the links that still work.
+    fn link_listing(
+        fixture: &mut Fixture,
+        session: &str,
+    ) -> (bool, BTreeMap<String, Vec<String>>, BTreeMap<String, u64>) {
+        let request = Request::ListVpnUsers {
+            session: session.to_owned(),
+        };
+        match fixture.service.handle(request, MOMENT) {
+            Response::VpnUsers {
+                setup_links,
+                emails,
+                links,
+                ..
+            } => (setup_links, emails, links),
+            other => panic!("expected the VPN users, got {other:?}"),
+        }
+    }
+
+    fn setup_begin(token: &str) -> PortalRequest {
+        PortalRequest::SetupBegin {
+            token: token.to_owned(),
+            from: "203.0.113.9".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_new_user_chooses_their_password_through_an_emailed_link_that_works_once() {
+        let mut fixture = Fixture::new(|_| {});
+        fixture.codes_on();
+        let (session, csrf, _) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        assert!(!link_listing(&mut fixture, &session).0);
+        mail_server(&mut fixture);
+        assert!(link_listing(&mut fixture, &session).0);
+        mailed();
+        let expires = MOMENT + 72 * 3600;
+        assert_eq!(
+            setup_link(
+                &mut fixture,
+                (&session, &csrf),
+                "kim",
+                Some("staff"),
+                " kim@example.com "
+            ),
+            Response::SetupLinkSent {
+                email: "kim@example.com".to_owned(),
+                expires
+            }
+        );
+        let sent = mailed();
+        let [(address, subject, text)] = &sent[..] else {
+            panic!("expected one email, got {sent:?}");
+        };
+        assert_eq!(
+            (address.as_str(), subject.as_str()),
+            ("kim@example.com", "Set up your VPN account")
+        );
+        assert!(text.contains("authenticator app"), "{text}");
+        let token = link_token(text);
+        let audit = fixture.audit();
+        assert!(
+            audit.contains(
+                "added kim in staff; emailing a setup link to kim@example.com, now their email"
+            ),
+            "{audit}"
+        );
+        assert!(
+            audit.contains("emailed the setup link of kim to kim@example.com"),
+            "{audit}"
+        );
+        assert!(!audit.contains(&token), "{audit}");
+        let (_, emails, links) = link_listing(&mut fixture, &session);
+        assert_eq!(emails.get("kim"), Some(&vec!["kim@example.com".to_owned()]));
+        assert_eq!(links.get("kim"), Some(&expires));
+        let check = |token: &str| PortalRequest::SetupLink {
+            token: token.to_owned(),
+        };
+        assert_eq!(
+            portal(&mut fixture, check(&token)),
+            PortalResponse::SetupLink {
+                user: "kim".to_owned(),
+                expires
+            }
+        );
+        let PortalResponse::SignedIn {
+            session: setup,
+            csrf: setup_csrf,
+            scope: PortalScope::Setup,
+            ..
+        } = portal(&mut fixture, setup_begin(&token))
+        else {
+            panic!("the link opened no setup session");
+        };
+        assert_eq!(portal(&mut fixture, check(&token)), PortalResponse::Denied);
+        assert_eq!(
+            portal(&mut fixture, setup_begin(&token)),
+            PortalResponse::Denied
+        );
+        assert!(
+            fixture
+                .audit()
+                .contains("a setup link that is unknown, used or expired")
+        );
+        let key = PortalRequest::KeyBegin {
+            session: setup.clone(),
+            csrf: setup_csrf.clone(),
+            old_code: None,
+        };
+        assert_eq!(portal(&mut fixture, key), PortalResponse::Denied);
+        let password = |new: &str| PortalRequest::SetupPassword {
+            session: setup.clone(),
+            csrf: setup_csrf.clone(),
+            new: new.to_owned(),
+        };
+        assert!(matches!(
+            portal(&mut fixture, password("short")),
+            PortalResponse::Invalid { .. }
+        ));
+        assert_eq!(
+            portal(&mut fixture, password("kim's own good password")),
+            PortalResponse::Done
+        );
+        let whoami = PortalRequest::Whoami {
+            session: setup.clone(),
+        };
+        let PortalResponse::User { scope, .. } = portal(&mut fixture, whoami) else {
+            panic!("the setup session ended with its password");
+        };
+        assert_eq!(scope, PortalScope::EnrollKey);
+        assert_eq!(
+            portal(&mut fixture, password("another good password")),
+            PortalResponse::Denied
+        );
+        assert!(matches!(
+            portal_login(&mut fixture, "kim", "kim's own good password", None, VPN),
+            PortalResponse::SignedIn {
+                scope: PortalScope::EnrollKey,
+                ..
+            }
+        ));
+        assert!(link_listing(&mut fixture, &session).2.is_empty());
+    }
+
+    #[test]
+    fn a_link_for_a_new_password_stops_the_old_one_and_only_the_newest_link_works() {
+        let mut fixture = Fixture::new(|_| {});
+        mail_server(&mut fixture);
+        let (session, csrf, _) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let admin = (session.as_str(), csrf.as_str());
+        let email = UserChange::SetEmail {
+            name: "sam".to_owned(),
+            email: "sam@example.com".to_owned(),
+        };
+        assert_eq!(
+            change_user(&mut fixture, &session, &csrf, email),
+            Response::Done
+        );
+        assert!(matches!(
+            portal_login(&mut fixture, "sam", "sam-password", None, VPN),
+            PortalResponse::SignedIn { .. }
+        ));
+        mailed();
+        assert!(matches!(
+            setup_link(&mut fixture, admin, "sam", None, "sam@home.example"),
+            Response::SetupLinkSent { .. }
+        ));
+        assert_eq!(
+            portal_login(&mut fixture, "sam", "sam-password", None, VPN),
+            PortalResponse::Denied
+        );
+        let first = mailed();
+        assert_eq!(
+            (first[0].0.as_str(), first[0].1.as_str()),
+            ("sam@home.example", "Choose a new VPN password")
+        );
+        let audit = fixture.audit();
+        assert!(
+            audit.contains(
+                "stopped the password of sam and ended their portal session; emailing a setup \
+                 link to sam@home.example, now one of their other emails"
+            ),
+            "{audit}"
+        );
+        let (_, emails, _) = link_listing(&mut fixture, &session);
+        assert_eq!(
+            emails.get("sam"),
+            Some(&vec![
+                "sam@example.com".to_owned(),
+                "sam@home.example".to_owned()
+            ])
+        );
+        let first_token = link_token(&first[0].2);
+        assert!(matches!(
+            setup_link(&mut fixture, admin, "sam", None, "sam@example.com"),
+            Response::SetupLinkSent { .. }
+        ));
+        let second_token = link_token(&mailed()[0].2);
+        assert_eq!(
+            portal(&mut fixture, setup_begin(&first_token)),
+            PortalResponse::Denied
+        );
+        fixture.service.onboarding.send = refuse_mail;
+        match setup_link(&mut fixture, admin, "sam", None, "sam@example.com") {
+            Response::Invalid { message } => assert!(
+                message.contains("so it was cancelled: the mail server refused"),
+                "{message}"
+            ),
+            other => panic!("a refused email got {other:?}"),
+        }
+        assert!(link_listing(&mut fixture, &session).2.is_empty());
+        assert_eq!(
+            portal(&mut fixture, setup_begin(&second_token)),
+            PortalResponse::Denied
+        );
+        let remove = |email: &str| UserChange::RemoveOtherEmail {
+            name: "sam".to_owned(),
+            email: email.to_owned(),
+        };
+        assert_eq!(
+            change_user(&mut fixture, &session, &csrf, remove("sam@home.example")),
+            Response::Done
+        );
+        assert!(matches!(
+            change_user(&mut fixture, &session, &csrf, remove("sam@home.example")),
+            Response::Invalid { .. }
+        ));
+        assert!(
+            fixture
+                .audit()
+                .contains("took sam@home.example off sam's other emails")
+        );
+    }
+
+    #[test]
+    fn a_setup_link_needs_the_portal_a_mail_server_a_known_name_and_a_primary() {
+        let refused = |response: Response, words: &str| match response {
+            Response::Invalid { message } => assert!(message.contains(words), "{message}"),
+            other => panic!("expected a refusal naming {words}, got {other:?}"),
+        };
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let admin = (session.as_str(), csrf.as_str());
+        let kim =
+            |fixture: &mut Fixture, email: &str| setup_link(fixture, admin, "kim", Some(""), email);
+        refused(kim(&mut fixture, "kim@example.com"), "no mail server");
+        mail_server(&mut fixture);
+        refused(
+            setup_link(&mut fixture, admin, "sam", Some(""), "sam@example.com"),
+            "already exists",
+        );
+        refused(
+            setup_link(&mut fixture, admin, "nobody", None, "nobody@example.com"),
+            "no user named nobody",
+        );
+        refused(
+            kim(&mut fixture, "not an address"),
+            "is not an email address",
+        );
+        fixture.service.onboarding.portal = None;
+        refused(kim(&mut fixture, "kim@example.com"), "user portal is off");
+        assert!(mailed().is_empty());
+        assert!(!fixture.audit().contains("vpn.user.setup_link"));
+        let mut replica = Fixture::new(|_| {});
+        in_cluster(&mut replica, "beta");
+        mail_server(&mut replica);
+        let (session, csrf, _) = signed_in(replica.login("alex", PASSWORD, LAN, MOMENT));
+        refused(
+            setup_link(
+                &mut replica,
+                (&session, &csrf),
+                "kim",
+                Some(""),
+                "kim@example.com",
+            ),
+            "replica of alpha",
+        );
+        match portal(&mut replica, setup_begin("any token")) {
+            PortalResponse::Invalid { message } => {
+                assert!(message.contains("try again later"), "{message}");
+            }
+            other => panic!("a replica used a setup link: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_setup_link_lasts_the_onboarding_tabs_hours_and_then_is_refused() {
+        let mut fixture = Fixture::new(|_| {});
+        mail_server(&mut fixture);
+        let (session, csrf, _) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        record(&fixture, "ONBOARDING_LINK_HOURS\treload\tdefault\t72\n");
+        assert_eq!(
+            change_settings(
+                &mut fixture,
+                &session,
+                &csrf,
+                &[("ONBOARDING_LINK_HOURS", "2")]
+            ),
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::AtOnce
+            }
+        );
+        mailed();
+        let Response::SetupLinkSent { expires, .. } = setup_link(
+            &mut fixture,
+            (&session, &csrf),
+            "kim",
+            Some(""),
+            "kim@example.com",
+        ) else {
+            panic!("no setup link was sent");
+        };
+        assert_eq!(expires, MOMENT + 7200);
+        let token = link_token(&mailed()[0].2);
+        let late = Request::Portal {
+            request: setup_begin(&token),
+        };
+        assert_eq!(
+            fixture.service.handle(late, MOMENT + 7200),
+            Response::Portal {
+                response: PortalResponse::Denied
+            }
+        );
+        assert!(
+            fixture
+                .audit()
+                .contains("a setup link that is unknown, used or expired")
+        );
+    }
+
+    #[test]
+    fn a_kit_is_emailed_from_its_page_while_the_portal_is_off_and_the_setting_allows() {
+        let mut fixture = Fixture::new(|_| {});
+        mail_server(&mut fixture);
+        let (session, csrf, _) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let new_password = || UserChange::SetPassword {
+            name: "sam".to_owned(),
+            password: None,
+        };
+        let mail_to = |response: Response| match response {
+            Response::Kit { mail_to, .. } => mail_to,
+            other => panic!("expected a kit, got {other:?}"),
+        };
+        assert_eq!(
+            mail_to(change_user(&mut fixture, &session, &csrf, new_password())),
+            None
+        );
+        fixture.service.onboarding.portal = None;
+        assert_eq!(
+            mail_to(change_user(&mut fixture, &session, &csrf, new_password())),
+            None
+        );
+        record(&fixture, "ONBOARDING_EMAIL_KIT\treload\tdefault\tfalse\n");
+        assert_eq!(
+            change_settings(
+                &mut fixture,
+                &session,
+                &csrf,
+                &[("ONBOARDING_EMAIL_KIT", "true")]
+            ),
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::AtOnce
+            }
+        );
+        let Response::Kit {
+            kit,
+            mail_to: Some(addresses),
+            ..
+        } = change_user(&mut fixture, &session, &csrf, new_password())
+        else {
+            panic!("the kit may not be emailed");
+        };
+        assert!(addresses.is_empty());
+        let password = kit.password.clone().unwrap();
+        let email = |with_password: bool, address: &str| Request::EmailKit {
+            session: session.clone(),
+            csrf: csrf.clone(),
+            name: "sam".to_owned(),
+            email: address.to_owned(),
+            password: Some(password.clone()),
+            key: None,
+            with_password,
+            with_key: false,
+        };
+        mailed();
+        match fixture
+            .service
+            .handle(email(false, "sam@example.com"), MOMENT)
+        {
+            Response::Kit {
+                kit: again,
+                mailed: Some(Ok(address)),
+                mail_to: Some(addresses),
+            } => {
+                assert_eq!(address, "sam@example.com");
+                assert_eq!(again.password.as_deref(), Some(password.as_str()));
+                assert_eq!(addresses, ["sam@example.com"]);
+            }
+            other => panic!("the kit was not emailed: {other:?}"),
+        }
+        let sent = mailed();
+        let [(address, subject, text)] = &sent[..] else {
+            panic!("expected one email, got {sent:?}");
+        };
+        assert_eq!(
+            (address.as_str(), subject.as_str()),
+            ("sam@example.com", "Your VPN account")
+        );
+        assert!(!text.contains(&password), "{text}");
+        assert!(
+            text.contains("gives you the password another way"),
+            "{text}"
+        );
+        assert!(text.contains(&kit.pin), "{text}");
+        fixture
+            .service
+            .handle(email(true, "sam@example.com"), MOMENT);
+        assert!(mailed()[0].2.contains(&format!("Password: {password}")));
+        match fixture
+            .service
+            .handle(email(false, "not an address"), MOMENT)
+        {
+            Response::Kit {
+                mailed: Some(Err(message)),
+                ..
+            } => assert!(message.contains("is not an email address"), "{message}"),
+            other => panic!("a bad address got {other:?}"),
+        }
+        assert!(mailed().is_empty());
+        let audit = fixture.audit();
+        for line in [
+            "emailing the onboarding kit of sam to sam@example.com, now their email, without the \
+             password or a key",
+            "emailed the onboarding kit of sam to sam@example.com, with the password",
+        ] {
+            assert!(audit.contains(line), "{line}: {audit}");
+        }
+    }
+
+    /// What `user` moved in `when`'s day, by `usage`.
+    fn day_total(usage: &quota::Usage, user: &str, when: When) -> u64 {
+        match usage.users.get(user) {
+            Some(used) => used
+                .in_period(quota::Per::Day, quota::Periods::Calendar, when)
+                .counted(quota::Counts::Both),
+            None => 0,
+        }
+    }
+
+    #[test]
+    fn a_replicas_usage_reaches_its_primary_once_and_only_the_primary_alerts() {
+        use crate::failover_fixtures::BETA;
+        let mut primary = Fixture::new(|_| {});
+        in_cluster(&mut primary, "alpha");
+        let mut replica = Fixture::new(|_| {});
+        in_cluster(&mut replica, "beta");
+        let (session, csrf, _) = signed_in(primary.login("alex", PASSWORD, LAN, MOMENT));
+        let admin = (session.as_str(), csrf.as_str());
+        assert_eq!(
+            set_limit(&mut primary, admin, Owner::User, "alex", ["0.5", "day", ""]),
+            Response::Done
+        );
+        let pull = next_exchange(&mut replica, MOMENT, is_pull);
+        deliver(&mut replica, &mut primary, BETA, pull, MOMENT);
+        let sessions = replica.service.control.sessions().unwrap();
+        replica.service.keep_quotas(MOMENT + 60, &sessions).unwrap();
+        let usage_file = |fixture: &Fixture| fixture.dir.path().join(quota::USAGE_FILE);
+        let when = When::at(&replica.service.quotas.place.zone, MOMENT + 60).unwrap();
+        let counted = day_total(&replica.service.quotas.usage, "alex", when);
+        assert!(counted > 0);
+        assert!(!usage_file(&replica).exists());
+        let untaken = replica.service.audit.outbox().unwrap().pending();
+        let usage_events = untaken
+            .iter()
+            .filter(|entry| matches!(entry.event, Forwarded::Usage { .. }))
+            .count();
+        assert_eq!(usage_events, 1);
+        replica.service.quotas.usage = quota::Usage::read(&usage_file(&replica)).unwrap();
+        replica.service.add_untaken_usage().unwrap();
+        assert_eq!(
+            day_total(&replica.service.quotas.usage, "alex", when),
+            counted
+        );
+        let held_before = day_total(
+            &quota::Usage::read(&usage_file(&primary)).unwrap(),
+            "alex",
+            when,
+        );
+        let pull = next_exchange(&mut replica, MOMENT + 61, is_pull);
+        deliver(&mut replica, &mut primary, BETA, pull, MOMENT + 61);
+        let held = quota::Usage::read(&usage_file(&primary)).unwrap();
+        assert_eq!(day_total(&held, "alex", when), held_before + counted);
+        assert_eq!(replica.service.quotas.usage, held);
+        assert_eq!(quota::Usage::read(&usage_file(&replica)).unwrap(), held);
+        assert!(replica.service.audit.outbox().unwrap().pending().is_empty());
+        primary.service.keep_quotas(MOMENT + 62, &[]).unwrap();
+        let audit = primary.audit();
+        assert_eq!(audit.matches("alex has used all of").count(), 2, "{audit}");
+    }
+
+    #[test]
+    fn a_replica_signs_admins_in_and_refuses_changes_with_its_primarys_name() {
+        let mut replica = Fixture::new(|_| {});
+        in_cluster(&mut replica, "beta");
+        let (session, csrf, _) = signed_in(replica.login("alex", PASSWORD, "192.168.1.20", MOMENT));
+        let refused = replica.service.handle(
+            Request::SetSiteEgress {
+                session,
+                csrf,
+                user: "sam".to_owned(),
+                on: true,
+            },
+            MOMENT,
+        );
+        match refused {
+            Response::Invalid { message } => {
+                assert!(message.contains("replica of alpha"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(replica.service.failover_role(), "replica");
+    }
+
+    #[test]
+    fn a_replica_refuses_a_vpn_users_change_on_the_portal_in_the_portals_words() {
+        let mut replica = Fixture::new(|_| {});
+        in_cluster(&mut replica, "beta");
+        let PortalResponse::SignedIn { session, csrf, .. } =
+            portal_login(&mut replica, "sam", "sam-password", None, LAN)
+        else {
+            panic!("sam was not signed in to the replica's portal");
+        };
+        let refused = portal(
+            &mut replica,
+            PortalRequest::ChangePassword {
+                session,
+                csrf,
+                current: "sam-password".to_owned(),
+                new: "sam-new-password".to_owned(),
+            },
+        );
+        match refused {
+            PortalResponse::Invalid { message } => {
+                assert!(message.contains("try again later"), "{message}");
+                assert!(!message.contains("alpha"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_settings_name_the_clusters_servers_but_not_its_witness() {
+        let mut alpha = Fixture::new(|_| {});
+        let servers_of = |fixture: &mut Fixture| {
+            let (session, _csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+            match fixture
+                .service
+                .handle(Request::ServerSettings { session }, MOMENT)
+            {
+                Response::ServerSettings { servers, .. } => servers,
+                other => panic!("expected the settings, got {other:?}"),
+            }
+        };
+        assert!(servers_of(&mut alpha).is_empty());
+        in_cluster_of(&mut alpha, "alpha", true);
+        assert_eq!(servers_of(&mut alpha), ["alpha", "beta"]);
+    }
+
+    #[test]
+    fn a_primary_that_takes_no_changes_tells_keepalived_it_is_paused() {
+        let mut alpha = Fixture::new(|_| {});
+        in_cluster_of(&mut alpha, "alpha", true);
+        assert_eq!(alpha.service.failover_role(), "primary");
+        assert_eq!(alpha.service.status_role(MOMENT), "paused");
+        let heard = &mut alpha
+            .service
+            .failover
+            .as_mut()
+            .unwrap()
+            .member
+            .as_mut()
+            .unwrap()
+            .heard;
+        heard.insert("witness".to_owned(), MOMENT);
+        assert_eq!(alpha.service.status_role(MOMENT + 1), "primary");
+        let silent = MOMENT + crate::failover::Timings::DEFAULT.stand_down_after();
+        assert_eq!(alpha.service.status_role(silent), "paused");
+        assert_eq!(alpha.service.failover_role(), "primary");
+        let mut beta = Fixture::new(|_| {});
+        in_cluster_of(&mut beta, "beta", true);
+        assert_eq!(beta.service.status_role(MOMENT), "replica");
+    }
+
+    #[test]
+    fn an_owner_promotes_a_replica_through_its_primarys_handover() {
+        use crate::failover_fixtures::BETA;
+        use crate::peer::{Answer, Request as PeerRequest};
+        let mut primary = Fixture::new(|_| {});
+        in_cluster(&mut primary, "alpha");
+        let mut replica = Fixture::new(|_| {});
+        in_cluster(&mut replica, "beta");
+        let pull = next_exchange(&mut replica, MOMENT, is_pull);
+        deliver(&mut replica, &mut primary, BETA, pull, MOMENT);
+        let (session, csrf, _) =
+            signed_in(replica.login("alex", PASSWORD, "192.168.1.20", MOMENT + 1));
+        assert_eq!(
+            replica
+                .service
+                .handle(Request::Promote { session, csrf }, MOMENT + 1),
+            Response::Done
+        );
+        let handover = next_exchange(&mut replica, MOMENT + 2, |request| {
+            matches!(request, PeerRequest::HandOver { failback: false })
+        });
+        assert_eq!(
+            deliver(&mut replica, &mut primary, BETA, handover, MOMENT + 2),
+            Answer::HandingOver
+        );
+        let refusing = primary.service.refusing_changes(MOMENT + 2).unwrap();
+        assert!(refusing.contains("handing its role to beta"), "{refusing}");
+        let mut now = MOMENT + 3;
+        while primary.service.failover_role() == "primary" && now < MOMENT + 10 {
+            let pull = next_exchange(&mut replica, now, is_pull);
+            deliver(&mut replica, &mut primary, BETA, pull, now);
+            primary.service.failover_beat(now).unwrap();
+            now += 1;
+        }
+        assert_eq!(primary.service.failover_role(), "replica");
+        let pull = next_exchange(&mut replica, now, is_pull);
+        let answer = deliver(&mut replica, &mut primary, BETA, pull, now);
+        assert!(matches!(answer, Answer::NotPrimary { .. }), "{answer:?}");
+        assert_eq!(replica.service.failover_role(), "primary");
+        let refusing = primary.service.refusing_changes(now).unwrap();
+        assert!(refusing.contains("replica of beta"), "{refusing}");
+        let audit = replica.audit();
+        assert!(audit.contains("failover.primary"), "{audit}");
+    }
+
+    #[test]
+    fn a_replica_promotes_itself_with_the_witness_and_hands_the_role_back_once_the_primary_is_in_step()
+     {
+        use crate::failover::{Ask, Promotion, Term, Timings, Witness};
+        use crate::failover_fixtures::{ALPHA, BETA};
+        use crate::peer::{Answer, Request as PeerRequest};
+        const PROMOTE_AFTER: u64 = Timings::DEFAULT.promote_after;
+        const FAIL_BACK_AFTER: u64 = Timings::DEFAULT.fail_back_after;
+        let mut alpha = Fixture::new(|_| {});
+        in_cluster_of(&mut alpha, "alpha", true);
+        let mut beta = Fixture::new(|_| {});
+        in_cluster_of(&mut beta, "beta", true);
+        let mut witness = Witness::new(Term::founded("alpha"), MOMENT, Timings::DEFAULT);
+        let grant_of = |exchange: &roles::Exchange| match &exchange.request {
+            PeerRequest::Grant { term, ask } => Some((*term, ask.clone())),
+            PeerRequest::Status { .. }
+            | PeerRequest::Pull(_)
+            | PeerRequest::HandOver { .. }
+            | PeerRequest::Join { .. } => None,
+        };
+        let lost = MOMENT + PROMOTE_AFTER;
+        let beat = beta.service.failover_beat(lost).unwrap().unwrap();
+        let asked = beat
+            .exchanges
+            .into_iter()
+            .find(|exchange| grant_of(exchange).is_some())
+            .unwrap();
+        let (number, ask) = grant_of(&asked).unwrap();
+        assert!(matches!(ask, Ask::Automatic { .. }), "{ask:?}");
+        let promoted = witness.grant("beta", number, &ask, lost).unwrap();
+        assert_eq!(
+            promoted.promotion,
+            Promotion::Automatic {
+                preferred: "alpha".to_owned()
+            }
+        );
+        beta.service
+            .failover_heard(
+                vec![roles::Heard {
+                    exchange: asked,
+                    answer: Ok(Answer::Granted {
+                        term: promoted.clone(),
+                    }),
+                }],
+                lost,
+            )
+            .unwrap();
+        assert_eq!(beta.service.failover_role(), "primary");
+        alpha.service.failover_answer(
+            Some(&crate::peer::fingerprint_of(BETA).unwrap()),
+            "192.0.2.9".parse().unwrap(),
+            PeerRequest::Status {
+                term: promoted,
+                digest: String::new(),
+                members: Vec::new(),
+            },
+            lost,
+        );
+        assert_eq!(alpha.service.failover_role(), "replica");
+        let mut now = lost + 1;
+        for _ in 0..3 {
+            let pull = next_exchange(&mut alpha, now, is_pull);
+            deliver(&mut alpha, &mut beta, ALPHA, pull, now);
+            now += 1;
+        }
+        let in_step = match alpha.service.membership() {
+            Some(member) => member.in_step_since,
+            None => None,
+        };
+        let since = in_step.unwrap();
+        let almost = since + FAIL_BACK_AFTER - 1;
+        let pull = next_exchange(&mut alpha, almost, is_pull);
+        deliver(&mut alpha, &mut beta, ALPHA, pull, almost);
+        let early = alpha.service.failover_beat(almost).unwrap().unwrap();
+        assert!(
+            !early
+                .exchanges
+                .iter()
+                .any(|exchange| matches!(exchange.request, PeerRequest::HandOver { .. }))
+        );
+        let back = next_exchange(&mut alpha, since + FAIL_BACK_AFTER, |request| {
+            matches!(request, PeerRequest::HandOver { failback: true })
+        });
+        now = since + FAIL_BACK_AFTER;
+        assert_eq!(
+            deliver(&mut alpha, &mut beta, ALPHA, back, now),
+            Answer::HandingOver
+        );
+        let mut handed = None;
+        for _ in 0..5 {
+            now += 1;
+            let pull = next_exchange(&mut alpha, now, is_pull);
+            deliver(&mut alpha, &mut beta, ALPHA, pull, now);
+            let beat = beta.service.failover_beat(now).unwrap().unwrap();
+            if let Some(exchange) = beat
+                .exchanges
+                .into_iter()
+                .find(|exchange| grant_of(exchange).is_some())
+            {
+                handed = Some(exchange);
+                break;
+            }
+        }
+        let handed = handed.unwrap();
+        let (number, ask) = grant_of(&handed).unwrap();
+        let back = witness.grant("beta", number, &ask, now).unwrap();
+        assert_eq!(back.primary, "alpha");
+        assert_eq!(back.promotion, Promotion::FailedBack);
+        beta.service
+            .failover_heard(
+                vec![roles::Heard {
+                    exchange: handed,
+                    answer: Ok(Answer::Granted { term: back }),
+                }],
+                now,
+            )
+            .unwrap();
+        assert_eq!(beta.service.failover_role(), "replica");
+        let pull = next_exchange(&mut alpha, now + 1, is_pull);
+        deliver(&mut alpha, &mut beta, ALPHA, pull, now + 1);
+        assert_eq!(alpha.service.failover_role(), "primary");
+    }
+
+    #[test]
+    fn a_primary_that_hears_of_a_later_term_steps_down_and_keeps_its_own_copies_aside() {
+        use crate::failover::{Promotion, Term};
+        use crate::failover_fixtures::{ALPHA, BETA};
+        use crate::peer::Request as PeerRequest;
+        let mut old = Fixture::new(|_| {});
+        in_cluster(&mut old, "alpha");
+        let mut new = Fixture::new(|_| {});
+        in_cluster(&mut new, "beta");
+        let later = Term::founded("alpha").next("beta", Promotion::Owner);
+        let status = PeerRequest::Status {
+            term: later.clone(),
+            digest: String::new(),
+            members: Vec::new(),
+        };
+        new.service.failover_answer(
+            Some(&crate::peer::fingerprint_of(ALPHA).unwrap()),
+            "192.0.2.9".parse().unwrap(),
+            status.clone(),
+            MOMENT,
+        );
+        assert_eq!(new.service.failover_role(), "primary");
+        old.service.failover_answer(
+            Some(&crate::peer::fingerprint_of(BETA).unwrap()),
+            "192.0.2.9".parse().unwrap(),
+            status,
+            MOMENT,
+        );
+        assert_eq!(old.service.failover_role(), "replica");
+        let pull = next_exchange(&mut old, MOMENT + 1, is_pull);
+        deliver(&mut old, &mut new, ALPHA, pull, MOMENT + 1);
+        let kept = old.dir.path().join("failover").join("kept");
+        let folders: Vec<_> = fs::read_dir(&kept).unwrap().collect();
+        assert_eq!(folders.len(), 1);
+        let folder = folders.into_iter().next().unwrap().unwrap().path();
+        let kept_admins = folder.join("panel").join("admins.json");
+        assert!(kept_admins.exists(), "{}", kept_admins.display());
+        let waiting = old.service.audit.outbox().unwrap().pending();
+        assert!(
+            waiting.iter().any(|entry| matches!(
+                &entry.event,
+                Forwarded::Audit { record } if record.action == "failover.kept"
+            )),
+            "{waiting:?}"
+        );
+    }
+
+    fn scrape(fixture: &mut Fixture, token: &str) -> Response {
+        fixture.service.handle(
+            Request::Metrics {
+                token: token.to_owned(),
+            },
+            MOMENT,
+        )
+    }
+
+    fn make_metrics_token(fixture: &mut Fixture, session: &str, csrf: &str) -> Response {
+        fixture.service.handle(
+            Request::AddMetricsToken {
+                session: session.to_owned(),
+                csrf: csrf.to_owned(),
+                name: "Prometheus".to_owned(),
+            },
+            MOMENT,
+        )
+    }
+
+    #[test]
+    fn the_metrics_are_off_until_an_owner_makes_a_token() {
+        let mut fixture = Fixture::new(|_| {});
+        assert_eq!(scrape(&mut fixture, ""), Response::MetricsOff);
+        assert_eq!(scrape(&mut fixture, "guess"), Response::MetricsOff);
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let Response::MetricsTokenAdded { id, name, token } =
+            make_metrics_token(&mut fixture, &session, &csrf)
+        else {
+            panic!("no token was made");
+        };
+        assert_eq!(name, "Prometheus");
+        assert!(
+            fixture
+                .audit()
+                .contains("made the metrics token Prometheus")
+        );
+        let Response::Metrics { text } = scrape(&mut fixture, &token.0) else {
+            panic!("the token was refused");
+        };
+        for line in [
+            "ocserv_up 1",
+            "ocserv_sessions 2",
+            "ocpanel_country_dropped_packets_total 5",
+            "ocpanel_country_dropped_bytes_total 300",
+        ] {
+            assert!(
+                text.lines().any(|written| written == line),
+                "{line}\n{text}"
+            );
+        }
+        assert!(!text.contains("ocserv_user_"), "{text}");
+        assert_eq!(scrape(&mut fixture, "not the token"), Response::Denied);
+        assert_eq!(scrape(&mut fixture, ""), Response::Denied);
+        let listed = fixture.service.handle(
+            Request::MetricsTokens {
+                session: session.clone(),
+            },
+            MOMENT,
+        );
+        let Response::MetricsTokens { tokens } = listed else {
+            panic!("the tokens were not listed: {listed:?}");
+        };
+        assert_eq!(tokens.len(), 1);
+        assert_eq!((tokens[0].id, tokens[0].last_used), (id, Some(MOMENT)));
+        let revoked = fixture.service.handle(
+            Request::RemoveMetricsToken {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                id,
+            },
+            MOMENT,
+        );
+        assert_eq!(revoked, Response::Done);
+        assert!(
+            fixture
+                .audit()
+                .contains("revoked the metrics token Prometheus")
+        );
+        assert_eq!(scrape(&mut fixture, &token.0), Response::MetricsOff);
+    }
+
+    #[test]
+    fn each_users_figures_follow_their_setting() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let Response::MetricsTokenAdded { token, .. } =
+            make_metrics_token(&mut fixture, &session, &csrf)
+        else {
+            panic!("no token was made");
+        };
+        let state = fixture.dir.path().join("panel-settings");
+        let mut lines = fs::read_to_string(&state).unwrap();
+        lines.push_str("METRICS_PER_USER\treload\tpanel\ttrue\n");
+        fs::write(&state, lines).unwrap();
+        let Response::Metrics { text } = scrape(&mut fixture, &token.0) else {
+            panic!("the token was refused");
+        };
+        assert!(
+            text.lines()
+                .any(|line| line == "ocserv_user_sessions{user=\"alex\"} 1"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn only_owners_manage_the_metrics_tokens() {
+        for role in [Role::Operator, Role::Viewer] {
+            let mut fixture = Fixture::new(|admin| admin.role = role);
+            let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+            assert!(matches!(
+                make_metrics_token(&mut fixture, &session, &csrf),
+                Response::Invalid { .. }
+            ));
+            assert!(matches!(
+                fixture
+                    .service
+                    .handle(Request::MetricsTokens { session }, MOMENT),
+                Response::Invalid { .. }
+            ));
+            assert!(
+                fixture
+                    .audit()
+                    .contains("only owners can manage the metrics tokens")
+            );
+            assert_eq!(scrape(&mut fixture, ""), Response::MetricsOff);
+        }
+    }
+
+    #[test]
+    fn a_metrics_token_needs_the_pages_csrf_token() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, _csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let refused = make_metrics_token(&mut fixture, &session, "not the csrf token");
+        assert!(
+            !matches!(refused, Response::MetricsTokenAdded { .. }),
+            "{refused:?}"
+        );
+        assert_eq!(scrape(&mut fixture, ""), Response::MetricsOff);
+    }
+
+    /// Adds `lines` to the record of where each setting came from.
+    fn record(fixture: &Fixture, lines: &str) {
+        let state = fixture.dir.path().join("panel-settings");
+        let mut text = fs::read_to_string(&state).unwrap();
+        text.push_str(lines);
+        fs::write(&state, text).unwrap();
+    }
+
+    #[test]
+    fn the_plain_port_is_served_once_the_container_opened_it() {
+        let mut fixture = Fixture::new(|_| {});
+        assert_eq!(
+            fixture.service.handle(Request::MetricsPlain, MOMENT),
+            Response::Denied
+        );
+        record(
+            &fixture,
+            "METRICS_PORT\tstart\tenvironment\t8447\nMETRICS_NETWORKS\tstart\tenvironment\t10.0.0.0/8\n",
+        );
+        let Response::Metrics { text } = fixture.service.handle(Request::MetricsPlain, MOMENT)
+        else {
+            panic!("the plain port was refused");
+        };
+        assert!(text.lines().any(|line| line == "ocserv_up 1"), "{text}");
+    }
+
+    #[test]
+    fn a_save_cannot_leave_a_plain_port_that_stops_the_next_start() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        record(
+            &fixture,
+            "METRICS_PORT\tstart\tdefault\t\nMETRICS_NETWORKS\tstart\tdefault\t\n",
+        );
+        for (values, why) in [
+            (&[("METRICS_PORT", "8447")][..], "needs METRICS_NETWORKS"),
+            (
+                &[("METRICS_NETWORKS", "10.0.0.0/8")][..],
+                "needs METRICS_PORT",
+            ),
+            (
+                &[("METRICS_PORT", "8443"), ("METRICS_NETWORKS", "10.0.0.0/8")][..],
+                "8443 is already the panel's port",
+            ),
+        ] {
+            match change_settings(&mut fixture, &session, &csrf, values) {
+                Response::Invalid { message } => assert!(message.contains(why), "{message}"),
+                other => panic!("{values:?} was not refused: {other:?}"),
+            }
+        }
+        assert!(!fixture.dir.path().join("settings.env").exists());
+        let saved = change_settings(
+            &mut fixture,
+            &session,
+            &csrf,
+            &[("METRICS_PORT", "8447"), ("METRICS_NETWORKS", "10.0.0.0/8")],
+        );
+        assert!(!matches!(saved, Response::Invalid { .. }), "{saved:?}");
+        let stored = fs::read_to_string(fixture.dir.path().join("settings.env")).unwrap();
+        assert!(stored.contains("METRICS_PORT=8447"), "{stored}");
+    }
+
+    const BACKUP_PASSPHRASE: &str = "tuba-lantern-orbit-57-quill-mango";
+
+    /// A fixture whose backups use scrypt's lowest work factor the settings
+    /// allow, so the tests that seal one stay quick.
+    fn backup_fixture(change: impl FnOnce(&mut Admin)) -> Fixture {
+        let fixture = Fixture::new(change);
+        record(&fixture, "BACKUP_WORK_FACTOR\treload\tpanel\t15\n");
+        fixture
+    }
+
+    fn backup_request(session: &str, csrf: &str, passphrase: Option<&str>) -> Request {
+        Request::MakeBackup {
+            session: session.to_owned(),
+            csrf: csrf.to_owned(),
+            passphrase: passphrase.map(str::to_owned),
+            location_databases: false,
+        }
+    }
+
+    /// Runs `request` the way the helper's connections do: its slow part
+    /// between a begin and a finish.
+    fn slowly(fixture: &mut Fixture, request: Request) -> Response {
+        match fixture.service.begin(request, MOMENT) {
+            slow::Step::Answered(response) => response,
+            slow::Step::Slow(work) => {
+                let done = work.run();
+                fixture.service.finish(done, MOMENT)
+            }
+        }
+    }
+
+    /// Reads the made backup `id` whole, a piece at a time.
+    fn read_backup(fixture: &mut Fixture, session: &str, id: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        loop {
+            let piece = fixture.service.handle(
+                Request::ReadBackup {
+                    session: session.to_owned(),
+                    id: id.to_owned(),
+                    offset: u64::try_from(bytes.len()).unwrap(),
+                },
+                MOMENT,
+            );
+            let Response::BackupPart { bytes: text, last } = piece else {
+                panic!("a piece was refused: {piece:?}");
+            };
+            bytes.extend(data_encoding::BASE64.decode(text.as_bytes()).unwrap());
+            if last {
+                return bytes;
+            }
+        }
+    }
+
+    /// Begins a restore and sends `bytes` as its backup, returning its id.
+    fn upload(fixture: &mut Fixture, session: &str, csrf: &str, bytes: &[u8]) -> String {
+        let Response::RestoreBegun { id } = fixture.service.handle(
+            Request::BeginRestore {
+                session: session.to_owned(),
+                csrf: csrf.to_owned(),
+            },
+            MOMENT,
+        ) else {
+            panic!("no restore began");
+        };
+        let sent = fixture.service.handle(
+            Request::RestorePart {
+                session: session.to_owned(),
+                id: id.clone(),
+                bytes: data_encoding::BASE64.encode(bytes),
+            },
+            MOMENT,
+        );
+        assert_eq!(sent, Response::Done);
+        id
+    }
+
+    #[test]
+    fn an_owner_backs_up_the_server_and_stages_its_restore() {
+        let mut fixture = backup_fixture(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let request = backup_request(&session, &csrf, Some(BACKUP_PASSPHRASE));
+        let Response::BackupMade {
+            id, size, sealed, ..
+        } = slowly(&mut fixture, request)
+        else {
+            panic!("no backup was made");
+        };
+        assert!(sealed);
+        assert!(fixture.audit().contains("made an encrypted backup of"));
+        let bytes = read_backup(&mut fixture, &session, &id);
+        assert_eq!(u64::try_from(bytes.len()).unwrap(), size);
+        assert!(bytes.starts_with(b"age-encryption.org/v1\n"));
+        let again = fixture.service.handle(
+            Request::ReadBackup {
+                session: session.clone(),
+                id,
+                offset: 0,
+            },
+            MOMENT,
+        );
+        assert!(matches!(again, Response::Invalid { .. }), "{again:?}");
+
+        let id = upload(&mut fixture, &session, &csrf, &bytes);
+        let checked = slowly(
+            &mut fixture,
+            Request::CheckRestore {
+                session: session.clone(),
+                csrf: csrf.clone(),
+                id,
+                passphrase: Some(BACKUP_PASSPHRASE.to_owned()),
+                remove_missing: true,
+                keep_replaced: true,
+            },
+        );
+        let Response::RestoreStaged { waiting } = checked else {
+            panic!("the restore was not staged: {checked:?}");
+        };
+        assert_eq!((waiting.by.as_str(), waiting.made), ("alex", MOMENT));
+        assert_eq!(waiting.instance, "vpn-test");
+        assert!(fixture.audit().contains("checked the backup made at"));
+        let Response::Backups { view } = fixture.service.handle(
+            Request::Backups {
+                session: session.clone(),
+            },
+            MOMENT,
+        ) else {
+            panic!("the Backups tab was refused");
+        };
+        assert_eq!(view.waiting, Some(waiting));
+        assert_eq!(view.min_passphrase, 16);
+        let cancelled = fixture.service.handle(
+            Request::CancelRestore {
+                session: session.clone(),
+                csrf,
+            },
+            MOMENT,
+        );
+        assert_eq!(cancelled, Response::Done);
+        assert!(
+            fixture
+                .audit()
+                .contains("cancelled the restore of the backup")
+        );
+    }
+
+    #[test]
+    fn a_restore_check_refuses_the_wrong_passphrase_and_says_so() {
+        let mut fixture = backup_fixture(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let request = backup_request(&session, &csrf, Some(BACKUP_PASSPHRASE));
+        let Response::BackupMade { id, .. } = slowly(&mut fixture, request) else {
+            panic!("no backup was made");
+        };
+        let bytes = read_backup(&mut fixture, &session, &id);
+        let id = upload(&mut fixture, &session, &csrf, &bytes);
+        let checked = fixture.service.handle(
+            Request::CheckRestore {
+                session,
+                csrf,
+                id,
+                passphrase: Some("not the passphrase at all".to_owned()),
+                remove_missing: true,
+                keep_replaced: true,
+            },
+            MOMENT,
+        );
+        let Response::Invalid { message } = checked else {
+            panic!("the wrong passphrase was taken: {checked:?}");
+        };
+        assert!(message.contains("does not open"), "{message}");
+        assert!(
+            fixture
+                .audit()
+                .contains("the passphrase does not open this backup")
+        );
+    }
+
+    #[test]
+    fn a_backup_needs_an_owner_the_pages_csrf_token_and_a_long_passphrase() {
+        for role in [Role::Operator, Role::Viewer] {
+            let mut fixture = backup_fixture(|admin| admin.role = role);
+            let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+            let request = backup_request(&session, &csrf, None);
+            assert!(matches!(
+                slowly(&mut fixture, request),
+                Response::Invalid { .. }
+            ));
+            let opened = fixture.service.handle(
+                Request::BeginRestore {
+                    session: session.clone(),
+                    csrf,
+                },
+                MOMENT,
+            );
+            assert!(matches!(opened, Response::Invalid { .. }), "{opened:?}");
+            let viewed = fixture.service.handle(Request::Backups { session }, MOMENT);
+            assert!(matches!(viewed, Response::Invalid { .. }), "{viewed:?}");
+            assert!(
+                fixture
+                    .audit()
+                    .contains("only owners can make and restore backups")
+            );
+        }
+        let mut fixture = backup_fixture(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        let request = backup_request(&session, "not the csrf token", None);
+        assert_eq!(slowly(&mut fixture, request), Response::Denied);
+        for (passphrase, why) in [
+            ("", "give the backup a passphrase"),
+            ("fifteen chars!!", "at least 16"),
+        ] {
+            let request = backup_request(&session, &csrf, Some(passphrase));
+            match slowly(&mut fixture, request) {
+                Response::Invalid { message } => assert!(message.contains(why), "{message}"),
+                other => panic!("{passphrase:?} was taken: {other:?}"),
+            }
+        }
+        let request = backup_request(&session, &csrf, None);
+        assert!(matches!(
+            slowly(&mut fixture, request),
+            Response::BackupMade { sealed: false, .. }
+        ));
+        assert!(fixture.audit().contains("made a plain backup of"));
+    }
+
+    #[test]
+    fn a_save_cannot_leave_a_backup_setting_out_of_its_range() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        record(
+            &fixture,
+            "BACKUP_PASSPHRASE_MIN_LENGTH\treload\tdefault\t16\n",
+        );
+        match change_settings(
+            &mut fixture,
+            &session,
+            &csrf,
+            &[("BACKUP_PASSPHRASE_MIN_LENGTH", "7")],
+        ) {
+            Response::Invalid { message } => {
+                assert!(message.contains("from 8 to 128"), "{message}");
+            }
+            other => panic!("a 7-character minimum was saved: {other:?}"),
+        }
+        assert!(!fixture.dir.path().join("settings.env").exists());
+    }
+
+    #[test]
+    fn a_setting_only_the_panel_reads_applies_at_once() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        record(&fixture, "QUOTA_WARN_PERCENT\treload\tdefault\t80\n");
+        let percent = |value| [("QUOTA_WARN_PERCENT", value)];
+        assert_eq!(
+            change_settings(&mut fixture, &session, &csrf, &percent("90")),
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::AtOnce
+            }
+        );
+        assert!(
+            fixture
+                .audit()
+                .contains("set QUOTA_WARN_PERCENT to 90; applied at once")
+        );
+        record(&fixture, "QUOTA_WARN_PERCENT\treload\tdefault\t80\n");
+        match change_settings(&mut fixture, &session, &csrf, &percent("49")) {
+            Response::Invalid { message } => {
+                assert!(message.contains("from 50 to 99"), "{message}");
+            }
+            other => panic!("a 49 percent alert was saved: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_onboarding_settings_apply_at_once_and_a_link_lasts_at_most_a_week() {
+        let mut fixture = Fixture::new(|_| {});
+        let (session, csrf, _scope) = signed_in(fixture.login("alex", PASSWORD, LAN, MOMENT));
+        record(&fixture, "ONBOARDING_LINK_HOURS\treload\tdefault\t72\n");
+        let hours = |value| [("ONBOARDING_LINK_HOURS", value)];
+        assert_eq!(
+            change_settings(&mut fixture, &session, &csrf, &hours("24")),
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::AtOnce
+            }
+        );
+        assert!(
+            fixture
+                .audit()
+                .contains("set ONBOARDING_LINK_HOURS to 24; applied at once")
+        );
+        record(&fixture, "ONBOARDING_LINK_HOURS\treload\tdefault\t72\n");
+        match change_settings(&mut fixture, &session, &csrf, &hours("169")) {
+            Response::Invalid { message } => {
+                assert!(message.contains("from 1 to 168"), "{message}");
+            }
+            other => panic!("a setup link lasting 169 hours was saved: {other:?}"),
+        }
+        record(&fixture, "ONBOARDING_EMAIL_KIT\treload\tdefault\tfalse\n");
+        let kit = |value| [("ONBOARDING_EMAIL_KIT", value)];
+        match change_settings(&mut fixture, &session, &csrf, &kit("maybe")) {
+            Response::Invalid { message } => {
+                assert!(message.contains("true or false"), "{message}");
+            }
+            other => panic!("a kit email setting of maybe was saved: {other:?}"),
+        }
+        assert_eq!(
+            change_settings(&mut fixture, &session, &csrf, &kit("true")),
+            Response::ServerSettingsSaved {
+                effect: SettingsEffect::AtOnce
+            }
+        );
+        assert!(
+            fixture
+                .audit()
+                .contains("set ONBOARDING_EMAIL_KIT to true; applied at once")
+        );
+    }
+
+    #[test]
+    fn restores_are_changes_a_replica_refuses_and_backups_are_not() {
+        let session = String::new();
+        let csrf = String::new();
+        for request in [
+            Request::BeginRestore {
+                session: session.clone(),
+                csrf: csrf.clone(),
+            },
+            Request::CancelRestore {
+                session: session.clone(),
+                csrf: csrf.clone(),
+            },
+        ] {
+            assert!(request.changes(), "{request:?}");
+        }
+        for request in [
+            Request::Backups {
+                session: session.clone(),
+            },
+            Request::MakeBackup {
+                session,
+                csrf,
+                passphrase: None,
+                location_databases: false,
+            },
+        ] {
+            assert!(!request.changes(), "{request:?}");
+        }
     }
 }

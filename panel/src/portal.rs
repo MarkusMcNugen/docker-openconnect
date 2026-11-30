@@ -18,6 +18,9 @@ pub enum PortalScope {
     /// Only enrolling the user's first authenticator key: a user without a
     /// key, signed in with the password alone while the VPN asks for codes.
     EnrollKey,
+    /// Only setting the user's password: a user who opened the setup link an
+    /// admin emailed them.
+    Setup,
 }
 
 /// A VPN user signed in to the portal.
@@ -26,7 +29,7 @@ pub struct PortalSession {
     pub user: String,
     pub scope: PortalScope,
     pub from: IpAddr,
-    /// The token every change made in this session must carry.
+    /// The token every change made in this session must include.
     pub csrf: String,
     pub created: u64,
     pub last_seen: u64,
@@ -104,12 +107,13 @@ impl PortalSessions {
         Some(session.clone())
     }
 
-    /// Gives the session for `token` the full scope, once its user has
-    /// enrolled a key.
-    pub fn widen(&mut self, token: &str) -> bool {
+    /// Gives the session for `token` the scope `scope`: the full portal once
+    /// its user has enrolled a key, or whatever follows a setup link's
+    /// password.
+    pub fn rescope(&mut self, token: &str, scope: PortalScope) -> bool {
         match self.by_digest.get_mut(&secret::digest(token)) {
             Some(session) => {
-                session.scope = PortalScope::Full;
+                session.scope = scope;
                 true
             }
             None => false,
@@ -187,7 +191,7 @@ mod tests {
             (session.user.as_str(), session.scope),
             ("sam", PortalScope::EnrollKey)
         );
-        assert!(sessions.widen(&issued.token));
+        assert!(sessions.rescope(&issued.token, PortalScope::Full));
         assert_eq!(
             sessions.touch(&issued.token, 100).unwrap().scope,
             PortalScope::Full

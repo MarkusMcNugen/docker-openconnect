@@ -35,7 +35,7 @@ pub struct History {
 }
 
 impl History {
-    /// A history holding `hours` of samples taken every `interval` seconds.
+    /// A history of `hours` of samples taken every `interval` seconds.
     pub fn new(hours: u64, interval: u64) -> Result<History, String> {
         let capacity = usize::try_from(hours * 3600 / interval.max(1))
             .map_err(|error| format!("{hours} hours of samples do not fit in memory: {error}"))?;

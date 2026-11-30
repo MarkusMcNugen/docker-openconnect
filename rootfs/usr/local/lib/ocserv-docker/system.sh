@@ -2,7 +2,7 @@
 # Checks the kernel features the server needs and prepares the directories
 # and files it reads. Requires common.sh and settings.sh.
 
-# Prints a sysctl's current value, or nothing when the kernel lacks it.
+# Prints a sysctl's current value, or nothing when the kernel has no such sysctl.
 sysctl_read() {
     local path=/proc/sys/${1//.//}
     if [[ -r $path ]]; then

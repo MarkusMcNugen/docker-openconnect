@@ -1,20 +1,25 @@
-//! Admin passkeys: the WebAuthn relying party they are registered with, the
-//! two ceremonies that register one and check one at sign-in, and the names
-//! admins give them.
+//! Passkeys, for admins on the panel and for VPN users on the user portal:
+//! the WebAuthn relying party each is registered with, the two ceremonies
+//! that register one and check one at sign-in, and the names they are given.
 
 use std::fmt;
 use std::time::Duration;
 
 use webauthn_rs::prelude::{
-    AuthenticationResult, Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
-    RegisterPublicKeyCredential, Url, Uuid, Webauthn, WebauthnBuilder,
+    AuthenticationResult, CreationChallengeResponse, Passkey, PasskeyAuthentication,
+    PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, Url, Uuid, Webauthn,
+    WebauthnBuilder,
 };
 
 use crate::config::Host;
 use crate::store::StoredPasskey;
 
-/// The name authenticators show when a passkey is created or used.
-const RP_NAME: &str = "OpenConnect admin panel";
+/// The name authenticators show when an admin's passkey is created or used.
+pub const PANEL_NAME: &str = "OpenConnect admin panel";
+
+/// The name authenticators show when a VPN user's portal passkey is created
+/// or used.
+pub const PORTAL_NAME: &str = "OpenConnect user portal";
 
 /// The most passkeys one admin may register.
 pub const MAX_PASSKEYS: usize = 10;
@@ -31,7 +36,7 @@ pub struct RelyingParty {
     pub webauthn: Webauthn,
 }
 
-/// Why the browser's answer to a passkey prompt was refused.
+/// Why the browser's response to a passkey prompt was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused(pub String);
 
@@ -47,7 +52,7 @@ impl RelyingParty {
     }
 
     /// Starts registering a passkey for an admin: `user` is the handle all of
-    /// the admin's passkeys carry, and `existing` are their passkeys so far,
+    /// the admin's passkeys include, and `existing` are their passkeys so far,
     /// which the browser will not register twice. Returns the options for the
     /// browser's passkey prompt, as JSON, and the state the registration
     /// finishes with.
@@ -57,21 +62,56 @@ impl RelyingParty {
         admin: &str,
         existing: &[Passkey],
     ) -> Result<(String, PasskeyRegistration), String> {
-        let exclude = existing
-            .iter()
-            .map(|passkey| passkey.cred_id().clone())
-            .collect();
-        let (options, state) = self
-            .webauthn
-            .start_passkey_registration(user, admin, admin, Some(exclude))
-            .map_err(|error| format!("a passkey registration could not start: {error}"))?;
+        let (options, state) = self.start_registration(user, admin, existing)?;
         let options = serde_json::to_string(&options).map_err(|error| {
             format!("the passkey prompt's options could not be written: {error}")
         })?;
         Ok((options, state))
     }
 
-    /// The passkey the browser registered, from its answer as JSON, checked
+    /// Starts registering a discoverable passkey, one the authenticator
+    /// keeps with the user's handle so that the browser can offer it at a
+    /// prompt that lists no passkeys, as the user portal's sign-in does.
+    /// Otherwise as [`RelyingParty::begin_registration`]; an authenticator
+    /// that cannot keep a passkey refuses the prompt.
+    pub fn begin_discoverable_registration(
+        &self,
+        user: Uuid,
+        name: &str,
+        existing: &[Passkey],
+    ) -> Result<(String, PasskeyRegistration), String> {
+        let (mut options, state) = self.start_registration(user, name, existing)?;
+        let Some(selection) = options.public_key.authenticator_selection.as_mut() else {
+            return Err("the passkey prompt's options choose no authenticator".to_owned());
+        };
+        selection.require_resident_key = true;
+        selection.resident_key = Some(
+            serde_json::from_value(serde_json::Value::from("required")).map_err(|error| {
+                format!("the passkey prompt cannot ask for a discoverable passkey: {error}")
+            })?,
+        );
+        let options = serde_json::to_string(&options).map_err(|error| {
+            format!("the passkey prompt's options could not be written: {error}")
+        })?;
+        Ok((options, state))
+    }
+
+    fn start_registration(
+        &self,
+        user: Uuid,
+        name: &str,
+        existing: &[Passkey],
+    ) -> Result<(CreationChallengeResponse, PasskeyRegistration), String> {
+        let exclude = existing
+            .iter()
+            .map(|passkey| passkey.cred_id().clone())
+            .collect();
+        self.webauthn
+            .start_passkey_registration(user, name, name, Some(exclude))
+            .map_err(|error| format!("a passkey registration could not start: {error}"))
+    }
+
+    /// The passkey the browser registered, from its response as JSON, checked
     /// against the registration's state.
     pub fn finish_registration(
         &self,
@@ -80,9 +120,7 @@ impl RelyingParty {
     ) -> Result<Passkey, Refused> {
         let credential: RegisterPublicKeyCredential =
             serde_json::from_str(answer).map_err(|error| {
-                Refused(format!(
-                    "the browser's answer is not a new passkey: {error}"
-                ))
+                Refused(format!("the browser's reply is not a new passkey: {error}"))
             })?;
         self.webauthn
             .finish_passkey_registration(&credential, state)
@@ -105,7 +143,27 @@ impl RelyingParty {
         Ok((options, state))
     }
 
-    /// Checks the browser's answer to a sign-in, as JSON, against the
+    /// Starts a sign-in whose prompt lists no passkeys, so the browser offers
+    /// the discoverable passkeys it stores for this relying party; the
+    /// response is checked against `passkeys` alone. The prompt is the same
+    /// whichever passkeys are given, none included, and with none no response
+    /// passes.
+    pub fn begin_unlisted_sign_in(
+        &self,
+        passkeys: &[Passkey],
+    ) -> Result<(String, PasskeyAuthentication), String> {
+        let (mut options, state) = self
+            .webauthn
+            .start_passkey_authentication(passkeys)
+            .map_err(|error| format!("a passkey sign-in could not start: {error}"))?;
+        options.public_key.allow_credentials.clear();
+        let options = serde_json::to_string(&options).map_err(|error| {
+            format!("the passkey prompt's options could not be written: {error}")
+        })?;
+        Ok((options, state))
+    }
+
+    /// Checks the browser's response to a sign-in, as JSON, against the
     /// sign-in's state: which passkey signed, and its new counter.
     pub fn finish_sign_in(
         &self,
@@ -114,7 +172,7 @@ impl RelyingParty {
     ) -> Result<AuthenticationResult, Refused> {
         let credential: PublicKeyCredential = serde_json::from_str(answer).map_err(|error| {
             Refused(format!(
-                "the browser's answer is not a passkey signature: {error}"
+                "the browser's reply is not a passkey signature: {error}"
             ))
         })?;
         self.webauthn
@@ -127,7 +185,7 @@ impl RelyingParty {
     }
 }
 
-/// The passkey `stored` holds.
+/// The passkey `stored` contains.
 pub fn credential_of(stored: &StoredPasskey) -> Result<Passkey, String> {
     serde_json::from_str(&stored.credential).map_err(|error| {
         format!(
@@ -137,7 +195,7 @@ pub fn credential_of(stored: &StoredPasskey) -> Result<Passkey, String> {
     })
 }
 
-/// `passkey` as admins.json keeps it.
+/// `passkey` as admins.json and vpn-users.json keep it.
 pub fn stored_form(passkey: &Passkey) -> Result<String, String> {
     serde_json::to_string(passkey)
         .map_err(|error| format!("a passkey could not be written: {error}"))
@@ -153,7 +211,9 @@ pub fn name_problem(name: &str) -> Option<String> {
         ));
     }
     if name.chars().any(char::is_control) {
-        return Some("a name cannot hold tabs, line breaks or other control characters".to_owned());
+        return Some(
+            "a name cannot contain tabs, line breaks or other control characters".to_owned(),
+        );
     }
     None
 }
@@ -170,6 +230,8 @@ pub enum Unavailable {
     IpAddress,
     /// The WebAuthn library refused the origin.
     Refused(String),
+    /// The user portal is off, so VPN users have nowhere to use one.
+    PortalOff,
 }
 
 impl fmt::Display for Unavailable {
@@ -179,39 +241,57 @@ impl fmt::Display for Unavailable {
                 "the panel is reached at an IP address, and browsers bind passkeys to a host name",
             ),
             Unavailable::Refused(reason) => write!(f, "the host name was refused: {reason}"),
+            Unavailable::PortalOff => f.write_str("the user portal is off"),
         }
     }
 }
 
-/// Builds the relying party for `https://<host>:<port>`, whose ID is the
-/// host name; the browser's passkey prompt waits `timeout` for the admin.
+impl Unavailable {
+    /// Why the user portal offers no passkeys, in the portal's words.
+    pub fn portal_reason(&self) -> String {
+        match self {
+            Unavailable::IpAddress => "the portal is reached at an IP address, and browsers bind \
+                                       passkeys to a host name"
+                .to_owned(),
+            Unavailable::Refused(_) | Unavailable::PortalOff => self.to_string(),
+        }
+    }
+}
+
+/// Builds the relying party `name` for `https://<host>:<port>`, whose ID is
+/// the host name; the browser's passkey prompt waits `timeout`.
 pub fn relying_party(
+    name: &str,
     host: &Host,
     port: u16,
     timeout: Duration,
 ) -> Result<RelyingParty, Unavailable> {
-    let Host::Name(name) = host else {
+    let Host::Name(host) = host else {
         return Err(Unavailable::IpAddress);
     };
-    let origin = Url::parse(&format!("https://{name}:{port}"))
+    let origin = Url::parse(&format!("https://{host}:{port}"))
         .map_err(|error| Unavailable::Refused(error.to_string()))?;
-    let webauthn = WebauthnBuilder::new(name, &origin)
-        .and_then(|builder| builder.rp_name(RP_NAME).timeout(timeout).build())
+    let webauthn = WebauthnBuilder::new(host, &origin)
+        .and_then(|builder| builder.rp_name(name).timeout(timeout).build())
         .map_err(|error| Unavailable::Refused(error.to_string()))?;
     Ok(RelyingParty {
-        id: name.clone(),
+        id: host.clone(),
         webauthn,
     })
 }
 
-/// The relying party for the development server's plain HTTP pages at
+/// The relying party `name` for the development server's plain HTTP pages at
 /// `http://localhost:<port>`, which browsers treat as a secure origin.
 #[cfg(debug_assertions)]
-pub fn local_relying_party(port: u16, timeout: Duration) -> Result<RelyingParty, Unavailable> {
+pub fn local_relying_party(
+    name: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<RelyingParty, Unavailable> {
     let origin = Url::parse(&format!("http://localhost:{port}"))
         .map_err(|error| Unavailable::Refused(error.to_string()))?;
     let webauthn = WebauthnBuilder::new("localhost", &origin)
-        .and_then(|builder| builder.rp_name(RP_NAME).timeout(timeout).build())
+        .and_then(|builder| builder.rp_name(name).timeout(timeout).build())
         .map_err(|error| Unavailable::Refused(error.to_string()))?;
     Ok(RelyingParty {
         id: "localhost".to_owned(),
@@ -231,15 +311,19 @@ pub mod tests {
     const WINDOW: Duration = Duration::from_secs(300);
 
     fn party(host: &str, port: u16) -> Result<RelyingParty, Unavailable> {
-        relying_party(&Host::parse(host).unwrap(), port, WINDOW)
+        relying_party(PANEL_NAME, &Host::parse(host).unwrap(), port, WINDOW)
     }
 
-    /// A browser with a software passkey: it answers the panel's prompts as
+    /// A browser with a software passkey: it responds to the panel's prompts as
     /// a browser at `origin` does, claiming the user verification the panel
     /// requires.
     pub struct Browser {
         origin: Url,
         key: SoftPasskey,
+        /// The IDs of the passkeys it registered, which it offers at a prompt
+        /// that lists none, as a browser offers the discoverable passkeys it
+        /// stores.
+        held: Vec<String>,
     }
 
     impl Browser {
@@ -247,20 +331,43 @@ pub mod tests {
             Browser {
                 origin: Url::parse(origin).unwrap(),
                 key: SoftPasskey::new(true),
+                held: Vec::new(),
             }
         }
 
-        /// The browser's answer to a registration prompt, as JSON.
+        /// The browser's response to a registration prompt, as JSON.
         pub fn register(&mut self, options: &str) -> String {
             let options: CreationChallengeResponse = serde_json::from_str(options).unwrap();
+            self.answer_registration(options)
+        }
+
+        /// The browser's response to a prompt for a discoverable passkey. The
+        /// software passkey cannot keep one, so it responds as an
+        /// authenticator that kept it does: the response is the same either
+        /// way.
+        pub fn register_discoverable(&mut self, options: &str) -> String {
+            let mut options: CreationChallengeResponse = serde_json::from_str(options).unwrap();
+            let selection = options.public_key.authenticator_selection.as_mut().unwrap();
+            assert!(
+                selection.require_resident_key,
+                "the prompt does not ask for a discoverable passkey"
+            );
+            selection.require_resident_key = false;
+            selection.resident_key = None;
+            self.answer_registration(options)
+        }
+
+        fn answer_registration(&mut self, options: CreationChallengeResponse) -> String {
             let answer = self
                 .key
                 .do_registration(self.origin.clone(), options)
                 .unwrap();
-            serde_json::to_string(&answer).unwrap()
+            let answer = serde_json::to_value(&answer).unwrap();
+            self.held.push(answer["rawId"].as_str().unwrap().to_owned());
+            answer.to_string()
         }
 
-        /// The browser's answer to a sign-in prompt, as JSON.
+        /// The browser's response to a sign-in prompt, as JSON.
         pub fn sign(&mut self, options: &str) -> String {
             let options: RequestChallengeResponse = serde_json::from_str(options).unwrap();
             let answer = self
@@ -268,6 +375,23 @@ pub mod tests {
                 .do_authentication(self.origin.clone(), options)
                 .unwrap();
             serde_json::to_string(&answer).unwrap()
+        }
+
+        /// The browser's response to a sign-in prompt that lists no passkeys:
+        /// it offers the passkeys it registered.
+        pub fn sign_unlisted(&mut self, options: &str) -> String {
+            let mut options: serde_json::Value = serde_json::from_str(options).unwrap();
+            let listed = &mut options["publicKey"]["allowCredentials"];
+            assert!(
+                listed.as_array().is_none_or(Vec::is_empty),
+                "the prompt lists passkeys"
+            );
+            *listed = self
+                .held
+                .iter()
+                .map(|id| serde_json::json!({ "type": "public-key", "id": id }))
+                .collect();
+            self.sign(&options.to_string())
         }
     }
 
@@ -329,7 +453,7 @@ pub mod tests {
     }
 
     #[test]
-    fn answers_from_another_port_or_to_another_prompt_are_refused() {
+    fn replies_from_another_port_or_to_another_prompt_are_refused() {
         let party = party("vpn.example.com", 8443).unwrap();
         let (options, state) = party
             .begin_registration(Uuid::new_v4(), "alex", &[])
@@ -348,8 +472,63 @@ pub mod tests {
         let (first, _first_state) = party.begin_sign_in(std::slice::from_ref(&passkey)).unwrap();
         let (_second, second_state) = party.begin_sign_in(&[passkey]).unwrap();
         let refused = party.finish_sign_in(&browser.sign(&first), &second_state);
-        assert!(refused.is_err(), "an answer to another prompt signed in");
+        assert!(refused.is_err(), "a reply to another prompt signed in");
         assert!(party.finish_sign_in("{}", &second_state).is_err());
+    }
+
+    #[test]
+    fn a_discoverable_passkey_signs_in_at_a_prompt_that_lists_no_passkeys() {
+        let party = relying_party(
+            PORTAL_NAME,
+            &Host::parse("vpn.example.com").unwrap(),
+            4443,
+            WINDOW,
+        )
+        .unwrap();
+        let (options, state) = party
+            .begin_discoverable_registration(Uuid::new_v4(), "sam", &[])
+            .unwrap();
+        let asked: serde_json::Value = serde_json::from_str(&options).unwrap();
+        let selection = &asked["publicKey"]["authenticatorSelection"];
+        assert_eq!(selection["residentKey"], "required");
+        assert_eq!(selection["requireResidentKey"], true);
+        assert_eq!(asked["publicKey"]["rp"]["name"], PORTAL_NAME);
+        let mut browser = Browser::at("https://vpn.example.com:4443");
+        let passkey = party
+            .finish_registration(&browser.register_discoverable(&options), &state)
+            .unwrap();
+        let (options, state) = party
+            .begin_unlisted_sign_in(std::slice::from_ref(&passkey))
+            .unwrap();
+        let result = party
+            .finish_sign_in(&browser.sign_unlisted(&options), &state)
+            .unwrap();
+        assert_eq!(result.cred_id(), passkey.cred_id());
+    }
+
+    #[test]
+    fn a_prompt_that_lists_no_passkeys_is_the_same_without_any_and_then_passes_nothing() {
+        let party = party("vpn.example.com", 4443).unwrap();
+        let mut browser = Browser::at("https://vpn.example.com:4443");
+        let (options, state) = party
+            .begin_discoverable_registration(Uuid::new_v4(), "sam", &[])
+            .unwrap();
+        let passkey = party
+            .finish_registration(&browser.register_discoverable(&options), &state)
+            .unwrap();
+        let without_challenge = |options: &str| {
+            let mut options: serde_json::Value = serde_json::from_str(options).unwrap();
+            options["publicKey"]["challenge"] = serde_json::Value::Null;
+            options
+        };
+        let (with_one, _state) = party.begin_unlisted_sign_in(&[passkey]).unwrap();
+        let (with_none, nothing) = party.begin_unlisted_sign_in(&[]).unwrap();
+        assert_eq!(without_challenge(&with_one), without_challenge(&with_none));
+        let answer = browser.sign_unlisted(&with_none);
+        assert!(
+            party.finish_sign_in(&answer, &nothing).is_err(),
+            "a prompt for no passkeys accepted a reply"
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::fmt;
 use std::net::IpAddr;
 
 /// An IPv4 or IPv6 network: an address and a prefix length.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Network {
     address: IpAddr,
     prefix: u8,

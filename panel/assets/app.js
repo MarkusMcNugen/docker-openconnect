@@ -42,7 +42,7 @@
     var dark = effective() === 'dark';
     var text = dark ? 'Switch to the light theme' : 'Switch to the dark theme';
     button.setAttribute('aria-label', text);
-    button.setAttribute('title', text);
+    button.setAttribute('data-tip', text);
     var path = button.querySelector('path');
     if (path) {
       path.setAttribute('d', dark ? SUN : MOON);
@@ -60,7 +60,213 @@
       root.setAttribute('data-theme', next);
       save(next);
       describe(button);
+      if (tooltip.owner() === button) { tooltip.show(button, false); }
     });
+  });
+
+  // Icon buttons keep their words in data-tip, shown in the panel's own
+  // tooltip: after HOVER_MS of hovering, at once on keyboard focus, after
+  // PRESS_MS of a still finger on a touch screen, and on right-click, except
+  // on a link, whose right-click keeps the browser's menu. Words that a
+  // press or a right-click brings up stay until the next touch, a scroll or
+  // Escape, and the press itself does not act. The words take the first
+  // place where they cover no other control, trying above, below, left and
+  // right of the icon and then of the row of icons it sits in, else the
+  // place that covers least, and they never take a touch.
+  var HOVER_MS = 400;
+  var PRESS_MS = 500;
+  var PRESS_SLOP = 10;
+  var CONTROLS = 'a[href],button,input,select,textarea,summary,[tabindex]';
+  var GROUPS = '.row-actions,.act-row,.card-f,.kit-actions,.copy-row,.settings-actions,.pager,.seg-tabs';
+  var tooltip = {
+    show: function () { return; },
+    hide: function () { return; },
+    owner: function () { return null; }
+  };
+
+  function focusVisible(element) {
+    try {
+      return element.matches(':focus-visible');
+    } catch (error) {
+      return true;
+    }
+  }
+
+  document.addEventListener('DOMContentLoaded', function () {
+    var tip = document.createElement('div');
+    tip.className = 'tip';
+    tip.setAttribute('aria-hidden', 'true');
+    var layered = typeof tip.showPopover === 'function';
+    if (layered) {
+      tip.setAttribute('popover', 'manual');
+    } else {
+      tip.hidden = true;
+    }
+    document.body.appendChild(tip);
+    var owner = null;
+    var pinned = false;
+    var waiting = 0;
+    var press = null;
+    var swallow = null;
+
+    function overlap(box, rect) {
+      var wide = Math.min(box.right, rect.right) - Math.max(box.left, rect.left);
+      var tall = Math.min(box.bottom, rect.bottom) - Math.max(box.top, rect.top);
+      return wide > 0 && tall > 0 ? wide * tall : 0;
+    }
+
+    function place(target) {
+      var at = target.getBoundingClientRect();
+      var width = tip.offsetWidth;
+      var height = tip.offsetHeight;
+      var gap = 8;
+      var edge = 8;
+      var scope = target.closest('dialog[open]') || document;
+      var others = [at];
+      scope.querySelectorAll(CONTROLS).forEach(function (control) {
+        if (control === target || target.contains(control) || control.contains(target)) { return; }
+        var rect = control.getBoundingClientRect();
+        if (rect.width && rect.height) { others.push(rect); }
+      });
+      var spots = [
+        [at.left + (at.width - width) / 2, at.top - gap - height],
+        [at.left + (at.width - width) / 2, at.bottom + gap],
+        [at.left - gap - width, at.top + (at.height - height) / 2],
+        [at.right + gap, at.top + (at.height - height) / 2]
+      ];
+      // In a row of icons, such as a table row's actions, every side of
+      // the icon meets another control, so the sides of the whole row are
+      // tried too.
+      var group = target.closest(GROUPS);
+      if (group) {
+        var row = group.getBoundingClientRect();
+        spots.push(
+          [row.left - gap - width, at.top + (at.height - height) / 2],
+          [row.right + gap, at.top + (at.height - height) / 2],
+          [at.left + (at.width - width) / 2, row.top - gap - height],
+          [at.left + (at.width - width) / 2, row.bottom + gap]
+        );
+      }
+      var best = null;
+      spots.forEach(function (spot) {
+        var left = Math.max(edge, Math.min(spot[0], window.innerWidth - edge - width));
+        var top = Math.max(edge, Math.min(spot[1], window.innerHeight - edge - height));
+        var box = { left: left, top: top, right: left + width, bottom: top + height };
+        var cost = 0;
+        others.forEach(function (rect) { cost += overlap(box, rect); });
+        if (best === null || cost < best.cost) { best = { left: left, top: top, cost: cost }; }
+      });
+      tip.style.left = Math.round(best.left) + 'px';
+      tip.style.top = Math.round(best.top) + 'px';
+    }
+
+    function show(target, keep) {
+      var words = target.getAttribute('data-tip');
+      if (!words) { return; }
+      window.clearTimeout(waiting);
+      owner = target;
+      pinned = keep;
+      tip.textContent = words;
+      if (layered) {
+        if (!tip.matches(':popover-open')) { tip.showPopover(); }
+      } else {
+        (target.closest('dialog[open]') || document.body).appendChild(tip);
+        tip.hidden = false;
+      }
+      place(target);
+    }
+
+    function hide() {
+      window.clearTimeout(waiting);
+      owner = null;
+      pinned = false;
+      if (layered) {
+        if (tip.matches(':popover-open')) { tip.hidePopover(); }
+      } else {
+        tip.hidden = true;
+      }
+    }
+
+    function tipped(event) {
+      var element = event.target;
+      return element && element.closest ? element.closest('[data-tip]') : null;
+    }
+
+    function release() {
+      if (press) {
+        window.clearTimeout(press.timer);
+        press = null;
+      }
+    }
+
+    document.addEventListener('pointerover', function (event) {
+      if (event.pointerType === 'touch') { return; }
+      var target = tipped(event);
+      if (!target || target === owner) { return; }
+      window.clearTimeout(waiting);
+      waiting = window.setTimeout(function () { show(target, false); }, HOVER_MS);
+    });
+    document.addEventListener('pointerout', function (event) {
+      var target = tipped(event);
+      if (!target || target.contains(event.relatedTarget)) { return; }
+      window.clearTimeout(waiting);
+      if (target === owner && !pinned) { hide(); }
+    });
+    document.addEventListener('focusin', function (event) {
+      var target = tipped(event);
+      if (target && target === event.target && focusVisible(target)) { show(target, false); }
+    });
+    document.addEventListener('focusout', function (event) {
+      var target = tipped(event);
+      if (target && target === owner && !pinned) { hide(); }
+    });
+    document.addEventListener('pointerdown', function (event) {
+      swallow = null;
+      window.clearTimeout(waiting);
+      if (owner) { hide(); }
+      if (event.pointerType !== 'touch') { return; }
+      var target = tipped(event);
+      if (!target) { return; }
+      press = { x: event.clientX, y: event.clientY, timer: 0 };
+      press.timer = window.setTimeout(function () {
+        swallow = target;
+        show(target, true);
+      }, PRESS_MS);
+    }, true);
+    document.addEventListener('pointermove', function (event) {
+      if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) > PRESS_SLOP) { release(); }
+    }, true);
+    document.addEventListener('pointerup', release, true);
+    document.addEventListener('pointercancel', release, true);
+    // A press that brought up words does not also press the button.
+    document.addEventListener('click', function (event) {
+      var target = swallow;
+      swallow = null;
+      if (target && target.contains(event.target)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    }, true);
+    document.addEventListener('contextmenu', function (event) {
+      var target = tipped(event);
+      if (!target) { return; }
+      if (press !== null || event.pointerType === 'touch') {
+        event.preventDefault();
+        return;
+      }
+      if (target.closest('a[href]')) { return; }
+      event.preventDefault();
+      show(target, true);
+    });
+    document.addEventListener('keydown', function (event) {
+      swallow = null;
+      if (event.key === 'Escape' && owner) { hide(); }
+    }, true);
+    window.addEventListener('scroll', function () { if (owner) { hide(); } }, true);
+    window.addEventListener('resize', function () { if (owner) { hide(); } });
+    tooltip.show = show;
+    tooltip.hide = hide;
+    tooltip.owner = function () { return owner; };
   });
 
   // The dashboard's charts: the history from /api/history drawn as SVG with
@@ -122,7 +328,12 @@
     });
   }
 
-  function summarize(spec, values) {
+  // Fills a chart's row of figures: each series now, and the first series'
+  // busiest sample with its time; until there is a sample, the status line
+  // says so instead.
+  function figures(card, spec, values) {
+    var status = card.querySelector('[data-summary]');
+    var row = card.querySelector('[data-figures]');
     var last = history.time.length - 1;
     var main = values[0];
     var busiest = -1;
@@ -130,16 +341,19 @@
       if (value !== null && (busiest < 0 || value > main[busiest])) { busiest = index; }
     });
     if (busiest < 0 || main[last] === null) {
-      return 'The history fills in as the server is sampled.';
+      status.textContent = 'The history fills in as the server is sampled.';
+      status.hidden = false;
+      row.hidden = true;
+      return;
     }
-    var now = spec.series.map(function (series, at) {
-      var value = values[at][last];
-      return value === null ? '' : (spec.series.length === 1 ? spec.words(value) :
-        spec.words(value) + ' ' + series.name.toLowerCase());
-    }).filter(Boolean).join(' and ');
-    return 'Now ' + now + '. Busiest: ' + spec.words(main[busiest]) +
-      (spec.series.length === 1 ? '' : ' ' + spec.series[0].name.toLowerCase()) +
-      ' at ' + clockText(history.time[busiest]) + '.';
+    values.forEach(function (list, at) {
+      var now = row.querySelector('[data-now="' + at + '"]');
+      if (now) { now.textContent = list[last] === null ? 'No rate yet' : spec.format(list[last]); }
+    });
+    row.querySelector('[data-busiest]').textContent = spec.format(main[busiest]);
+    row.querySelector('[data-busiest-at]').textContent = 'at ' + clockText(history.time[busiest]);
+    status.hidden = true;
+    row.hidden = false;
   }
 
   function draw(card) {
@@ -147,7 +361,7 @@
     var plot = card.querySelector('[data-plot]');
     var count = history.time.length;
     var values = seriesValues(spec);
-    card.querySelector('[data-summary]').textContent = summarize(spec, values);
+    figures(card, spec, values);
     plot.textContent = '';
     if (count < 2) { return; }
     var width = Math.max(plot.clientWidth, 260);
@@ -188,7 +402,7 @@
     var x = function (point) { return at((history.time[point.first] + history.time[point.last]) / 2); };
     var y = function (value) { return top + (1 - value / ceiling) * (height - top - bottom); };
     var svg = node('svg', { viewBox: '0 0 ' + width + ' ' + height, width: width, height: height, class: 'chart-svg', 'aria-hidden': 'true' }, plot);
-    // Every tick carries the decimals its step needs, so 0 and 10 read alike.
+    // Every tick shows the decimals its step needs, so 0 and 10 read alike.
     var decimals = Math.max(0, -Math.floor(Math.log10(step)));
     for (var tick = 0; tick <= ceiling + step / 2; tick += step) {
       node('line', { x1: left, x2: width - right, y1: y(tick), y2: y(tick), class: 'chart-grid' }, svg);
@@ -289,7 +503,7 @@
   function fillTable(card, spec, values) {
     var holder = card.querySelector('[data-table]');
     var every = Math.max(1, Math.round(900 / history.interval));
-    var rows = ['<table class="t"><thead><tr><th scope="col">Time</th>'];
+    var rows = ['<table class="t t-keep"><thead><tr><th scope="col">Time</th>'];
     spec.series.forEach(function (series) { rows.push('<th scope="col">' + series.name + '</th>'); });
     rows.push('</tr></thead><tbody>');
     for (var index = history.time.length - 1; index >= 0; index -= every) {
@@ -310,6 +524,7 @@
   function failed(text) {
     document.querySelectorAll('[data-chart] [data-summary]').forEach(function (summary) {
       summary.textContent = text;
+      summary.hidden = false;
     });
   }
 
@@ -338,7 +553,12 @@
         var showing = table.hidden;
         table.hidden = !showing;
         card.querySelector('[data-plot]').hidden = showing;
-        toggle.textContent = showing ? 'Show the chart' : 'Show as a table';
+        var words = showing ? 'Show the chart' : 'Show as a table';
+        toggle.setAttribute('aria-label', words);
+        toggle.setAttribute('data-tip', words);
+        toggle.querySelector('path').setAttribute('d',
+          toggle.getAttribute(showing ? 'data-chart-icon' : 'data-table-icon'));
+        if (tooltip.owner() === toggle) { tooltip.show(toggle, false); }
       });
     });
     load(0).then(function (first) {
@@ -375,11 +595,32 @@
     });
   }
 
-  function paragraph(className, text, parent) {
-    var created = document.createElement('p');
-    created.className = className;
-    created.textContent = text;
-    parent.appendChild(created);
+  // One part of an event row's details line, as event_row.html shows it.
+  function rowPart(part) {
+    if (part.kind === 'text') { return document.createTextNode(part.text); }
+    var element = document.createElement('span');
+    if (part.kind === 'place') {
+      element.className = 'place';
+      if (part.flag) {
+        var flag = document.createElement('img');
+        flag.className = 'flag';
+        flag.src = part.flag;
+        flag.alt = '';
+        element.appendChild(flag);
+      }
+      element.appendChild(document.createTextNode(part.text));
+    } else if (part.kind === 'score') {
+      element.className = 'score score-' + part.level;
+      var label = document.createElement('span');
+      label.className = 'sr-only';
+      label.textContent = 'Score ';
+      element.appendChild(label);
+      element.appendChild(document.createTextNode(part.text));
+    } else {
+      element.className = 'mono';
+      element.textContent = part.text;
+    }
+    return element;
   }
 
   function eventItem(row) {
@@ -392,24 +633,37 @@
     item.appendChild(icon);
     var body = document.createElement('div');
     body.className = 'ev-body';
-    paragraph('ev-t', row.text, body);
-    if (row.meta || row.place) {
+    var title = document.createElement('p');
+    title.className = 'ev-t';
+    var name = document.createElement('strong');
+    if (row.name_mono) { name.className = 'mono'; }
+    name.textContent = row.name;
+    title.appendChild(name);
+    var state = document.createElement('span');
+    state.className = 'pill ' + row.state.class;
+    state.textContent = row.state.label;
+    title.appendChild(document.createTextNode(' '));
+    title.appendChild(state);
+    body.appendChild(title);
+    if (row.parts.length) {
       var meta = document.createElement('p');
       meta.className = 'ev-m';
-      if (row.place) {
-        var place = document.createElement('span');
-        place.className = 'place';
-        var flag = document.createElement('img');
-        flag.className = 'flag';
-        flag.src = row.place.flag;
-        flag.alt = '';
-        place.appendChild(flag);
-        place.appendChild(document.createTextNode(row.place.name));
-        meta.appendChild(place);
-        if (row.meta) { meta.appendChild(document.createTextNode(' · ')); }
-      }
-      if (row.meta) { meta.appendChild(document.createTextNode(row.meta)); }
+      row.parts.forEach(function (part, index) {
+        if (index) { meta.appendChild(document.createTextNode(' · ')); }
+        if (part.label) { meta.appendChild(document.createTextNode(part.label + ' ')); }
+        meta.appendChild(rowPart(part));
+      });
       body.appendChild(meta);
+    }
+    if (row.reasons && row.reasons.length) {
+      var reasons = document.createElement('ul');
+      reasons.className = 'reasons';
+      row.reasons.forEach(function (reason) {
+        var line = document.createElement('li');
+        line.textContent = reason;
+        reasons.appendChild(line);
+      });
+      body.appendChild(reasons);
     }
     item.appendChild(body);
     var time = document.createElement('time');
@@ -461,7 +715,7 @@
 
   // Passkeys. The panel gives the browser's passkey prompt its options as
   // JSON with binary fields in unpadded base64url, and takes the browser's
-  // answer back in the same form; the browser's API works in array buffers.
+  // reply in the same form; the browser's API works in array buffers.
   function fromBase64url(text) {
     var base64 = text.replace(/-/g, '+').replace(/_/g, '/');
     while (base64.length % 4) { base64 += '='; }
@@ -540,7 +794,7 @@
     };
   }
 
-  // Posts form fields and reads the panel's JSON answer: the passkey
+  // Posts form fields and reads the panel's JSON reply: the passkey
   // prompt's options, {"next": page} or {"error": message}.
   function post(url, fields) {
     return fetch(url, {
@@ -562,10 +816,11 @@
   }
 
   // How the browser's passkey prompt ended, in words. NotAllowedError is a
-  // prompt the admin closed or let run out of time.
-  function promptProblem(error) {
+  // prompt closed or left to run out of time, or one that found no passkey
+  // on the device; `closed` words that for the page when it gives it.
+  function promptProblem(error, closed) {
     if (error.name === 'NotAllowedError') {
-      return 'The passkey prompt was closed or ran out of time. Try again when you are ready.';
+      return closed || 'The passkey prompt was closed or ran out of time. Try again when you are ready.';
     }
     if (error.name === 'InvalidStateError') {
       return 'This device already holds one of your passkeys. Use another device or security key.';
@@ -617,21 +872,42 @@
       });
     }
     if (use) {
+      // The button's data-start and data-finish name where its prompt starts
+      // and where the reply goes, the second-factor page's by default;
+      // data-name-field names the input whose user name the prompt is for.
+      var choice = use.closest('[data-passkey-choice]');
+      if (choice) {
+        choice.hidden = false;
+      }
       use.hidden = false;
       use.addEventListener('click', function () {
+        var fields = {};
+        var nameField = use.getAttribute('data-name-field');
+        if (nameField) {
+          var input = document.getElementById(nameField);
+          var name = input ? input.value.trim() : '';
+          if (!name) {
+            showProblem(box, 'Enter your user name first.');
+            if (input) {
+              input.focus();
+            }
+            return;
+          }
+          fields.name = name;
+        }
         box.hidden = true;
         use.disabled = true;
-        post('/second-factor/passkey/start', {}).then(function (options) {
+        post(use.getAttribute('data-start') || '/second-factor/passkey/start', fields).then(function (options) {
           return navigator.credentials.get(requestOptions(options));
         }).then(function (credential) {
-          return post('/second-factor/passkey', {
+          return post(use.getAttribute('data-finish') || '/second-factor/passkey', {
             credential: JSON.stringify(assertion(credential))
           });
         }).then(function (answer) {
           window.location.assign(answer.next);
         }).catch(function (error) {
           use.disabled = false;
-          showProblem(box, promptProblem(error));
+          showProblem(box, promptProblem(error, use.getAttribute('data-closed')));
         });
       });
     }
@@ -651,6 +927,7 @@
       document.querySelectorAll('[data-copy]').forEach(function (button) {
         var source = document.getElementById(button.getAttribute('data-copy'));
         var label = button.getAttribute('aria-label');
+        var words = button.getAttribute('data-tip');
         if (!source) {
           return;
         }
@@ -658,13 +935,16 @@
         button.addEventListener('click', function () {
           navigator.clipboard.writeText(source.textContent).then(function () {
             button.setAttribute('aria-label', 'Copied');
-            button.title = 'Copied';
+            button.setAttribute('data-tip', 'Copied');
+            tooltip.show(button, false);
             window.setTimeout(function () {
               button.setAttribute('aria-label', label);
-              button.title = label;
+              button.setAttribute('data-tip', words);
+              if (tooltip.owner() === button) { tooltip.hide(); }
             }, 2000);
           }, function (error) {
-            button.title = 'Could not copy: ' + error.message;
+            button.setAttribute('data-tip', 'Could not copy: ' + error.message);
+            tooltip.show(button, false);
           });
         });
       });
@@ -704,17 +984,45 @@
     });
     document.querySelectorAll('[data-password-choice]').forEach(function (set) {
       var typed = set.querySelector('[data-typed-password]');
+      var box = set.querySelector('[data-typed-box]') || typed;
+      var linkBox = set.querySelector('[data-link-box]');
       function update() {
         var chosen = set.querySelector('input[name="password_choice"]:checked');
         var typing = Boolean(chosen) && chosen.value === 'type';
-        typed.hidden = !typing;
+        box.hidden = !typing;
         typed.required = typing;
         if (!typing) {
           typed.value = '';
+          typed.dispatchEvent(new Event('input'));
+        }
+        // The setup link's email shows, and is needed, for its choice alone.
+        if (linkBox) {
+          var linking = Boolean(chosen) && chosen.value === 'link';
+          linkBox.hidden = !linking;
+          linkBox.querySelector('input').required = linking;
         }
       }
       set.addEventListener('change', update);
       update();
+    });
+    // A typed password's checklist marks each rule met or not as it is
+    // typed, counting characters as the server does.
+    document.querySelectorAll('[data-password-rules]').forEach(function (list) {
+      var input = document.getElementById(list.getAttribute('data-password-rules'));
+      if (!input) {
+        return;
+      }
+      function check() {
+        var length = Array.from(input.value).length;
+        list.querySelectorAll('li[data-min]').forEach(function (rule) {
+          var met = length >= Number(rule.getAttribute('data-min'));
+          rule.classList.toggle('rule-ok', met);
+          rule.querySelector('path').setAttribute(
+            'd', list.getAttribute(met ? 'data-ok-icon' : 'data-bad-icon'));
+        });
+      }
+      input.addEventListener('input', check);
+      check();
     });
     // A rule end's typed network shows, and is required, only while its list
     // chooses another network.
@@ -734,6 +1042,78 @@
       }
       select.addEventListener('change', update);
       update();
+    });
+  });
+
+  // Each tab of the Settings page saves its own section, so a tab chosen
+  // while this one has changes not yet saved asks first, in a dialog,
+  // whether to save them; saving goes on to the chosen tab.
+  document.addEventListener('DOMContentLoaded', function () {
+    var form = document.querySelector('[data-settings-form]');
+    var dialog = document.querySelector('[data-unsaved-dialog]');
+    if (!form || !dialog || typeof dialog.showModal !== 'function') { return; }
+    var target = null;
+    // Whether a field has a value other than the one the page was served with;
+    // a field changed and changed back has none.
+    function changed() {
+      return Array.prototype.some.call(form.elements, function (field) {
+        if (field.disabled || field.type === 'hidden') { return false; }
+        if (field.tagName === 'SELECT') {
+          var served = Array.prototype.findIndex.call(field.options, function (option) {
+            return option.defaultSelected;
+          });
+          return field.selectedIndex !== Math.max(served, 0);
+        }
+        if (field.type === 'checkbox' || field.type === 'radio') {
+          return field.checked !== field.defaultChecked;
+        }
+        return 'defaultValue' in field && field.value !== field.defaultValue;
+      });
+    }
+    document.querySelectorAll('.seg-tabs a').forEach(function (link) {
+      link.addEventListener('click', function (event) {
+        if (link.getAttribute('aria-current') === 'page' || !changed()) { return; }
+        event.preventDefault();
+        target = link;
+        dialog.showModal();
+      });
+    });
+    dialog.querySelector('[data-unsaved-save]').addEventListener('click', function () {
+      form.querySelector('[data-settings-next]').value =
+        target.getAttribute('href').split('/').pop();
+      if (typeof form.requestSubmit === 'function') { form.requestSubmit(); } else { form.submit(); }
+    });
+    dialog.querySelector('[data-unsaved-discard]').addEventListener('click', function () {
+      window.location.href = target.getAttribute('href');
+    });
+  });
+
+  // The backup dialog's Make one button fills the passphrase field with the
+  // passphrase the page was served with, shown so it can be copied. Once a
+  // download has started, the dialog closes and forgets the passphrase.
+  document.addEventListener('DOMContentLoaded', function () {
+    document.querySelectorAll('[data-make-passphrase]').forEach(function (button) {
+      var field = document.getElementById(button.getAttribute('data-for'));
+      if (!field) { return; }
+      button.hidden = false;
+      button.addEventListener('click', function () {
+        field.value = button.getAttribute('data-make-passphrase');
+        field.type = 'text';
+        field.focus();
+        field.select();
+      });
+    });
+    document.querySelectorAll('[data-backup-form]').forEach(function (form) {
+      var dialog = form.closest('dialog');
+      form.addEventListener('submit', function () {
+        window.setTimeout(function () {
+          form.reset();
+          form.querySelectorAll('input[name="passphrase"]').forEach(function (field) {
+            field.type = 'password';
+          });
+          if (dialog) { dialog.close(); }
+        }, 0);
+      });
     });
   });
 

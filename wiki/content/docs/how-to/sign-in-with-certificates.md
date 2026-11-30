@@ -16,9 +16,9 @@ ocserv can sign VPN users in with a client certificate instead of their password
 
 ### In the admin panel
 
-On **Settings**, under **Sign-in**, choose the method in **How VPN users sign in** and save. It takes effect at the next container start.
+On the **Sign-in** tab of **Settings**, choose the method in **How VPN users sign in** and save. It takes effect at the next container start.
 
-![The Sign-in section of the Settings page, with Password and certificate chosen](/images/panel/settings-sign-in.png)
+![The Sign-in tab of the Settings page, with Password and certificate chosen](/images/panel/settings-sign-in.png)
 
 ### From the command line
 
@@ -41,7 +41,7 @@ On **Certificates**, under **VPN users' certificates**, choose the user and how 
 
 ![The VPN users' certificates section: the form to issue a certificate, and the certificates issued so far with buttons to renew and revoke each](/images/panel/certificates-users.png)
 
-- **A new key in a key file:** the panel makes a key and its certificate and hands them out once, in a PKCS#12 file with a generated passphrase. It keeps neither, so give the user the file and the passphrase then, by two different ways. Choose **3DES, for older devices** for macOS 14 or earlier, iOS 17 or earlier and some Android versions, which cannot open AES-256 key files.
+- **A new key in a key file:** the panel makes a key and its certificate and issues them once, in a PKCS#12 file with a generated passphrase. It keeps neither, so give the user the file and the passphrase then, by two different ways. Choose **3DES, for older devices** for macOS 14 or earlier, iOS 17 or earlier and some Android versions, which cannot open AES-256 key files.
 - **The user's own key, from a signing request:** paste the user's certificate signing request (CSR), and the panel signs a certificate for its key, which never leaves the user's device. The certificate names the user and their groups, whatever the request says. A key weaker than RSA 2048 is refused.
 
 ![An issued certificate's key file, shown once: the passphrase, the encryption, and the button to download the file](/images/panel/certificate-issued.png)

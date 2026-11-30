@@ -1,0 +1,16 @@
+<button class="btn btn-sm btn-icon" type="button" commandfor="add-server-dialog" command="show-modal" aria-label="Add a server" data-tip="Add a server"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>
+<dialog class="card modal" id="add-server-dialog" aria-labelledby="add-server-title">
+<form method="post" action="/failover/token"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="server">
+<div class="card-h"><h2 class="card-t" id="add-server-title">Add a server</h2></div>
+<div class="card-b stack"><p class="empty">The join token is shown once, with the settings for the new server. It works once, within an hour. The server that joins with it becomes a replica.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="add-server-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Make a join token</button></div>
+</form>
+</dialog>
+{% if can_add_witness %}<button class="btn btn-sm btn-icon" type="button" commandfor="add-witness-dialog" command="show-modal" aria-label="Add the witness" data-tip="Add the witness"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::EYE }}"></path></svg></button>
+<dialog class="card modal" id="add-witness-dialog" aria-labelledby="add-witness-title">
+<form method="post" action="/failover/token"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="witness">
+<div class="card-h"><h2 class="card-t" id="add-witness-title">Add the witness</h2></div>
+<div class="card-b stack"><p class="empty">The witness is a small container on a third host that every server can reach. A replica takes over only if the witness has also lost contact with the primary. This stops a broken link from making two primaries. The token works once, within an hour.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="add-witness-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Make a join token</button></div>
+</form>
+</dialog>{% endif %}

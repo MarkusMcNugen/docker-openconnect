@@ -216,6 +216,90 @@ pub struct Settings {
     /// $RUNTIME_DIR/site-firewall.lock: the lock that keeps the helper's
     /// site syncs and those of ocserv's session scripts from interleaving.
     pub site_lock: PathBuf,
+    /// This server's part in a cluster, when FAILOVER_ENABLED=true.
+    pub failover: Option<FailoverSettings>,
+    /// The plain metrics port, when METRICS_PORT names one.
+    pub metrics: Option<MetricsSettings>,
+}
+
+/// The plain metrics port's settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricsSettings {
+    /// METRICS_PORT: the port inside the container.
+    pub port: u16,
+    /// METRICS_NETWORKS: the networks that may reach it; never empty.
+    pub networks: Vec<Network>,
+}
+
+/// METRICS_PORT and METRICS_NETWORKS; none while METRICS_PORT is unset. The
+/// port may be none of the container's other ports, and it admits only the
+/// networks listed, so it needs at least one.
+fn metrics_settings<F>(
+    get: &F,
+    panel_port: u16,
+    portal_port: Option<u16>,
+    failover: Option<&FailoverSettings>,
+) -> Result<Option<MetricsSettings>, ConfigError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let networks = match text(get, "METRICS_NETWORKS")? {
+        Some(value) => net::parse_list(&value).map_err(|message| ConfigError {
+            variable: "METRICS_NETWORKS",
+            message,
+        })?,
+        None => Vec::new(),
+    };
+    if text(get, "METRICS_PORT")?.is_none() {
+        if networks.is_empty() {
+            return Ok(None);
+        }
+        return Err(ConfigError {
+            variable: "METRICS_NETWORKS",
+            message: "is set without METRICS_PORT".to_owned(),
+        });
+    }
+    let port = number(get, "METRICS_PORT", 1, 1, u16::MAX)?;
+    let taken = other_ports(get, panel_port, portal_port, failover)?;
+    if let Some((_, whose)) = taken.iter().find(|(used, _)| *used == port) {
+        return Err(ConfigError {
+            variable: "METRICS_PORT",
+            message: format!("{port} is already {whose} port; choose another"),
+        });
+    }
+    if networks.is_empty() {
+        return Err(ConfigError {
+            variable: "METRICS_NETWORKS",
+            message: "lists no network; the plain metrics port admits only the networks it lists"
+                .to_owned(),
+        });
+    }
+    Ok(Some(MetricsSettings { port, networks }))
+}
+
+/// The container's ports that METRICS_PORT may not take, each with whose it
+/// is: the panel's, the VPN's, and the portal's and failover's when on.
+pub fn other_ports<F>(
+    get: &F,
+    panel_port: u16,
+    portal_port: Option<u16>,
+    failover: Option<&FailoverSettings>,
+) -> Result<Vec<(u16, &'static str)>, ConfigError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let mut taken = vec![
+        (panel_port, "the panel's"),
+        (number(get, "LISTEN_PORT", 4443, 1, u16::MAX)?, "the VPN's"),
+    ];
+    if let Some(portal_port) = portal_port {
+        taken.push((portal_port, "the user portal's"));
+    }
+    if let Some(failover) = failover {
+        taken.push((failover.port, "failover's"));
+        taken.push((failover.status_port, "failover's status"));
+    }
+    Ok(taken)
 }
 
 /// What `ocpanel site-sync` reads, which the entrypoint sets whether the
@@ -291,6 +375,111 @@ pub struct PortalSettings {
     pub own_certificate: Option<(PathBuf, PathBuf)>,
 }
 
+/// This server's part in a cluster, when FAILOVER_ENABLED=true.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailoverSettings {
+    /// FAILOVER_NAME, else HOSTNAME in lower case: its member name.
+    pub name: String,
+    /// FAILOVER_ADDRESS: the host the other members reach it at; when it is
+    /// unset, the primary takes the address its join came from.
+    pub host: Option<String>,
+    /// FAILOVER_PORT: the failover port inside the container.
+    pub port: u16,
+    /// FAILOVER_STATUS_PORT: the port on 127.0.0.1 that reports its role.
+    pub status_port: u16,
+    /// FAILOVER_PRIMARY and FAILOVER_JOIN_TOKEN, set together: the cluster
+    /// a server in none joins at its start.
+    pub join: Option<JoinSettings>,
+    /// FAILOVER_PROMOTE_SECONDS, FAILOVER_FAILBACK_MINUTES and
+    /// FAILOVER_TOKEN_MINUTES: how long failover's steps take.
+    pub timings: crate::failover::Timings,
+    /// FAILOVER_MAX_CONNECTIONS: the most connections the failover port
+    /// serves at once; the ones past it are closed without a reply.
+    pub max_connections: usize,
+}
+
+/// The cluster a new member joins: where its primary's failover port is,
+/// as `host:port`, and the token an owner made there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinSettings {
+    pub primary: String,
+    pub token: String,
+}
+
+/// What `ocpanel failover-start` reads, before the entrypoint has read the
+/// rest of the settings: where the shared files are, and the failover
+/// settings when FAILOVER_ENABLED=true.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartSettings {
+    pub config_dir: PathBuf,
+    pub passwd_file: PathBuf,
+    pub otp_file: PathBuf,
+    pub failover: Option<FailoverSettings>,
+}
+
+impl StartSettings {
+    /// Reads the settings through `get`, which returns a variable's value or
+    /// `None` when it is unset.
+    pub fn from_env<F>(get: F) -> Result<StartSettings, ConfigError>
+    where
+        F: Fn(&str) -> Option<OsString>,
+    {
+        let config_dir = absolute_path(&get, "CONFIG_DIR", "/config")?;
+        let panel_port = match text(&get, "PANEL_PORT")? {
+            Some(value) => parse_port(&value)?,
+            None => DEFAULT_PORT,
+        };
+        let portal_port = match flag(&get, "PANEL_PORTAL_ENABLED", false)? {
+            true => Some(number(&get, "PANEL_PORTAL_PORT", 8444, 1, u16::MAX)?),
+            false => None,
+        };
+        Ok(StartSettings {
+            passwd_file: match text(&get, "PASSWD_FILE")? {
+                Some(value) => require_absolute("PASSWD_FILE", &value)?,
+                None => config_dir.join("ocpasswd"),
+            },
+            otp_file: match text(&get, "OTP_FILE")? {
+                Some(value) => require_absolute("OTP_FILE", &value)?,
+                None => config_dir.join("users.oath"),
+            },
+            failover: failover_settings(&get, panel_port, portal_port, false)?,
+            config_dir,
+        })
+    }
+}
+
+/// What `ocpanel witness` reads: CONFIG_DIR, and the failover settings as
+/// a server reads them, which a witness needs whether FAILOVER_ENABLED is
+/// set or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WitnessSettings {
+    /// $CONFIG_DIR/panel, where the witness keeps its place in the cluster.
+    pub data_dir: PathBuf,
+    pub failover: FailoverSettings,
+}
+
+impl WitnessSettings {
+    /// Reads the settings through `get`, which returns a variable's value or
+    /// `None` when it is unset.
+    pub fn from_env<F>(get: F) -> Result<WitnessSettings, ConfigError>
+    where
+        F: Fn(&str) -> Option<OsString>,
+    {
+        let config_dir = absolute_path(&get, "CONFIG_DIR", "/config")?;
+        let Some(failover) = failover_settings(&get, DEFAULT_PORT, None, true)? else {
+            return Err(ConfigError {
+                variable: "FAILOVER_ENABLED",
+                message: "the witness reads its failover settings whether this is set or not"
+                    .to_owned(),
+            });
+        };
+        Ok(WitnessSettings {
+            data_dir: config_dir.join("panel"),
+            failover,
+        })
+    }
+}
+
 impl Settings {
     /// Reads the settings through `get`, which returns a variable's value or
     /// `None` when it is unset.
@@ -359,11 +548,19 @@ impl Settings {
             Some(value) => Some(require_absolute("PANEL_ADMIN_PASSWORD_FILE", &value)?),
             None => None,
         };
+        let failover =
+            failover_settings(&get, port, portal.as_ref().map(|portal| portal.port), false)?;
+        let metrics = metrics_settings(
+            &get,
+            port,
+            portal.as_ref().map(|portal| portal.port),
+            failover.as_ref(),
+        )?;
         Ok(Settings {
             host,
             port,
             data_dir: config_dir.join("panel"),
-            runtime_dir: absolute_path(&get, "PANEL_RUNTIME_DIR", "/run/ocpanel")?,
+            runtime_dir: panel_runtime_dir(&get)?,
             passwd_file: match text(&get, "PASSWD_FILE")? {
                 Some(value) => require_absolute("PASSWD_FILE", &value)?,
                 None => config_dir.join("ocpasswd"),
@@ -376,16 +573,7 @@ impl Settings {
                 Some(value) => require_absolute("OCSERV_CONFIG", &value)?,
                 None => absolute_path(&get, "RUNTIME_DIR", "/run/ocserv")?.join("ocserv.conf"),
             },
-            vpn_address: match text(&get, "VPN_ADDRESS")? {
-                Some(value) => parse_vpn_address(&value)?,
-                None => VpnAddress {
-                    host: match text(&get, "SRV_CN")? {
-                        Some(value) => parse_host("SRV_CN", &value)?,
-                        None => Host::Name("vpn.example.com".to_owned()),
-                    },
-                    port: number(&get, "LISTEN_PORT", 4443, 1, u16::MAX)?,
-                },
-            },
+            vpn_address: vpn_address(&get)?,
             service_user: user_name(&get, "PANEL_USER", "ocpanel")?,
             admin_user: match text(&get, "PANEL_ADMIN_USER")? {
                 Some(value) => value,
@@ -449,6 +637,8 @@ impl Settings {
             source_check: flag(&get, "PANEL_SOURCE_CHECK", false)?,
             site_lock: absolute_path(&get, "RUNTIME_DIR", "/run/ocserv")?
                 .join("site-firewall.lock"),
+            failover,
+            metrics,
         })
     }
 
@@ -531,6 +721,141 @@ fn parse_host(variable: &'static str, value: &str) -> Result<Host, ConfigError> 
     Host::parse(value).map_err(|message| ConfigError { variable, message })
 }
 
+/// This server's part in a cluster, read through `get`, when
+/// FAILOVER_ENABLED=true or `always` is set; its ports may not be the
+/// panel's `panel_port`, the portal's `portal_port` or the VPN's.
+fn failover_settings<F>(
+    get: &F,
+    panel_port: u16,
+    portal_port: Option<u16>,
+    always: bool,
+) -> Result<Option<FailoverSettings>, ConfigError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    if !always && !flag(get, "FAILOVER_ENABLED", false)? {
+        return Ok(None);
+    }
+    let name = match text(get, "FAILOVER_NAME")? {
+        Some(value) => value,
+        None => match text(get, "HOSTNAME")? {
+            Some(value) => value.to_ascii_lowercase(),
+            None => {
+                return Err(ConfigError {
+                    variable: "FAILOVER_NAME",
+                    message: "not set, and HOSTNAME is not set either".to_owned(),
+                });
+            }
+        },
+    };
+    if let Some(problem) = crate::cluster::name_problem(&name) {
+        return Err(ConfigError {
+            variable: "FAILOVER_NAME",
+            message: format!("'{name}' is not a member name: {problem}"),
+        });
+    }
+    let host = match text(get, "FAILOVER_ADDRESS")? {
+        Some(value) => Some(match parse_host("FAILOVER_ADDRESS", &value)? {
+            Host::Name(name) => name,
+            Host::Address(address) => address.to_string(),
+        }),
+        None => None,
+    };
+    let listen_port = number(get, "LISTEN_PORT", 4443, 1, u16::MAX)?;
+    let taken = |port: u16| port == panel_port || port == listen_port || portal_port == Some(port);
+    let port = number(get, "FAILOVER_PORT", crate::peer::DEFAULT_PORT, 1, u16::MAX)?;
+    if taken(port) {
+        return Err(ConfigError {
+            variable: "FAILOVER_PORT",
+            message: format!(
+                "{port} is already the panel's port, the portal's or the VPN's; choose another"
+            ),
+        });
+    }
+    let status_port = number(get, "FAILOVER_STATUS_PORT", 8446, 1, u16::MAX)?;
+    if taken(status_port) || status_port == port {
+        return Err(ConfigError {
+            variable: "FAILOVER_STATUS_PORT",
+            message: format!(
+                "{status_port} is already the panel's port, the portal's, the VPN's or the \
+                 failover port; choose another"
+            ),
+        });
+    }
+    let join = match (
+        text(get, "FAILOVER_PRIMARY")?,
+        text(get, "FAILOVER_JOIN_TOKEN")?,
+    ) {
+        (Some(primary), Some(token)) => {
+            let reachable = primary
+                .rsplit_once(':')
+                .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
+            if !reachable {
+                return Err(ConfigError {
+                    variable: "FAILOVER_PRIMARY",
+                    message: format!(
+                        "'{primary}' is not host:port, the primary's address and failover port"
+                    ),
+                });
+            }
+            if let Err(problem) = crate::failover::JoinToken::parse(&token) {
+                return Err(ConfigError {
+                    variable: "FAILOVER_JOIN_TOKEN",
+                    message: problem,
+                });
+            }
+            Some(JoinSettings { primary, token })
+        }
+        (None, None) => None,
+        (Some(_), None) => {
+            return Err(ConfigError {
+                variable: "FAILOVER_JOIN_TOKEN",
+                message: "not set, though FAILOVER_PRIMARY is; a new member needs both".to_owned(),
+            });
+        }
+        (None, Some(_)) => {
+            return Err(ConfigError {
+                variable: "FAILOVER_PRIMARY",
+                message: "not set, though FAILOVER_JOIN_TOKEN is; a new member needs both"
+                    .to_owned(),
+            });
+        }
+    };
+    let usual = crate::failover::Timings::DEFAULT;
+    let timings = crate::failover::Timings {
+        promote_after: number(
+            get,
+            "FAILOVER_PROMOTE_SECONDS",
+            usual.promote_after,
+            10,
+            3600,
+        )?,
+        fail_back_after: number(
+            get,
+            "FAILOVER_FAILBACK_MINUTES",
+            usual.fail_back_after / 60,
+            0,
+            1440,
+        )? * 60,
+        token_lifetime: number(
+            get,
+            "FAILOVER_TOKEN_MINUTES",
+            usual.token_lifetime / 60,
+            5,
+            1440,
+        )? * 60,
+    };
+    Ok(Some(FailoverSettings {
+        name,
+        host,
+        port,
+        status_port,
+        join,
+        timings,
+        max_connections: number(get, "FAILOVER_MAX_CONNECTIONS", 32, 4, 1024)?,
+    }))
+}
+
 /// Parses a port number from 1 to 65535, written in decimal digits only.
 fn parse_port(value: &str) -> Result<u16, ConfigError> {
     number_text("PANEL_PORT", value, 1, u16::MAX)
@@ -553,52 +878,75 @@ impl VpnAddress {
     }
 }
 
-/// Parses VPN_ADDRESS: a host name or address and an optional port, which
-/// is 443 when left out; an IPv6 address goes in brackets.
+impl VpnAddress {
+    /// Parses a host name or address and an optional port, which is 443
+    /// when left out; an IPv6 address goes in brackets.
+    pub fn parse(value: &str) -> Result<VpnAddress, String> {
+        if value.contains('/') {
+            return Err(format!(
+                "'{value}' is not a host and port: give them without a scheme or path, such \
+                 as vpn.example.com:443"
+            ));
+        }
+        let (host, port) = match value.strip_prefix('[') {
+            Some(rest) => {
+                let (inside, after) = rest.split_once(']').ok_or_else(|| {
+                    format!("'{value}' opens an IPv6 address with [ but never closes it")
+                })?;
+                let port = match after {
+                    "" => None,
+                    after => Some(after.strip_prefix(':').ok_or_else(|| {
+                        format!("'{value}' has something other than :port after the ]")
+                    })?),
+                };
+                (inside, port)
+            }
+            None => match value.rsplit_once(':') {
+                Some((host, _)) if host.contains(':') => {
+                    return Err(format!(
+                        "'{value}' is an IPv6 address without brackets: write it as \
+                         [address]:port"
+                    ));
+                }
+                Some((host, port)) => (host, Some(port)),
+                None => (value, None),
+            },
+        };
+        let host = Host::parse(host)?;
+        let port = match port {
+            Some(port) => {
+                number_text("VPN_ADDRESS", port, 1, u16::MAX).map_err(|error| error.message)?
+            }
+            None => 443,
+        };
+        Ok(VpnAddress { host, port })
+    }
+}
+
+/// Parses VPN_ADDRESS with [`VpnAddress::parse`].
 fn parse_vpn_address(value: &str) -> Result<VpnAddress, ConfigError> {
-    let fail = |message: String| ConfigError {
+    VpnAddress::parse(value).map_err(|message| ConfigError {
         variable: "VPN_ADDRESS",
         message,
-    };
-    if value.contains('/') {
-        return Err(fail(format!(
-            "'{value}' is not a host and port: give them without a scheme or path, such as \
-             vpn.example.com:443"
-        )));
+    })
+}
+
+/// The address VPN clients connect to, read through `get`: VPN_ADDRESS,
+/// else SRV_CN with LISTEN_PORT.
+pub fn vpn_address<F>(get: &F) -> Result<VpnAddress, ConfigError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    match text(get, "VPN_ADDRESS")? {
+        Some(value) => parse_vpn_address(&value),
+        None => Ok(VpnAddress {
+            host: match text(get, "SRV_CN")? {
+                Some(value) => parse_host("SRV_CN", &value)?,
+                None => Host::Name("vpn.example.com".to_owned()),
+            },
+            port: number(get, "LISTEN_PORT", 4443, 1, u16::MAX)?,
+        }),
     }
-    let (host, port) = match value.strip_prefix('[') {
-        Some(rest) => {
-            let (inside, after) = rest.split_once(']').ok_or_else(|| {
-                fail(format!(
-                    "'{value}' opens an IPv6 address with [ but never closes it"
-                ))
-            })?;
-            let port = match after {
-                "" => None,
-                after => Some(after.strip_prefix(':').ok_or_else(|| {
-                    fail(format!(
-                        "'{value}' has something other than :port after the ]"
-                    ))
-                })?),
-            };
-            (inside, port)
-        }
-        None => match value.rsplit_once(':') {
-            Some((host, _)) if host.contains(':') => {
-                return Err(fail(format!(
-                    "'{value}' is an IPv6 address without brackets: write it as [address]:port"
-                )));
-            }
-            Some((host, port)) => (host, Some(port)),
-            None => (value, None),
-        },
-    };
-    let host = Host::parse(host).map_err(fail)?;
-    let port = match port {
-        Some(port) => number_text("VPN_ADDRESS", port, 1, u16::MAX)?,
-        None => 443,
-    };
-    Ok(VpnAddress { host, port })
 }
 
 /// Reads a whole number written in decimal digits only, from `min` to `max`.
@@ -647,6 +995,16 @@ where
     F: Fn(&str) -> Option<OsString>,
 {
     absolute_path(get, "CONFIG_DIR", "/config")
+}
+
+/// The panel's runtime directory, PANEL_RUNTIME_DIR or else /run/ocpanel:
+/// where the helper keeps its socket and finds the record of a restore the
+/// start applied before it ran.
+pub fn panel_runtime_dir<F>(get: &F) -> Result<PathBuf, ConfigError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    absolute_path(get, "PANEL_RUNTIME_DIR", "/run/ocpanel")
 }
 
 fn absolute_path<F>(get: &F, variable: &'static str, default: &str) -> Result<PathBuf, ConfigError>
@@ -709,6 +1067,50 @@ mod tests {
         let mut all = vec![("PANEL_HOSTNAME", "vpn.example.com")];
         all.extend_from_slice(pairs);
         Settings::from_env(env(&all))
+    }
+
+    #[test]
+    fn failover_takes_the_owners_timings_unless_the_environment_sets_others() {
+        use crate::failover::Timings;
+        let start = |pairs: &[(&str, &str)]| {
+            let mut all = vec![("FAILOVER_ENABLED", "true"), ("HOSTNAME", "VPN1")];
+            all.extend_from_slice(pairs);
+            StartSettings::from_env(env(&all))
+        };
+        let failover = start(&[]).unwrap().failover.unwrap();
+        assert_eq!(failover.name, "vpn1");
+        assert_eq!((failover.port, failover.status_port), (8445, 8446));
+        assert_eq!(failover.timings, Timings::DEFAULT);
+        assert_eq!(failover.max_connections, 32);
+        let tuned = start(&[
+            ("FAILOVER_PROMOTE_SECONDS", "10"),
+            ("FAILOVER_FAILBACK_MINUTES", "0"),
+            ("FAILOVER_TOKEN_MINUTES", "15"),
+            ("FAILOVER_MAX_CONNECTIONS", "8"),
+        ])
+        .unwrap()
+        .failover
+        .unwrap();
+        let quick = Timings {
+            promote_after: 10,
+            fail_back_after: 0,
+            token_lifetime: 900,
+        };
+        assert_eq!((tuned.timings, tuned.max_connections), (quick, 8));
+        for (variable, value) in [
+            ("FAILOVER_PROMOTE_SECONDS", "9"),
+            ("FAILOVER_PROMOTE_SECONDS", "3601"),
+            ("FAILOVER_FAILBACK_MINUTES", "1441"),
+            ("FAILOVER_TOKEN_MINUTES", "4"),
+            ("FAILOVER_TOKEN_MINUTES", "1441"),
+            ("FAILOVER_MAX_CONNECTIONS", "3"),
+            ("FAILOVER_MAX_CONNECTIONS", "1025"),
+        ] {
+            let error = start(&[(variable, value)]).unwrap_err();
+            assert_eq!(error.variable, variable, "{error}");
+        }
+        let off = StartSettings::from_env(env(&[("HOSTNAME", "vpn1")])).unwrap();
+        assert!(off.failover.is_none());
     }
 
     #[test]
@@ -794,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn panel_hostname_wins_over_srv_cn() {
+    fn panel_hostname_overrides_srv_cn() {
         let get = env(&[
             ("PANEL_HOSTNAME", "panel.example.com"),
             ("SRV_CN", "vpn.example.com"),
@@ -958,6 +1360,47 @@ mod tests {
         }
         let half = settings(&[on, ("PANEL_PORTAL_CERT", "/certs/portal.pem")]).unwrap_err();
         assert_eq!(half.variable, "PANEL_PORTAL_KEY");
+    }
+
+    #[test]
+    fn the_plain_metrics_port_needs_a_port_of_its_own_and_its_networks() {
+        assert_eq!(settings(&[]).unwrap().metrics, None);
+        let metrics = settings(&[
+            ("METRICS_PORT", "8447"),
+            ("METRICS_NETWORKS", "10.0.0.0/8, 2001:db8::/32"),
+        ])
+        .unwrap()
+        .metrics
+        .unwrap();
+        assert_eq!(metrics.port, 8447);
+        assert_eq!(metrics.networks.len(), 2);
+        let refused = |pairs: &[(&str, &str)]| settings(pairs).unwrap_err().variable;
+        assert_eq!(refused(&[("METRICS_PORT", "8447")]), "METRICS_NETWORKS");
+        assert_eq!(
+            refused(&[("METRICS_NETWORKS", "10.0.0.0/8")]),
+            "METRICS_NETWORKS"
+        );
+        let networks = ("METRICS_NETWORKS", "10.0.0.0/8");
+        for port in ["8443", "4443", "0", "65536", "port"] {
+            assert_eq!(
+                refused(&[("METRICS_PORT", port), networks]),
+                "METRICS_PORT",
+                "{port}"
+            );
+        }
+        let portal = [
+            ("PANEL_PORTAL_ENABLED", "true"),
+            ("METRICS_PORT", "8444"),
+            networks,
+        ];
+        assert_eq!(refused(&portal), "METRICS_PORT");
+        assert_eq!(
+            refused(&[
+                ("METRICS_PORT", "8447"),
+                ("METRICS_NETWORKS", "10.0.0.0/255.0.0.0")
+            ]),
+            "METRICS_NETWORKS"
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@
 {% endif %}
 <section class="card">
 {% if rows.is_empty() %}
-<p class="card-b empty">No one is connected to the VPN. Sessions appear here as soon as a client connects.</p>
+<p class="card-b empty">No one is connected to the VPN.</p>
 {% else %}
 <div class="table-wrap">
 <table class="t">
@@ -14,14 +14,14 @@
 <tbody>
 {% for row in rows %}
 <tr>
-<td><div class="person"><span class="av" aria-hidden="true">{{ row.initials }}</span><div><div>{{ row.user }}</div><div class="cell-sub">{{ row.detail }}</div></div></div></td>
+<td><div class="person"><span class="av" aria-hidden="true">{{ row.initials }}</span><div><div>{{ row.user }}</div><div class="cell-sub">{{ row.detail }}</div>{% if !row.method.is_empty() %}<div class="cell-sub">{{ row.method }}</div>{% endif %}</div></div></td>
 <td class="wrap">{{ row.client }}</td>
-<td>{% for address in row.vpn %}<div class="mono">{{ address }}</div>{% endfor %}</td>
-<td><div class="mono">{{ row.remote }}</div>{% if let Some(place) = row.place %}<div class="cell-sub place"><img class="flag" src="{{ place.flag }}" alt="">{{ place.name }}</div>{% endif %}</td>
-<td class="wrap">{{ row.connected }}</td>
-<td><div class="traffic"><span><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ arrow_down }}"></path></svg><span class="sr-only">Sent to the user: </span>{{ row.sent }}</span><span class="cell-sub"><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ arrow_up }}"></path></svg><span class="sr-only">Received from the user: </span>{{ row.received }}</span></div></td>
-<td><span class="pill {{ row.channel_class }}" title="{{ row.channel_title }}">{{ row.channel }}</span></td>
-{% if can_operate %}<td class="actions"><form method="post" action="/sessions/end"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}"><button class="btn btn-sm btn-icon" type="submit" title="End this session"><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ end_icon }}"></path></svg><span class="sr-only">End session {{ row.id }} of {{ row.user }}</span></button></form></td>{% endif %}
+<td data-label="VPN address">{% for address in row.vpn %}<div class="mono">{{ address }}</div>{% endfor %}</td>
+<td data-label="From"><div class="mono">{{ row.remote }}</div>{% if let Some(place) = row.place %}<div class="cell-sub place"><img class="flag" src="{{ place.flag }}" alt="">{{ place.name }}</div>{% endif %}</td>
+<td class="wrap" data-label="Connected for">{{ row.connected }}</td>
+<td data-label="Traffic"><div class="traffic"><span><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ arrow_down }}"></path></svg><span class="sr-only">Sent to the user: </span>{{ row.sent }}</span><span class="cell-sub"><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ arrow_up }}"></path></svg><span class="sr-only">Received from the user: </span>{{ row.received }}</span></div></td>
+<td data-label="Channel"><span class="pill {{ row.channel_class }}" title="{{ row.channel_title }}">{{ row.channel }}</span></td>
+{% if can_operate %}<td class="actions"><form method="post" action="/sessions/end"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ row.id }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="End session {{ row.id }} of {{ row.user }}" data-tip="End this session"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ end_icon }}"></path></svg></button></form></td>{% endif %}
 </tr>
 {% endfor %}
 </tbody>
@@ -31,5 +31,5 @@
 {% if let Some(note) = countries_note %}<p class="card-b hint">{{ note }}</p>{% endif %}
 </section>
 {% include "country_credit.html" %}
-<p class="hint">The arrows show traffic sent to each user and received from them. The button at the end of a row ends that session: the device disconnects, and the user must sign in again to reconnect.</p>
+<p class="hint">The arrows show traffic to and from each user. Ending a session disconnects the device until the user signs in again.</p>
 {% endblock %}
