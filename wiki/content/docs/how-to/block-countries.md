@@ -29,7 +29,7 @@ Each overrides the panel's on its own: set only `COUNTRY_RULE`, and the panel st
 - Loopback, the private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, the shared range 100.64.0.0/10, link-local addresses, fc00::/7) and the networks in `PANEL_LAN_NETWORKS` always pass.
 - An allow rule also drops addresses that belong to no country.
 - The panel refuses a rule that would drop the address you are signed in from, which would lose you the panel at your next connection.
-- The rules need nftables. Where the container falls back to legacy iptables they stay off, and the start says so.
+- Where the container falls back to legacy iptables, the countries' networks go into ipset sets, which need the host's `ip_set`, `ip_set_hash_net`, `xt_set` and `xt_multiport` modules.
 
 ## 2. Use MaxMind GeoLite2 instead (optional)
 

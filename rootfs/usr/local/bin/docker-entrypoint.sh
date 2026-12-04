@@ -18,6 +18,8 @@ source "$LIB_DIR/config.sh"
 source "$LIB_DIR/system.sh"
 # shellcheck source=SCRIPTDIR/../lib/ocserv-docker/firewall.sh
 source "$LIB_DIR/firewall.sh"
+# shellcheck source=SCRIPTDIR/../lib/ocserv-docker/ids.sh
+source "$LIB_DIR/ids.sh"
 
 # Prints the server key's pin-sha256 value, which clients use to trust the
 # server, or nothing when certtool reports none.
@@ -35,9 +37,12 @@ server_key_pin() {
 }
 
 log_summary() {
-    local conf=$1 ipv6=off isolation=on camouflage=off udp="" version="" pin
+    local conf=$1 ipv6=off isolation="as the firewall policy says" camouflage=off udp="" version="" pin
     [[ $IPV6_ENABLED == true ]] && ipv6="on ($VPN_IPV6_NETWORK)"
-    [[ $CLIENT_TO_CLIENT == true ]] && isolation=off
+    if [[ ${CLIENT_TO_CLIENT_SET:-false} == true ]]; then
+        isolation=on
+        [[ $CLIENT_TO_CLIENT == true ]] && isolation=off
+    fi
     [[ -n ${CAMOUFLAGE_SECRET:-} ]] && camouflage=on
     [[ $DTLS == true ]] && udp=" and UDP $UDP_PORT"
     read -r version < <(ocserv --version 2>&1)
@@ -60,16 +65,72 @@ log_summary() {
 OCSERV_PID=""
 PANEL_PID=""
 RELAY_PID=""
-CRL_TIMER_PID=""
+DAILY_TIMER_PID=""
+SURICATA_PID=""
+IDS_RULES_PID=""
+IDS_LOG_PID=""
+IDS_DELAY=1
 STOPPING=false
 
 # Sends TERM to the supervised processes that are still running.
 stop_children() {
     local pid
-    for pid in "$OCSERV_PID" "$PANEL_PID"; do
+    for pid in "$OCSERV_PID" "$PANEL_PID" "$SURICATA_PID" "$IDS_RULES_PID" "$IDS_LOG_PID"; do
         if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
             kill -TERM "$pid"
         fi
+    done
+}
+
+# Starts Suricata as its own account, keeping only NET_ADMIN, which NFLOG
+# needs, and records its process ID where `ocpanel ids-rules` reads it to have
+# Suricata load new rules.
+start_suricata() {
+    setpriv --reuid="$IDS_ACCOUNT" --regid="$IDS_ACCOUNT" --clear-groups \
+        --inh-caps=+net_admin --ambient-caps=+net_admin \
+        suricata -c "$IDS_RUNTIME_DIR/suricata.yaml" --nflog &
+    SURICATA_PID=$!
+    printf '%s\n' "$SURICATA_PID" >"$IDS_RUNTIME_DIR/suricata.pid"
+}
+
+# Starts the IDS's processes when it is on: Suricata; `ocpanel ids-rules`,
+# which downloads ET Open's rules now and every day, or every hour after a
+# failure, and has Suricata load each new set; and, without the admin panel,
+# `ocpanel ids-log`, which writes each of Suricata's alerts to the container
+# log.
+start_ids() {
+    [[ $IDS_ENABLED == true ]] || return 0
+    if [[ $PANEL_ENABLED != true ]]; then
+        ocpanel ids-log &
+        IDS_LOG_PID=$!
+    fi
+    start_suricata
+    ocpanel ids-rules "$SURICATA_VERSION" &
+    IDS_RULES_PID=$!
+}
+
+# Waits before the IDS process `name`, which ended with `status`, starts
+# again: a delay that doubles up to a minute, as for the panel's helper.
+# Fails when the container is stopping, before or after the delay, and then
+# it does not start again.
+ids_restart_wait() {
+    local name=$1 status=$2
+    [[ $STOPPING == false ]] || return 1
+    warn "ids: $name exited with status $status; starting it again in ${IDS_DELAY} s"
+    sleep "$IDS_DELAY"
+    IDS_DELAY=$((IDS_DELAY < 32 ? IDS_DELAY * 2 : 60))
+    [[ $STOPPING == false ]]
+}
+
+# Waits for the IDS's processes once stop_children has ended them. TERM ends
+# the ocpanel ones with status 143, which is not reported.
+wait_ids() {
+    local pid status
+    for pid in "$SURICATA_PID" "$IDS_RULES_PID" "$IDS_LOG_PID"; do
+        [[ -n $pid ]] || continue
+        status=0
+        wait "$pid" || status=$?
+        ((status == 0 || status == 143)) || warn "ids: process $pid stopped with status $status"
     done
 }
 
@@ -81,14 +142,16 @@ stop_requested() {
     stop_children
 }
 
-# Starts the day-long wait after which the client CA's revocation list is
-# written again, when the container keeps that CA: GnuTLS refuses every
-# certificate once the list's next-update date passes.
-start_crl_timer() {
-    CRL_TIMER_PID=""
-    [[ -f $CONFIG_DIR/certs/client-ca.pem ]] || return 0
+# Starts the day-long wait after which renew_daily runs, when the container
+# keeps the client CA, whose revocation list GnuTLS refuses once its
+# next-update date passes, or a server or panel certificate it issued itself
+# and renews before it expires.
+start_daily_timer() {
+    DAILY_TIMER_PID=""
+    [[ -f $CONFIG_DIR/certs/client-ca.pem || -f $CONFIG_DIR/certs/.generated ||
+        -f $CONFIG_DIR/panel/tls/.generated ]] || return 0
     sleep 86400 &
-    CRL_TIMER_PID=$!
+    DAILY_TIMER_PID=$!
 }
 
 # Acts on each supervised process that ends. ocserv ending ends the container
@@ -96,8 +159,10 @@ start_crl_timer() {
 # ending, since ocserv must not run without its log. The panel's helper
 # ending is started again after a delay that doubles up to a minute, and the
 # VPN is not touched, unless the container is stopping. The day-long timer
-# ending writes the client CA's revocation list again; a failure is reported,
-# and the list in place stays valid until its own next-update date.
+# ending runs renew_daily, which reports each failure, while the revocation
+# list and the certificates in place stay valid until their own dates. The
+# IDS's processes are started again as the helper is, each on its own,
+# with the VPN untouched.
 supervise() {
     local status delay=1
     local -a pids
@@ -106,7 +171,10 @@ supervise() {
         pids=("$OCSERV_PID")
         [[ -n $RELAY_PID ]] && pids+=("$RELAY_PID")
         [[ -n $PANEL_PID ]] && pids+=("$PANEL_PID")
-        [[ -n $CRL_TIMER_PID ]] && pids+=("$CRL_TIMER_PID")
+        [[ -n $DAILY_TIMER_PID ]] && pids+=("$DAILY_TIMER_PID")
+        [[ -n $SURICATA_PID ]] && pids+=("$SURICATA_PID")
+        [[ -n $IDS_RULES_PID ]] && pids+=("$IDS_RULES_PID")
+        [[ -n $IDS_LOG_PID ]] && pids+=("$IDS_LOG_PID")
         status=0
         wait -n "${pids[@]}" || status=$?
         if ! kill -0 "$OCSERV_PID" 2>/dev/null; then
@@ -119,6 +187,7 @@ supervise() {
             if [[ -n $RELAY_PID ]]; then
                 wait "$RELAY_PID" || warn "the admin panel's log relay stopped with status $?"
             fi
+            wait_ids
             exit "$status"
         fi
         if [[ -n $RELAY_PID ]] && ! kill -0 "$RELAY_PID" 2>/dev/null; then
@@ -128,14 +197,35 @@ supervise() {
             if [[ -n $PANEL_PID ]]; then
                 wait "$PANEL_PID" || warn "the admin panel's helper stopped with status $?"
             fi
+            wait_ids
             exit 1
         fi
-        if [[ -n $CRL_TIMER_PID ]] && ! kill -0 "$CRL_TIMER_PID" 2>/dev/null; then
-            CRL_TIMER_PID=""
+        if [[ -n $SURICATA_PID ]] && ! kill -0 "$SURICATA_PID" 2>/dev/null; then
+            rm -f "$IDS_RUNTIME_DIR/suricata.pid"
+            SURICATA_PID=""
+            if ids_restart_wait Suricata "$status"; then
+                start_suricata
+            fi
+        fi
+        if [[ -n $IDS_RULES_PID ]] && ! kill -0 "$IDS_RULES_PID" 2>/dev/null; then
+            IDS_RULES_PID=""
+            if ids_restart_wait "ocpanel ids-rules" "$status"; then
+                ocpanel ids-rules "$SURICATA_VERSION" &
+                IDS_RULES_PID=$!
+            fi
+        fi
+        if [[ -n $IDS_LOG_PID ]] && ! kill -0 "$IDS_LOG_PID" 2>/dev/null; then
+            IDS_LOG_PID=""
+            if ids_restart_wait "ocpanel ids-log" "$status"; then
+                ocpanel ids-log &
+                IDS_LOG_PID=$!
+            fi
+        fi
+        if [[ -n $DAILY_TIMER_PID ]] && ! kill -0 "$DAILY_TIMER_PID" 2>/dev/null; then
+            DAILY_TIMER_PID=""
             if [[ $STOPPING == false ]]; then
-                write_client_crl "$CONFIG_DIR/certs" ||
-                    warn "the revocation list of $CONFIG_DIR/certs/client-ca.pem could not be written again; certificate sign-in stops when the list in place expires"
-                start_crl_timer
+                renew_daily
+                start_daily_timer
             fi
         fi
         if [[ -n $PANEL_PID ]] && ! kill -0 "$PANEL_PID" 2>/dev/null; then
@@ -155,21 +245,26 @@ supervise() {
     done
 }
 
-# With certificates and without the admin panel, the entrypoint stays as
-# ocserv's supervisor to write the client CA's revocation list every day.
-run_with_crl_timer() {
+# Without the admin panel, the entrypoint stays as ocserv's supervisor to
+# write the client CA's revocation list every day, with certificates, to
+# renew the server certificate it issued itself, and to run the IDS, when it
+# is on.
+run_supervised() {
     local conf=$1
     shift
     ocserv --foreground --log-stderr --config "$conf" "$@" &
     OCSERV_PID=$!
-    start_crl_timer
+    start_daily_timer
+    start_ids
     supervise
 }
 
 # With the admin panel on, the entrypoint stays as the supervisor of ocserv,
-# the panel's log relay and the panel's helper. ocserv's log passes through
-# the relay, which copies every line to the container log and records failed
-# sign-ins and bans; the session script records connects and disconnects.
+# the panel's log relay and the panel's helper, and of the IDS's processes
+# when it is on; the helper reads Suricata's alerts. ocserv's log passes
+# through the relay, which copies every line to the container log and records
+# failed sign-ins and bans; the session script records connects and
+# disconnects.
 run_with_panel() {
     local conf=$1 relay
     shift
@@ -189,7 +284,8 @@ run_with_panel() {
     exec {relay}>&-
     ocpanel helper &
     PANEL_PID=$!
-    start_crl_timer
+    start_daily_timer
+    start_ids
     supervise
 }
 
@@ -291,6 +387,7 @@ main() {
     # per-group directories from the configuration ocserv runs with.
     export OCSERV_CONFIG=$conf
     apply_firewall
+    prepare_ids
 
     write_profile
     write_radius_config
@@ -300,8 +397,8 @@ main() {
     if [[ $PANEL_ENABLED == true ]]; then
         run_with_panel "$conf" "$@"
     fi
-    if [[ $AUTH_MODE != password ]]; then
-        run_with_crl_timer "$conf" "$@"
+    if [[ $AUTH_MODE != password || $IDS_ENABLED == true || -f $CONFIG_DIR/certs/.generated ]]; then
+        run_supervised "$conf" "$@"
     fi
     exec ocserv --foreground --log-stderr --config "$conf" "$@"
 }

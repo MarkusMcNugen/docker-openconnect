@@ -73,13 +73,16 @@ if [ -n "${PANEL_EVENTS_DIR:-}" ] && [ -d "$PANEL_EVENTS_DIR" ]; then
         printf '%s [warn] the admin panel did not record this %s\n' "$now" "$REASON"
 fi
 
-# The admin panel's site-to-site rules that name a group follow its
-# sessions in the firewall. A failure is logged and never refuses the
-# session, which then gets nothing those rules give its group.
-if [ -n "${PANEL_EVENTS_DIR:-}" ]; then
-    ocpanel site-sync "$REASON" ||
-        printf '%s [warn] the firewall did not take in this %s for the site-to-site rules\n' \
-            "$now" "$REASON"
+# The firewall policy's sets follow the sessions of each user and group, so
+# the rules that name them apply to this session. A failed sync at connect
+# refuses the session, since a deny rule naming its user or group would miss
+# it; at disconnect it is logged.
+if ! ocpanel site-sync "$REASON"; then
+    if [ "${REASON:-}" = connect ]; then
+        printf '%s [warn] the firewall policy could not take in this session, so it is refused\n' "$now"
+        exit 1
+    fi
+    printf '%s [warn] the firewall policy did not take in this %s\n' "$now" "$REASON"
 fi
 
 for hook in "$config_dir/hooks/$REASON.sh" "$config_dir/$REASON.sh"; do

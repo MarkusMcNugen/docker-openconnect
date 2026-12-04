@@ -29,14 +29,18 @@ COPY patches/ /usr/src/patches/
 
 WORKDIR /usr/src
 
-# Download the release and verify its signature against the pinned key.
+# Download the release, over IPv4 when the default route fails, as on a
+# builder without working IPv6, and verify its signature against the pinned
+# key.
 RUN set -eu; \
     version="$OCSERV_VERSION"; \
     if [ "$version" = latest ]; then version="$(sh /usr/local/bin/latest-ocserv-version)"; fi; \
     case "$version" in ''|*[!0-9.]*) echo "invalid OCSERV_VERSION: $version" >&2; exit 1 ;; esac; \
     url="https://www.infradead.org/ocserv/download/ocserv-$version.tar.xz"; \
-    curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o ocserv.tar.xz "$url"; \
-    curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o ocserv.tar.xz.sig "$url.sig"; \
+    fetch() { curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$1" "$2" \
+        || curl -4 -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$1" "$2"; }; \
+    fetch ocserv.tar.xz "$url"; \
+    fetch ocserv.tar.xz.sig "$url.sig"; \
     GNUPGHOME="$(mktemp -d)"; export GNUPGHOME; \
     gpg --batch --quiet --import ocserv-signing-key.asc; \
     signer="$(gpg --batch --status-fd 1 --verify ocserv.tar.xz.sig ocserv.tar.xz 2>/dev/null \
@@ -84,6 +88,31 @@ RUN set -eu; \
         > /out/usr/local/share/ocserv-docker/runtime-deps
 
 
+# The admin panel's source: ocpanel's release archive for OCPANEL_VERSION,
+# checked against OCPANEL_SHA256. A build given --build-context
+# ocpanel=<directory> builds the ocpanel source in that directory instead.
+FROM --platform=$BUILDPLATFORM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS ocpanel-release
+
+SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
+
+ARG OCPANEL_VERSION=1.1.0
+ARG OCPANEL_SHA256=3e6f406b2e93dd2382b7d93d6dd690d9ab7452a8a9a198cc6329b5f9f291a3df
+
+RUN set -eu; \
+    if [ -z "$OCPANEL_VERSION" ] || [ -z "$OCPANEL_SHA256" ]; then \
+        echo "OCPANEL_VERSION and OCPANEL_SHA256 name the ocpanel release to build; --build-context ocpanel=<directory> builds a checkout instead" >&2; \
+        exit 1; \
+    fi; \
+    wget -q -O /tmp/ocpanel.tar.gz \
+        "https://github.com/Variably-Constant/ocpanel/releases/download/v$OCPANEL_VERSION/ocpanel-$OCPANEL_VERSION.tar.gz"; \
+    echo "$OCPANEL_SHA256  /tmp/ocpanel.tar.gz" | sha256sum -c -; \
+    mkdir /ocpanel; \
+    tar -xzf /tmp/ocpanel.tar.gz -C /ocpanel --strip-components=1
+
+FROM scratch AS ocpanel
+COPY --from=ocpanel-release /ocpanel/ /
+
+
 # The admin panel, compiled on the build machine's own platform for the target
 # platform, so no platform is emulated. The binary is static.
 FROM --platform=$BUILDPLATFORM docker.io/library/rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS panel
@@ -96,7 +125,7 @@ ARG TARGETARCH
 ARG TARGETVARIANT
 
 WORKDIR /usr/src/panel
-COPY panel/ ./
+COPY --from=ocpanel / ./
 
 # The builder's own platform links with the image's gcc. Every other platform
 # is cross-compiled with zig through cargo-zigbuild 0.24.1 or newer, which
@@ -138,10 +167,35 @@ RUN set -eu; \
     m="${month#0}"; \
     if [ "$m" = 1 ]; then previous="$((year - 1))-12"; else previous="$year-$(printf %02d "$((m - 1))")"; fi; \
     base=https://download.db-ip.com/free/dbip-country-lite; \
-    curl -fsSL --retry 3 -o /tmp/dbip.mmdb.gz "$base-$year-$month.mmdb.gz" \
-        || curl -fsSL --retry 3 -o /tmp/dbip.mmdb.gz "$base-$previous.mmdb.gz"; \
+    fetch() { curl -fsSL --retry 3 -o /tmp/dbip.mmdb.gz "$1" \
+        || curl -4 -fsSL --retry 3 -o /tmp/dbip.mmdb.gz "$1"; }; \
+    fetch "$base-$year-$month.mmdb.gz" || fetch "$base-$previous.mmdb.gz"; \
     gunzip /tmp/dbip.mmdb.gz; \
     install -D -m 0644 /tmp/dbip.mmdb /out/usr/local/share/ocserv-docker/geo/dbip-country-lite.mmdb
+
+# Suricata, the optional intrusion detection: Alpine's build, of which the
+# image keeps the binary and its configuration files. The libraries it loads
+# go into the image from Alpine's packages by the names in suricata-deps, so
+# scanners see them and none of the Python the package's own tools need comes
+# with them. Alpine builds it with Hyperscan only where vectorscan exists, so
+# each platform's list is its own. The configuration files are readable by
+# every account, since Suricata runs as its own; without classification.config
+# every rule's priority would be 3.
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS suricata
+
+SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
+
+RUN set -eu; \
+    apk add --no-cache suricata pax-utils; \
+    suricata --build-info | grep -Eq 'NFLOG support: +yes'; \
+    install -D -m 0755 /usr/bin/suricata /out/usr/bin/suricata; \
+    mkdir -p /out/usr/local/share/ocserv-docker; \
+    for file in classification.config reference.config threshold.config; do \
+        install -D -m 0644 "/etc/suricata/$file" "/out/etc/suricata/$file"; \
+    done; \
+    scanelf --needed --nobanner --format '%n#p' /usr/bin/suricata \
+        | tr ',' '\n' | sort -u | sed 's/^/so:/' \
+        > /out/usr/local/share/ocserv-docker/suricata-deps
 
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
@@ -159,6 +213,7 @@ LABEL org.opencontainers.image.title="OpenConnect VPN Server" \
 COPY --from=build /out/ /
 COPY --from=panel /out/ /
 COPY --from=geo /out/ /
+COPY --from=suricata /out/ /
 
 # The running container keeps no package manager. The default image keeps no
 # OpenSSL either: apk and BusyBox's TLS helper for wget are its only users,
@@ -169,19 +224,28 @@ COPY --from=geo /out/ /
 # one the entrypoint builds at each start from Alpine's and OIDC_CA_FILE. The
 # package database stays, so scanners still see every package. tzdata lets
 # TZ name the container's time zone, in which data allowances' days and
-# months begin.
+# months begin. setpriv starts Suricata, when the IDS is on, as its own
+# account keeping only NET_ADMIN. Where the firewall falls back to legacy
+# iptables, iptables-legacy loads every rule through the extension modules
+# in /usr/lib/xtables, which only the iptables package carries, and ipset
+# holds the sets the rules match.
 RUN set -eu; \
     apk upgrade --no-cache; \
     xargs -r apk add --no-cache < /usr/local/share/ocserv-docker/runtime-deps; \
-    apk add --no-cache bash gnutls-utils iptables-legacy nftables tini tzdata; \
+    xargs -r apk add --no-cache < /usr/local/share/ocserv-docker/suricata-deps; \
+    apk add --no-cache bash gnutls-utils ipset iptables iptables-legacy nftables setpriv tini tzdata; \
     addgroup -S ocserv; \
     adduser -S -D -H -h /var/empty -s /sbin/nologin -G ocserv -g ocserv ocserv; \
     addgroup -S ocpanel; \
     adduser -S -D -H -h /var/empty -s /sbin/nologin -G ocpanel -g ocpanel ocpanel; \
+    addgroup -S suricata; \
+    adduser -S -D -H -h /var/empty -s /sbin/nologin -G suricata -g suricata suricata; \
     ocserv --version; \
     occtl --version; \
     ocpasswd --version; \
     ocpanel --version; \
+    setpriv --version; \
+    suricata --build-info | grep -Eq 'NFLOG support: +yes'; \
     if [ "$OIDC" = true ]; then \
         mv /etc/ssl/certs/ca-certificates.crt /usr/local/share/ocserv-docker/ca-certificates.crt; \
         ln -s /run/ocserv/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt; \
@@ -191,6 +255,8 @@ RUN set -eu; \
     fi
 
 COPY rootfs/ /
+# The image's own version, which the panel shows and failover exchanges.
+COPY VERSION /usr/local/share/ocserv-docker/image-version
 
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh /usr/local/libexec/ocserv-docker/* \
     && chmod 0644 /usr/local/lib/ocserv-docker/*

@@ -221,8 +221,8 @@ write_client_crl() {
         cat -- "${revoked[@]}" >"$work/revoked.pem"
         revoked=(--load-certificate "$work/revoked.pem")
     fi
-    if ! output=$(certtool --generate-crl --load-ca-privkey "$dir/client-ca-key.pem" \
-        --load-ca-certificate "$dir/client-ca.pem" "${revoked[@]}" \
+    if ! output=$(certtool --generate-crl --load-ca-privkey "$(client_ca_key "$dir")" \
+        --load-ca-certificate "$(client_ca_cert "$dir")" "${revoked[@]}" \
         --template "$work/crl.tmpl" --outfile "$work/crl.pem" 2>&1); then
         printf '%s\n' "$output" >&2
         rm -rf -- "$work"
@@ -234,6 +234,33 @@ write_client_crl() {
     rm -rf -- "$work"
 }
 
+# The certificate work the running container repeats every day: the client
+# CA's revocation list written again, and the server's and the admin panel's
+# certificates reissued with their own keys when this module issued them and
+# they near expiry, with ocserv reloaded after its own. Each runs in a
+# subshell, so a failure is reported and stops nothing else.
+renew_daily() {
+    local dir=$CONFIG_DIR/certs before
+    if [[ -f $(client_ca_cert "$dir") ]]; then
+        (write_client_crl "$dir") ||
+            warn "the revocation list of $(client_ca_cert "$dir") could not be written again; certificate sign-in stops when the list in place expires"
+    fi
+    if [[ -f $dir/.generated && -f $dir/server-cert.pem ]]; then
+        before=$(file_sha256 "$dir/server-cert.pem")
+        if (renew_generated_cert "$dir"); then
+            if [[ $before != "$(file_sha256 "$dir/server-cert.pem")" ]]; then
+                occtl reload >/dev/null 2>&1 ||
+                    warn "ocserv did not reload the reissued server certificate; it loads it when it next checks the file"
+            fi
+        else
+            warn "the self-signed server certificate in $dir could not be reissued"
+        fi
+    fi
+    if [[ ${PANEL_ENABLED:-false} == true && -f $CONFIG_DIR/panel/tls/.generated ]]; then
+        (ensure_panel_certificate) || warn "the admin panel's certificate could not be reissued"
+    fi
+}
+
 # Makes sure the CA that signs VPN users' client certificates, and nothing
 # else, exists with a fresh revocation list whenever certificates sign users
 # in or the admin panel is on to issue them.
@@ -242,7 +269,9 @@ ensure_client_ca() {
     [[ $AUTH_MODE != password || $PANEL_ENABLED == true ]] || return 0
     mkdir -p "$dir/client-revoked"
     chmod 0700 "$dir" "$dir/client-revoked"
-    if [[ ! -f $dir/client-ca.pem || ! -f $dir/client-ca-key.pem ]]; then
+    if [[ -n ${CLIENT_CA_CERT:-} ]]; then
+        info "VPN users' client certificates come from the CA in $CLIENT_CA_CERT"
+    elif [[ ! -f $dir/client-ca.pem || ! -f $dir/client-ca-key.pem ]]; then
         generate_key "$dir/client-ca-key.pem"
         chmod 0600 "$dir/client-ca-key.pem"
         {
@@ -256,7 +285,7 @@ ensure_client_ca() {
         chmod 0644 "$dir/client-ca.pem"
         info "created the CA for VPN users' client certificates in $dir/client-ca.pem"
     fi
-    write_client_crl "$dir" || die "the revocation list of $dir/client-ca.pem could not be written"
+    write_client_crl "$dir" || die "the revocation list of $(client_ca_cert "$dir") could not be written"
 }
 
 ensure_certificates() {

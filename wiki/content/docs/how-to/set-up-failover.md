@@ -192,7 +192,11 @@ Without a witness, vpn2 never becomes the primary by itself: two servers that ca
 
 ## Promote a server by hand
 
-On the replica's **Failover** page, choose **Promote this server**. While the primary responds, it hands its role over once the replica has every change it made; when it does not, the witness grants the role, and in a cluster without a witness the replica takes it at once. A promotion an owner makes stays until an owner promotes another server.
+On the replica's **Failover** page, choose **Promote this server**. While the primary responds and runs the replica's version, it hands its role over once the replica has every change it made. Otherwise the witness grants the role, and in a cluster without a witness the replica takes it at once; changes made on a primary on another version after syncing paused stay on it. A promotion an owner makes stays until an owner promotes another server.
+
+## Upgrade the servers
+
+The servers sync only while they run the same version of ocpanel, the admin panel the image includes. When they differ, syncing waits, and both **Failover** pages name each server's image and ocpanel versions and say which server to upgrade. To upgrade without a gap in sign-ins, upgrade the replica, promote it at once, then upgrade the other server, and the witness after them. [Upgrade Without Downtime](../upgrade-without-downtime/) does the same with a new container beside the old one.
 
 ## Remove a member
 

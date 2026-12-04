@@ -1,14 +1,16 @@
 # shellcheck shell=bash
 # Firewall for the container's network namespace: source NAT for the tunnel
 # networks, a default-drop forward policy that admits client traffic and its
-# replies only, client isolation, input filtering on the tunnel devices and
-# on the admin panel's port, the admin panel's blocklist, which every port
-# drops, and TCP MSS clamping. A packet from a tunnel must come from an
-# address routed back through that tunnel. The site-to-site part, which
-# ocpanel fills, lets the admin panel's rules through between tunnels and
-# keeps the networks VPN users publish inside the VPN unless the panel lets
-# one out. nftables is preferred; legacy iptables serves kernels without
-# nf_tables. Requires common.sh and settings.sh.
+# replies only, input filtering on the tunnel devices and on the admin
+# panel's port, the admin panel's blocklist, which every port drops, and TCP
+# MSS clamping. A packet from a tunnel must come from an address routed back
+# through that tunnel, and never reaches the cloud metadata addresses. Then
+# the firewall policy decides it: ocpanel fills the firewall_policy chain
+# with the policy's rules in order, ending in a drop, and keeps the networks
+# VPN users publish inside the VPN unless the panel lets one out. With the
+# IDS on, it copies the tunnels' packets to Suricata's NFLOG group. nftables
+# is preferred; legacy iptables serves kernels without nf_tables. Requires
+# common.sh, settings.sh and ids.sh.
 #
 # Inputs: CONF_V4_NET and CONF_V6_NET from read_tunnel_networks, the groups'
 # own pools in GROUP_POOLS from read_group_pools, and PANEL_VPN_NETWORKS,
@@ -36,8 +38,9 @@ nft_fib_usable() {
 
 # Whether the firewall drops each packet from a tunnel whose source address
 # is not routed back through that tunnel. Without that check a VPN client
-# could send as another client or as a site, so the site-to-site rules,
-# which trust those addresses, open nothing. apply_firewall sets it.
+# could send as another client or as a site, so the firewall policy's rules
+# for some sources, which trust those addresses, open nothing. apply_firewall
+# sets it.
 SOURCE_CHECK=false
 
 # Sets FW_BACKEND to "nftables" or "iptables".
@@ -64,26 +67,25 @@ select_firewall_backend() {
     esac
 }
 
-# Sets RESTRICT_ENABLED from RESTRICT_TO_ROUTES. ocserv enforces route
-# restriction through its nftables helper, so it needs FW_BACKEND=nftables.
+# Sets RESTRICT_ENABLED from RESTRICT_TO_ROUTES, on in split-include mode
+# under auto. ocserv enforces it through its firewall script: its own on
+# nftables, the route-restriction script on legacy iptables.
 resolve_route_restriction() {
     case $RESTRICT_TO_ROUTES in
-        true)
-            [[ $FW_BACKEND == nftables ]] || die "RESTRICT_TO_ROUTES=true needs nftables, which this kernel does not offer"
-            RESTRICT_ENABLED=true
-            ;;
+        true) RESTRICT_ENABLED=true ;;
         false) RESTRICT_ENABLED=false ;;
         auto)
             RESTRICT_ENABLED=false
             if [[ $TUNNEL_MODE == split-include ]]; then
-                if [[ $FW_BACKEND == nftables ]]; then
-                    RESTRICT_ENABLED=true
-                else
-                    warn "clients are not limited to TUNNEL_ROUTES because nftables is unavailable"
-                fi
+                RESTRICT_ENABLED=true
             fi
             ;;
     esac
+    # ocserv runs the firewall script OCSERV_FW_SCRIPT names in place of
+    # its own, which is built for nftables.
+    if [[ $FW_BACKEND == iptables ]]; then
+        export OCSERV_FW_SCRIPT=/usr/local/libexec/ocserv-docker/route-restriction
+    fi
 }
 
 # The admin panel's port and the networks admitted to it, as ocpanel reports
@@ -223,6 +225,18 @@ nft_panel_rules() {
     printf '        tcp dport %s drop\n' "$PANEL_FW_PORT"
 }
 
+# Prints, when the IDS is on, the chains that copy tunnel packets to NFLOG
+# group IDS_LOG_GROUP for Suricata: each packet from a tunnel before any rule
+# can drop it, and each packet to a tunnel that did not come from one, so a
+# packet between two clients is copied once.
+nft_ids_chains() {
+    [[ $IDS_ENABLED == true ]] || return 0
+    printf '    chain ids_in {\n        type filter hook prerouting priority raw; policy accept;\n'
+    printf '        iifname "vpns*" log group %s\n    }\n' "$IDS_LOG_GROUP"
+    printf '    chain ids_out {\n        type filter hook postrouting priority filter; policy accept;\n'
+    printf '        oifname "vpns*" iifname != "vpns*" log group %s\n    }\n' "$IDS_LOG_GROUP"
+}
+
 # Prints the forward rule that drops a packet from a tunnel whose source
 # address is not routed back through that tunnel, when SOURCE_CHECK is on.
 nft_source_check() {
@@ -230,12 +244,13 @@ nft_source_check() {
     printf '        iifname "vpns*" fib saddr . iif oif missing drop\n'
 }
 
-# The site_rules chain and the site_closed sets start empty; ocpanel
-# site-sync fills them, and the group sets the rules name, as the admin
-# panel's rules, the published networks and the sessions change.
+# The firewall_policy chain and the site_closed sets start empty, so nothing
+# from a tunnel passes until ocpanel site-sync fills them, with the policy's
+# rules, sets and counters, as the policy, the published networks and the
+# sessions change. nft reads policy as a keyword, so the chain cannot take
+# that name. The crowdsec sets hold the bans the panel's CrowdSec bouncer
+# pulls, each with a timeout, and drop their sources on every port.
 nft_filter_ruleset() {
-    local between_clients=drop
-    [[ $CLIENT_TO_CLIENT == true ]] && between_clients=accept
     cat <<EOF
 table inet $FW_TABLE
 delete table inet $FW_TABLE
@@ -258,13 +273,23 @@ $(nft_set_elements "${BLOCKED_V6[@]}")
         type ipv6_addr
         flags interval
     }
-    chain site_rules {
+    set crowdsec4 {
+        type ipv4_addr
+        flags interval, timeout
+    }
+    set crowdsec6 {
+        type ipv6_addr
+        flags interval, timeout
+    }
+    chain firewall_policy {
     }
     chain input {
         type filter hook input priority filter; policy accept;
         iifname "lo" accept
         ip saddr @blocked4 drop
         ip6 saddr @blocked6 drop
+        ip saddr @crowdsec4 drop
+        ip6 saddr @crowdsec6 drop
 $(nft_panel_rules)
 $(nft_portal_rules)
 $(nft_metrics_rules)
@@ -278,12 +303,13 @@ $(nft_metrics_rules)
 $(nft_source_check)
         tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu
         ct state established,related accept
-        iifname "vpns*" oifname "vpns*" jump site_rules
-        iifname "vpns*" oifname "vpns*" $between_clients
-        iifname "vpns*" ip saddr @site_closed4 drop
-        iifname "vpns*" ip6 saddr @site_closed6 drop
-        iifname "vpns*" accept
+        iifname "vpns*" ip daddr 169.254.169.254 drop
+        iifname "vpns*" ip6 daddr fd00:ec2::254 drop
+        iifname "vpns*" oifname != "vpns*" ip saddr @site_closed4 drop
+        iifname "vpns*" oifname != "vpns*" ip6 saddr @site_closed6 drop
+        iifname "vpns*" jump firewall_policy
     }
+$(nft_ids_chains)
 }
 EOF
 }
@@ -335,6 +361,24 @@ ipt_source_check() {
     local cmd=$1
     ipt_chain "$cmd" raw PREROUTING VPN_SPOOF || return 1
     "$cmd" -w -t raw -A VPN_SPOOF -i vpns+ -m rpfilter --invert -j DROP
+}
+
+# Copies tunnel packets to NFLOG group IDS_LOG_GROUP for Suricata when the
+# IDS is on, as nft_ids_chains does: each packet from a tunnel, and each
+# packet to a tunnel that did not come from one. POSTROUTING cannot match
+# the input interface, so mangle PREROUTING marks each packet from a tunnel
+# with IDS_TUNNEL_MARK. Load it after ipt_source_check: each jump goes to
+# the top of its chain, and the copy must come before VPN_SPOOF drops.
+ipt_ids_rules() {
+    local cmd=$1
+    [[ $IDS_ENABLED == true ]] || return 0
+    ipt_chain "$cmd" raw PREROUTING VPN_IDS_IN || return 1
+    "$cmd" -w -t raw -A VPN_IDS_IN -i vpns+ -j NFLOG --nflog-group "$IDS_LOG_GROUP" || return 1
+    ipt_chain "$cmd" mangle PREROUTING VPN_IDS_MARK || return 1
+    "$cmd" -w -t mangle -A VPN_IDS_MARK -i vpns+ -j MARK --or-mark "$IDS_TUNNEL_MARK" || return 1
+    ipt_chain "$cmd" mangle POSTROUTING VPN_IDS_OUT || return 1
+    "$cmd" -w -t mangle -A VPN_IDS_OUT -o vpns+ -m mark ! --mark "$IDS_TUNNEL_MARK/$IDS_TUNNEL_MARK" \
+        -j NFLOG --nflog-group "$IDS_LOG_GROUP"
 }
 
 # Creates the chain, or empties it when it exists, and puts a jump to it at
@@ -405,11 +449,15 @@ ipt_block_rules() {
 # the arguments after the tunnel network are the family's networks admitted
 # to the panel. Returns non-zero at the first command that fails.
 ipt_family_rules() {
-    local cmd=$1 icmp=$2 net=$3 between_clients=DROP
+    local cmd=$1 icmp=$2 net=$3 metadata=169.254.169.254
     shift 3
-    [[ $CLIENT_TO_CLIENT == true ]] && between_clients=ACCEPT
+    [[ $icmp == ipv6-icmp ]] && metadata=fd00:ec2::254
 
+    # Each jump goes to the top of INPUT, so packets meet VPN_BLOCK first,
+    # then VPN_CROWDSEC, where ocpanel's CrowdSec bouncer puts the drops of
+    # its ipset sets, then VPN_INPUT.
     ipt_chain "$cmd" filter INPUT VPN_INPUT || return 1
+    ipt_chain "$cmd" filter INPUT VPN_CROWDSEC || return 1
     ipt_chain "$cmd" filter INPUT VPN_BLOCK || return 1
     ipt_block_rules "$cmd" || return 1
     ipt_panel_rules "$cmd" "$@" || return 1
@@ -419,18 +467,21 @@ ipt_family_rules() {
     "$cmd" -w -A VPN_INPUT -i vpns+ -p "$icmp" -j ACCEPT || return 1
     "$cmd" -w -A VPN_INPUT -i vpns+ -j DROP || return 1
 
-    # VPN_SITES has the admin panel's site-to-site rules between networks
-    # and VPN_SITES_CLOSED drops the published networks kept inside the VPN;
-    # ocpanel site-sync fills both.
+    # VPN_SITES_CLOSED drops the published networks kept inside the VPN, and
+    # VPN_POLICY holds the firewall policy's rules, ending in a drop; ocpanel
+    # site-sync fills both, and until it does nothing from a tunnel passes.
     ipt_chain "$cmd" filter FORWARD VPN_FORWARD || return 1
-    ipt_new_chain "$cmd" filter VPN_SITES || return 1
+    # VPN_ROUTES, which goes in ahead of VPN_FORWARD, holds the jumps to
+    # each restricted client's chain that the route-restriction script
+    # fills at connect.
+    ipt_chain "$cmd" filter FORWARD VPN_ROUTES || return 1
     ipt_new_chain "$cmd" filter VPN_SITES_CLOSED || return 1
+    ipt_new_chain "$cmd" filter VPN_POLICY || return 1
     "$cmd" -w -A VPN_FORWARD -m conntrack --ctstate INVALID -j DROP || return 1
     "$cmd" -w -A VPN_FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || return 1
-    "$cmd" -w -A VPN_FORWARD -i vpns+ -o vpns+ -j VPN_SITES || return 1
-    "$cmd" -w -A VPN_FORWARD -i vpns+ -o vpns+ -j "$between_clients" || return 1
-    "$cmd" -w -A VPN_FORWARD -i vpns+ -j VPN_SITES_CLOSED || return 1
-    "$cmd" -w -A VPN_FORWARD -i vpns+ -j ACCEPT || return 1
+    "$cmd" -w -A VPN_FORWARD -i vpns+ -d "$metadata" -j DROP || return 1
+    "$cmd" -w -A VPN_FORWARD -i vpns+ ! -o vpns+ -j VPN_SITES_CLOSED || return 1
+    "$cmd" -w -A VPN_FORWARD -i vpns+ -j VPN_POLICY || return 1
     "$cmd" -w -P FORWARD DROP || return 1
 
     ipt_chain "$cmd" mangle FORWARD VPN_MSS || return 1
@@ -460,6 +511,10 @@ apply_iptables() {
         die "could not load the IPv4 iptables rules"
     fi
     ipt_source_check iptables-legacy >/dev/null 2>&1 || SOURCE_CHECK=false
+    if ! output=$(ipt_ids_rules iptables-legacy 2>&1); then
+        printf '%s\n' "$output" >&2
+        die "could not load the IPv4 iptables rules that copy tunnel packets to Suricata"
+    fi
     [[ -d /proc/sys/net/ipv6 ]] || return 0
     if ! output=$(ipt_family_rules ip6tables-legacy ipv6-icmp "$CONF_V6_NET" "${PANEL_FW_V6[@]}" 2>&1); then
         printf '%s\n' "$output" >&2
@@ -467,19 +522,30 @@ apply_iptables() {
         return 0
     fi
     ipt_source_check ip6tables-legacy >/dev/null 2>&1 || SOURCE_CHECK=false
+    if ! output=$(ipt_ids_rules ip6tables-legacy 2>&1); then
+        printf '%s\n' "$output" >&2
+        warn "could not load the IPv6 iptables rules that copy tunnel packets to Suricata, so it sees no IPv6 traffic"
+    fi
 }
 
-# Loads the firewall's site-to-site part: the admin panel's rules, and the
-# networks VPN users publish, kept inside the VPN unless the panel lets one
-# out. ocpanel reads the firewall and the source check from the two
-# variables here, and from ocserv's session script and the panel's helper,
-# which inherit them, for as long as the container runs.
+# Loads the firewall's site-to-site and policy part: the firewall policy,
+# started from the admin panel's site-to-site rules when it has none yet,
+# and the networks VPN users publish, kept inside the VPN unless the panel
+# lets one out. ocpanel reads the firewall, the source check and client
+# isolation from the variables here, and from ocserv's session script and
+# the panel's helper, which inherit them, for as long as the container
+# runs. CLIENT_TO_CLIENT keeps the policy's isolation rule while the
+# environment sets it; a value the panel stored seeds the rule otherwise.
 load_site_rules() {
     local output
     export PANEL_FIREWALL=$FW_BACKEND PANEL_SOURCE_CHECK=$SOURCE_CHECK PASSWD_FILE
+    export PANEL_CLIENT_TO_CLIENT=$CLIENT_TO_CLIENT PANEL_CLIENT_TO_CLIENT_SET=${CLIENT_TO_CLIENT_SET:-false}
+    if [[ $PANEL_CLIENT_TO_CLIENT_SET == false && -n ${STORED_CLIENT_TO_CLIENT:-} ]]; then
+        PANEL_CLIENT_TO_CLIENT=$STORED_CLIENT_TO_CLIENT
+    fi
     if ! output=$(ocpanel site-sync 2>&1); then
         printf '%s\n' "$output" >&2
-        die "could not load the firewall's site-to-site rules"
+        die "could not load the firewall policy"
     fi
 }
 

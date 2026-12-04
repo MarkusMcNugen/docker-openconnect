@@ -1,0 +1,64 @@
+# The security assessment before a release, started by hand: builds the
+# image from the chosen ref, runs tools/security/assess.sh against it with
+# the ocpanel source the Dockerfile pins, and keeps every report. A run longer
+# than a job may take runs the same script on a test host instead.
+name: Security assessment
+
+on:
+  workflow_dispatch:
+    inputs:
+      variants:
+        description: The images to assess
+        type: choice
+        options: [both, default, oidc]
+        default: both
+
+permissions:
+  contents: read
+
+jobs:
+  assess:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(inputs.variants == 'both' && '["default","oidc"]' || format('["{0}"]', inputs.variants)) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          pull: true
+          build-args: |
+            OIDC=${{ matrix.variant == 'oidc' }}
+          load: true
+          tags: openconnect:assess
+          cache-from: type=gha,scope=amd64-${{ matrix.variant }}
+      # The release archive the image's build fetched, checked against the
+      # same SHA-256.
+      - name: Fetch the ocpanel source
+        run: |
+          version=$(sed -n 's/^ARG OCPANEL_VERSION=//p' Dockerfile)
+          sum=$(sed -n 's/^ARG OCPANEL_SHA256=//p' Dockerfile)
+          url="https://github.com/Variably-Constant/ocpanel/releases/download/v$version/ocpanel-$version.tar.gz"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/ocpanel.tar.gz" "$url" \
+            || curl -4 -fsSL --retry 5 -o "$RUNNER_TEMP/ocpanel.tar.gz" "$url"
+          echo "$sum  $RUNNER_TEMP/ocpanel.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/ocpanel"
+          tar -xzf "$RUNNER_TEMP/ocpanel.tar.gz" -C "$RUNNER_TEMP/ocpanel" --strip-components=1
+      - name: Assess
+        env:
+          CONTAINER_ENGINE: docker
+          SECURITY_REPORTS: ${{ runner.temp }}/security-assessment
+        run: bash tools/security/assess.sh openconnect:assess "$RUNNER_TEMP/ocpanel"
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-assessment-${{ matrix.variant }}
+          path: ${{ runner.temp }}/security-assessment
+          if-no-files-found: warn

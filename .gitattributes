@@ -1,6 +1,3 @@
 * text=auto eol=lf
 *.asc text eol=lf
 *.png binary
-# A vendored crate is kept byte for byte as crates.io publishes it; some of
-# its test vectors hold CRLF line endings on purpose.
-panel/vendor/** -text

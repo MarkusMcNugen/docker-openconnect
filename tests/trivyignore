@@ -1,0 +1,4 @@
+# The vulnerabilities and secrets tests/run.sh security accepts in the image:
+# one ID per line, a CVE or a secret rule, each under a comment giving the
+# reason it does not apply or cannot be fixed yet and the date it was added.
+# Any other finding of trivy fails the build until it is fixed or added here.

@@ -90,3 +90,17 @@ docker exec openconnect sh -c 'mv /config/certs/alex-cert.pem /config/certs/clie
 ```
 
 The revocation list is valid for a year, and the container writes it again at every start and once a day.
+
+## Use your own CA
+
+To issue VPN users' certificates from a CA of your own, mount its certificate and key into the container and name them:
+
+```yaml
+    volumes:
+      - ./vpn-ca:/vpn-ca:ro
+    environment:
+      CLIENT_CA_CERT: /vpn-ca/client-ca.pem
+      CLIENT_CA_KEY: /vpn-ca/client-ca-key.pem
+```
+
+ocserv then trusts that CA for certificate sign-in, and the panel issues certificates and signs the revocation list with its key; the revocation list and the revoked certificates stay in `/config/certs`, and the container makes no CA of its own. To issue a certificate from the command line, load your CA's files, here `/vpn-ca/client-ca.pem` and `/vpn-ca/client-ca-key.pem`, in place of the ones in `/config/certs`; revoking one works as above. ocserv signs in every certificate that CA signs with a user ID in it, so use one that signs nothing else.

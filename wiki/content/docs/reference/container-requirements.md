@@ -28,11 +28,11 @@ The image works with Docker's default capabilities plus `NET_ADMIN`. The compose
 
 | Capability | Needed by |
 |---|---|
-| `NET_ADMIN` | Creating tun devices and their addresses and routes; loading the firewall. |
+| `NET_ADMIN` | Creating tun devices and their addresses and routes; loading the firewall; Suricata reading the packets the firewall copies to it. |
 | `NET_RAW` | Legacy iptables, on hosts without nftables. |
 | `NET_BIND_SERVICE` | Listening on a port below 1024. |
-| `SETUID`, `SETGID` | Starting ocserv's worker processes as the unprivileged `ocserv` user. |
-| `KILL` | ocserv signaling its workers, which run as another user. |
+| `SETUID`, `SETGID` | Starting ocserv's worker processes as the unprivileged `ocserv` user, and Suricata as `suricata`. |
+| `KILL` | ocserv signaling its workers, and the panel signaling Suricata to load new rules, since each runs as another user. |
 | `CHOWN`, `FOWNER`, `DAC_OVERRIDE` | Giving `/config` to `PUID`/`PGID`, limiting key files to their owner, and reading files the host user owns. |
 
 ## Kernel settings
@@ -59,6 +59,8 @@ The image works with Docker's default capabilities plus `NET_ADMIN`. The compose
 | Feature | Use |
 |---|---|
 | nf_tables, with NAT and masquerade | The firewall, and ocserv's route restriction. |
-| legacy iptables (`ip_tables`, `iptable_nat`, `xt_TCPMSS`) | Used when nf_tables is missing, without route restriction. |
+| legacy iptables (`ip_tables`, `iptable_nat`, `xt_TCPMSS`; for route restriction also `ipt_REJECT` and `ip6t_REJECT`) | Used when nf_tables is missing. |
+| NFLOG (`nfnetlink_log`; with legacy iptables also `xt_NFLOG`, `xt_mark` and `iptable_raw`) | Suricata, with `IDS_ENABLED`. |
+| ipset (`ip_set`, `ip_set_hash_net`, `xt_set`), with legacy iptables only | The sets of the CrowdSec bouncer, the country rules and the firewall policy rules that name addresses; the country rules also need `xt_multiport`. |
 | tun | The tunnels. |
 | seccomp | ocserv's worker sandbox (`isolate-workers`). |

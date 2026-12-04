@@ -1,14 +1,17 @@
 #!/bin/bash
-# Writes the revocation list of the VPN users' client CA again, for the admin
-# panel's helper after a revocation and once a day.
+# Writes the revocation list of the VPN users' client CA again; the
+# certificates how-to runs it after a revocation from the command line.
 #
-# client-crl DIR: DIR contains client-ca.pem, client-ca-key.pem and the revoked
-# certificates in client-revoked; the list goes to DIR/client-crl.pem.
+# client-crl DIR: DIR holds the revoked certificates in client-revoked, and
+# client-ca.pem and client-ca-key.pem unless CLIENT_CA_CERT and CLIENT_CA_KEY
+# name the CA; the list goes to DIR/client-crl.pem.
 set -Eeuo pipefail
 
 readonly LIB_DIR=/usr/local/lib/ocserv-docker
 # shellcheck source=SCRIPTDIR/../../lib/ocserv-docker/common.sh
 source "$LIB_DIR/common.sh"
+# shellcheck source=SCRIPTDIR/../../lib/ocserv-docker/settings.sh
+source "$LIB_DIR/settings.sh"
 # shellcheck source=SCRIPTDIR/../../lib/ocserv-docker/certs.sh
 source "$LIB_DIR/certs.sh"
 

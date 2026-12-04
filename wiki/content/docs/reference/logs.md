@@ -44,7 +44,6 @@ sec-mod: sec-mod initialized (socket: /run/ocserv/ocserv.sock.b99a024d.0)
 | `downloaded MaxMind GeoLite2 Country` | A MaxMind key is set and the copy was missing or three days old; see [Block Or Allow Countries](../../how-to/block-countries/). |
 | `[warn] MaxMind GeoLite2 was not downloaded, ...` | The download failed for the reason given, so countries come from the copy in place or from DB-IP Lite. |
 | `[warn] ... is over 30 days old and no MaxMind key keeps it current ...` | A GeoLite2 copy with no key to keep it current; remove it, or set a key. |
-| `[warn] the country rules need nftables, ...` | A country rule is on, and the firewall is legacy iptables, which cannot apply it. |
 | `server key pin for clients: ...` | The value OpenConnect clients pass to `--servercert`. |
 
 With `PANEL_ENABLED=true`, the admin panel adds its own lines:
@@ -60,6 +59,16 @@ With `PANEL_ENABLED=true`, the admin panel adds its own lines:
 | `ocpanel helper: location databases: downloaded <copy>` | The location checks fetched newer city or network data, as `DB-IP dbip-city-lite-2026-11` or `MaxMind GeoLite2-ASN`; see [Check Where Sign-ins Come From](../../how-to/check-where-sign-ins-come-from/). |
 | `ocpanel helper: the location database download failed: ...` | The location checks keep the copies they read, or wait for their first data, and look again on their schedule. The Bans page shows the same reason. |
 | `ocpanel helper: ...` or `ocpanel web: ...` | Something the panel could not do, such as a connection that failed, a block whose time ran out that could not be lifted, or a GeoLite2 download that failed. |
+
+With `FAILOVER_ENABLED=true`, the start adds failover's lines; see [Set Up Failover](../../how-to/set-up-failover/):
+
+| Line | Meaning |
+|---|---|
+| `failover: <name> joined the cluster of <address>` | The first start joined the cluster with the join token. |
+| `failover: took <n> shared files from <name>, the primary` | A replica took its primary's shared files before ocserv started. |
+| `ocpanel failover-start: the join failed: ...` | The primary refused the join for the reason given, and the container stops. |
+| `ocpanel failover-start: the pull before start failed, ...` | The server starts with the shared files it has, for the reason given. |
+| `... syncing waits because <name> runs ...` or `..., so this server cannot join: ...` | The two servers run different versions of ocpanel; the line names each server's image and ocpanel versions and says which to upgrade; see [Upgrade Without Downtime](../../how-to/upgrade-without-downtime/). |
 
 Lines that start with `[warn]` say what is off or missing; [Troubleshoot](../../how-to/troubleshoot/) lists each. A line with `[error]` is followed by the container stopping.
 

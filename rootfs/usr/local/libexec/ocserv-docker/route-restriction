@@ -1,0 +1,146 @@
+#!/bin/bash
+# ocserv's firewall script on the legacy iptables firewall, which
+# OCSERV_FW_SCRIPT names in place of ocserv's own, built for nftables. It
+# follows ocserv-fw-nftables' contract: at connect it narrows what the
+# client on DEVICE may reach, by the OCSERV_* variables ocserv sets
+# (OCSERV_RESTRICT_TO_ROUTES, OCSERV_ROUTES4/6, OCSERV_NO_ROUTES4/6,
+# OCSERV_DNS4/6, OCSERV_DENY_PORTS, OCSERV_ALLOW_PORTS); at disconnect it
+# takes the client's rules out; --removeall takes out every client's. Its
+# rules only narrow: what they let through RETURNs to FORWARD, where the
+# firewall policy still decides, and the rest is rejected. FORWARD jumps to
+# VPN_ROUTES before the policy, and VPN_ROUTES to each client's chain.
+# OCSERV_NEXT_SCRIPT, ocserv's connect or disconnect script, runs after it.
+set -u
+
+readonly ROUTES=VPN_ROUTES
+readonly CLIENT=VPN_RR_${DEVICE:-}
+readonly ALLOWED=VPN_RT_${DEVICE:-}
+
+# Runs the script ocserv chained after this one.
+execute_next_script() {
+    local next=${OCSERV_NEXT_SCRIPT:-}
+    [[ -n $next ]] || return 0
+    unset OCSERV_NEXT_SCRIPT
+    /bin/sh "$next"
+}
+
+# Takes the chains `chains` (a pattern for awk) out of both families:
+# VPN_ROUTES' jumps to them first, then the chains themselves.
+remove_chains() {
+    local pattern=$1 program chain
+    for program in iptables-legacy ip6tables-legacy; do
+        "$program" -w -S "$ROUTES" 2>/dev/null | awk -v p="$pattern" '$1 == "-A" && $NF ~ p' |
+            while read -r -a rule; do
+                rule[0]=-D
+                "$program" -w "${rule[@]}"
+            done
+        for chain in $("$program" -w -S 2>/dev/null | awk -v p="$pattern" '$1 == "-N" && $2 ~ p { print $2 }'); do
+            "$program" -w -F "$chain"
+            "$program" -w -X "$chain"
+        done
+    done
+}
+
+if [[ ${1:-} == --removeall ]]; then
+    remove_chains '^VPN_R[RT]_'
+    exit 0
+fi
+
+case ${REASON:-} in
+    disconnect)
+        remove_chains "^($CLIENT|$ALLOWED)\$"
+        execute_next_script
+        exit 0
+        ;;
+    connect) ;;
+    *)
+        printf 'route-restriction: unknown reason %s\n' "${REASON:-}" >&2
+        exit 1
+        ;;
+esac
+
+set -e
+remove_chains "^($CLIENT|$ALLOWED)\$"
+
+# Appends to `chain` of `program`'s family the rules that narrow the
+# client to its routes when restriction is on: rejected for its no-routes,
+# returned for its routes and, with routes given, rejected for the rest.
+route_rules() {
+    local program=$1 chain=$2 routes no_routes
+    if [[ $program == iptables-legacy ]]; then
+        routes=${OCSERV_ROUTES4:-} no_routes=${OCSERV_NO_ROUTES4:-}
+    else
+        routes=${OCSERV_ROUTES6:-} no_routes=${OCSERV_NO_ROUTES6:-}
+    fi
+    if [[ ${OCSERV_RESTRICT_TO_ROUTES:-} != 1 ]]; then
+        "$program" -w -A "$chain" -j RETURN
+        return
+    fi
+    local route
+    for route in $no_routes; do
+        "$program" -w -A "$chain" -d "$route" -j REJECT
+    done
+    if [[ -z ${OCSERV_ROUTES:-} ]]; then
+        "$program" -w -A "$chain" -j RETURN
+        return
+    fi
+    for route in $routes; do
+        "$program" -w -A "$chain" -d "$route" -j RETURN
+    done
+    "$program" -w -A "$chain" -j REJECT
+}
+
+# The iptables match of one port entry of ocserv's port lists, for
+# `program`'s family; nothing when the entry is of the other family.
+port_match() {
+    local program=$1 proto=$2 port=$3
+    case $proto in
+        icmp) [[ $program == iptables-legacy ]] && printf '%s\n' "-p icmp" ;;
+        icmpv6) [[ $program == ip6tables-legacy ]] && printf '%s\n' "-p ipv6-icmp" ;;
+        esp) printf '%s\n' "-p esp" ;;
+        *) printf '%s\n' "-p $proto --dport $port" ;;
+    esac
+    return 0
+}
+
+for program in iptables-legacy ip6tables-legacy; do
+    if [[ $program == ip6tables-legacy ]] && ! ip6tables-legacy -w -S "$ROUTES" >/dev/null 2>&1; then
+        continue
+    fi
+    "$program" -w -N "$CLIENT"
+    dns=${OCSERV_DNS4:-}
+    [[ $program == ip6tables-legacy ]] && dns=${OCSERV_DNS6:-}
+    for server in $dns; do
+        "$program" -w -A "$CLIENT" -d "$server" -p udp --dport 53 -m conntrack --ctstate NEW -j RETURN
+        "$program" -w -A "$CLIENT" -d "$server" -p tcp --dport 53 -m conntrack --ctstate NEW,ESTABLISHED -j RETURN
+    done
+    if [[ -n ${OCSERV_DENY_PORTS:-} ]]; then
+        # shellcheck disable=SC2086
+        set -- $OCSERV_DENY_PORTS
+        while (($# > 1)); do
+            match=$(port_match "$program" "$1" "$2")
+            # shellcheck disable=SC2086
+            [[ -z $match ]] || "$program" -w -A "$CLIENT" $match -j REJECT
+            shift 2
+        done
+        route_rules "$program" "$CLIENT"
+    elif [[ -n ${OCSERV_ALLOW_PORTS:-} ]]; then
+        "$program" -w -N "$ALLOWED"
+        route_rules "$program" "$ALLOWED"
+        # shellcheck disable=SC2086
+        set -- $OCSERV_ALLOW_PORTS
+        while (($# > 1)); do
+            match=$(port_match "$program" "$1" "$2")
+            # shellcheck disable=SC2086
+            [[ -z $match ]] || "$program" -w -A "$CLIENT" $match -j "$ALLOWED"
+            shift 2
+        done
+        "$program" -w -A "$CLIENT" -j REJECT
+    else
+        route_rules "$program" "$CLIENT"
+    fi
+    "$program" -w -A "$ROUTES" -i "$DEVICE" -j "$CLIENT"
+done
+
+execute_next_script
+exit 0

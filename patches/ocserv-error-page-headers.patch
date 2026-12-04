@@ -1,0 +1,227 @@
+--- a/src/worker-auth.c
++++ b/src/worker-auth.c
+@@ -483,7 +483,11 @@
+ 			ret = cstp_printf(ws, "Content-Length: %d\r\n",
+ 					  (int)str.length);
+ 		if (ret >= 0)
+-			ret = cstp_puts(ws, "X-Transcend-Version: 1\r\n\r\n");
++			ret = cstp_puts(ws, "X-Transcend-Version: 1\r\n");
++		if (ret >= 0)
++			ret = add_owasp_headers(ws);
++		if (ret >= 0)
++			ret = cstp_puts(ws, "\r\n");
+ 		if (ret >= 0)
+ 			ret = cstp_send(ws, (char *)str.data, str.length);
+ 		if (ret >= 0)
+@@ -1268,7 +1272,9 @@
+ 	/* we must be in S_AUTH_COOKIE state */
+ 	if (ws->auth_state != S_AUTH_COOKIE || ws->cookie_set == 0) {
+ 		oclog(ws, LOG_WARNING, "no cookie found");
+-		cstp_puts(ws, "HTTP/1.1 503 Service Unavailable\r\n\r\n");
++		cstp_puts(ws, "HTTP/1.1 503 Service Unavailable\r\n");
++		add_owasp_headers(ws);
++		cstp_puts(ws, "\r\n");
+ 		cstp_fatal_close(ws, GNUTLS_A_ACCESS_DENIED);
+ 		exit_worker(ws);
+ 	}
+@@ -1281,14 +1287,20 @@
+ 		if (WSRCONFIG(ws)->camouflage &&
+ 		    ws->camouflage_check_passed == 0) {
+ 			cstp_puts(ws,
+-				  "HTTP/1.1 405 Method Not Allowed\r\n\r\n");
++				  "HTTP/1.1 405 Method Not Allowed\r\n");
++			add_owasp_headers(ws);
++			cstp_puts(ws, "\r\n");
+ 		} else if (ret == ERR_AUTH_FAIL) {
+ 			cstp_puts(
+ 				ws,
+-				"HTTP/1.1 401 Cookie is not acceptable\r\n\r\n");
++				"HTTP/1.1 401 Cookie is not acceptable\r\n");
++			add_owasp_headers(ws);
++			cstp_puts(ws, "\r\n");
+ 		} else {
+ 			cstp_puts(ws,
+-				  "HTTP/1.1 503 Service Unavailable\r\n\r\n");
++				  "HTTP/1.1 503 Service Unavailable\r\n");
++			add_owasp_headers(ws);
++			cstp_puts(ws, "\r\n");
+ 		}
+ 		cstp_fatal_close(ws, GNUTLS_A_ACCESS_DENIED);
+ 		exit_worker(ws);
+@@ -1734,6 +1746,12 @@
+ 		goto cleanup;
+ 	}
+ 
++	ret = add_owasp_headers(ws);
++	if (ret < 0) {
++		ret = -1;
++		goto cleanup;
++	}
++
+ 	ret = cstp_puts(ws, "\r\n");
+ 	if (ret < 0) {
+ 		ret = -1;
+@@ -1777,6 +1795,12 @@
+ 		goto cleanup;
+ 	}
+ 
++	ret = add_owasp_headers(ws);
++	if (ret < 0) {
++		ret = -1;
++		goto cleanup;
++	}
++
+ 	ret = cstp_puts(ws, "\r\n");
+ 	if (ret < 0) {
+ 		ret = -1;
+@@ -1879,8 +1903,10 @@
+ 		close(sd);
+ 	talloc_free(msg);
+ 	oclog(ws, LOG_HTTP_DEBUG, "HTTP sending: 401 Unauthorized");
+-	cstp_printf(ws, "HTTP/1.%u 401 %s\r\nContent-Length: 0\r\n\r\n",
++	cstp_printf(ws, "HTTP/1.%u 401 %s\r\nContent-Length: 0\r\n",
+ 		    http_ver, reason);
++	add_owasp_headers(ws);
++	cstp_puts(ws, "\r\n");
+ 	cstp_fatal_close(ws, GNUTLS_A_ACCESS_DENIED);
+ 	exit_worker(ws);
+ 	return -1;
+@@ -2269,9 +2295,13 @@
+ 	if (sd != -1)
+ 		close(sd);
+ 	oclog(ws, LOG_HTTP_DEBUG, "HTTP sending: 401 Unauthorized");
+-	ret = cstp_printf(ws, "HTTP/1.%u 401 %s\r\nContent-Length: 0\r\n\r\n",
++	ret = cstp_printf(ws, "HTTP/1.%u 401 %s\r\nContent-Length: 0\r\n",
+ 			  http_ver, reason);
+ 	if (ret >= 0)
++		ret = add_owasp_headers(ws);
++	if (ret >= 0)
++		ret = cstp_puts(ws, "\r\n");
++	if (ret >= 0)
+ 		cstp_fatal_close(ws, GNUTLS_A_ACCESS_DENIED);
+ 	talloc_free(msg);
+ 	exit_worker(ws);
+--- a/src/worker-http-handlers.c
++++ b/src/worker-http-handlers.c
+@@ -44,8 +44,10 @@
+ int response_404(worker_st *ws, unsigned int http_ver)
+ {
+ 	if (cstp_printf(ws, "HTTP/1.%u 404 Not found\r\n", http_ver) < 0 ||
++	    cstp_puts(ws, "Content-Type: text/html; charset=utf-8\r\n") < 0 ||
+ 	    cstp_printf(ws, "Content-Length: %u\r\n",
+ 			(unsigned int)(sizeof(HTML_404) - 1)) < 0 ||
++	    add_owasp_headers(ws) < 0 ||
+ 	    cstp_puts(ws, "Connection: close\r\n\r\n") < 0 ||
+ 	    cstp_puts(ws, HTML_404) < 0)
+ 		return -1;
+@@ -57,8 +59,10 @@
+ 	if (cstp_printf(ws, "HTTP/1.%u 401 Unauthorized\r\n", http_ver) < 0 ||
+ 	    cstp_printf(ws, "WWW-Authenticate: Basic realm=\"%s\"\r\n", realm) <
+ 		    0 ||
++	    cstp_puts(ws, "Content-Type: text/html; charset=utf-8\r\n") < 0 ||
+ 	    cstp_printf(ws, "Content-Length: %u\r\n",
+ 			(unsigned int)(sizeof(HTML_401) - 1)) < 0 ||
++	    add_owasp_headers(ws) < 0 ||
+ 	    cstp_puts(ws, "Connection: close\r\n\r\n") < 0 ||
+ 	    cstp_puts(ws, HTML_401) < 0)
+ 		return -1;
+--- a/src/worker-kkdcp.c
++++ b/src/worker-kkdcp.c
+@@ -315,7 +315,9 @@
+ 	ret = 0;
+ 	goto cleanup;
+ fail:
+-	(void)cstp_printf(ws, "HTTP/1.%u 502 %s\r\n\r\n", http_ver, reason);
++	(void)cstp_printf(ws, "HTTP/1.%u 502 %s\r\n", http_ver, reason);
++	(void)add_owasp_headers(ws);
++	(void)cstp_puts(ws, "\r\n");
+ 	ret = -1;
+ 
+ cleanup:
+--- a/src/worker-oidc.c
++++ b/src/worker-oidc.c
+@@ -177,6 +177,8 @@
+ 		ret = cstp_printf(ws, "Content-Length: %d\r\n",
+ 				  (int)(sizeof(page) - 1));
+ 	if (ret >= 0)
++		ret = add_owasp_headers(ws);
++	if (ret >= 0)
+ 		ret = cstp_puts(ws, "\r\n");
+ 	if (ret >= 0)
+ 		ret = cstp_send(ws, page, sizeof(page) - 1);
+@@ -319,7 +321,11 @@
+ 	if (ret >= 0)
+ 		ret = cstp_printf(ws, "Location: %s\r\n", location);
+ 	if (ret >= 0)
+-		ret = cstp_puts(ws, "Content-Length: 0\r\n\r\n");
++		ret = cstp_puts(ws, "Content-Length: 0\r\n");
++	if (ret >= 0)
++		ret = add_owasp_headers(ws);
++	if (ret >= 0)
++		ret = cstp_puts(ws, "\r\n");
+ 	if (ret >= 0)
+ 		ret = cstp_uncork(ws);
+ 
+--- a/src/worker-svc.c
++++ b/src/worker-svc.c
+@@ -251,9 +251,12 @@
+ 		oclog(ws, LOG_HTTP_DEBUG, "HTTP sending: 401 Unauthorized");
+ 		ret = cstp_printf(ws,
+ 				  "HTTP/1.%d 401 Authentication failed\r\n"
+-				  "Content-Length: 0\r\n"
+-				  "\r\n",
++				  "Content-Length: 0\r\n",
+ 				  http_ver);
++		if (ret >= 0)
++			ret = add_owasp_headers(ws);
++		if (ret >= 0)
++			ret = cstp_puts(ws, "\r\n");
+ 
+ 		if (ret >= 0)
+ 			cstp_fatal_close(ws, GNUTLS_A_ACCESS_DENIED);
+@@ -291,6 +294,10 @@
+ 	if (ret < 0)
+ 		return -1;
+ 
++	ret = add_owasp_headers(ws);
++	if (ret < 0)
++		return -1;
++
+ 	/* end of headers */
+ 	ret = cstp_puts(ws, "\r\n");
+ 	if (ret < 0)
+--- a/src/worker-vpn.c
++++ b/src/worker-vpn.c
+@@ -2162,7 +2162,9 @@
+ 		oclog(ws, LOG_ERR, "error in the random generator: %s",
+ 		      gnutls_strerror(ret));
+ 		cstp_puts(ws, "HTTP/1.1 503 Service Unavailable\r\n");
+-		cstp_puts(ws, "X-Reason: Server error\r\n\r\n");
++		cstp_puts(ws, "X-Reason: Server error\r\n");
++		add_owasp_headers(ws);
++		cstp_puts(ws, "\r\n");
+ 		return -1;
+ 	}
+ 
+@@ -2185,7 +2187,9 @@
+ 		oclog(ws, LOG_ERR,
+ 		      "no networks are configured; rejecting client");
+ 		cstp_puts(ws, "HTTP/1.1 503 Service Unavailable\r\n");
+-		cstp_puts(ws, "X-Reason: Server configuration error\r\n\r\n");
++		cstp_puts(ws, "X-Reason: Server configuration error\r\n");
++		add_owasp_headers(ws);
++		cstp_puts(ws, "\r\n");
+ 		return -1;
+ 	}
+ 
+@@ -2194,7 +2198,9 @@
+ 		oclog(ws, LOG_ERR,
+ 		      "no networks are configured; rejecting client");
+ 		cstp_puts(ws, "HTTP/1.1 503 Service Unavailable\r\n");
+-		cstp_puts(ws, "X-Reason: Server configuration error\r\n\r\n");
++		cstp_puts(ws, "X-Reason: Server configuration error\r\n");
++		add_owasp_headers(ws);
++		cstp_puts(ws, "\r\n");
+ 		return -1;
+ 	}
+ 

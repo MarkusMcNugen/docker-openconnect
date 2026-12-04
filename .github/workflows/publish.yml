@@ -86,13 +86,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # The previous commit's Cargo.lock is the base for the crate age check.
-          fetch-depth: 2
       - name: shellcheck
         run: |
           shellcheck --version
-          shellcheck -x -s bash rootfs/usr/local/bin/docker-entrypoint.sh tests/run.sh
+          shellcheck -x -s bash rootfs/usr/local/bin/docker-entrypoint.sh tests/run.sh \
+            rootfs/usr/local/libexec/ocserv-docker/route-restriction \
+            rootfs/usr/local/libexec/ocserv-docker/client-crl \
+            rootfs/usr/local/libexec/ocserv-docker/render-config
           shellcheck -s sh rootfs/usr/local/libexec/ocserv-docker/session-hook scripts/latest-ocserv-version.sh
       - uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
         with:
@@ -103,25 +103,6 @@ jobs:
             rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
       - name: Unit tests
         run: bash tests/run.sh unit
-      - name: Panel checks
-        run: |
-          docker run --rm -v "$PWD:/src:ro" -w /src/panel -e CARGO_TARGET_DIR=/tmp/target \
-            rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 \
-            sh -euc '
-              apk add --no-cache cargo-deny
-              rustup component add clippy rustfmt
-              cargo fmt --check
-              cargo clippy -p ocpanel --no-deps --locked --all-targets -- -D warnings
-              cargo test -p ocpanel --locked
-              cargo deny --locked check'
-      - name: Locked crates are at least 14 days old
-        run: |
-          if git cat-file -e HEAD^:panel/Cargo.lock 2>/dev/null; then
-            git show HEAD^:panel/Cargo.lock >"$RUNNER_TEMP/base-Cargo.lock"
-            python3 scripts/check-crate-age.py panel/Cargo.lock "$RUNNER_TEMP/base-Cargo.lock"
-          else
-            python3 scripts/check-crate-age.py panel/Cargo.lock
-          fi
 
   test:
     needs: [plan, lint]
@@ -226,6 +207,21 @@ jobs:
           IMAGE_OIDC: ${{ matrix.oidc }}
           TEST_SECTIONS: ${{ matrix.sections }}
         run: bash tests/run.sh smoke "$IMAGE"
+      # trivy over the image, and ZAP's baseline scan and testssl.sh over every
+      # port a server with the panel, the portal and the metrics port exposes.
+      - name: Security scans
+        if: matrix.arch == 'amd64'
+        env:
+          CONTAINER_ENGINE: docker
+          SECURITY_REPORTS: ${{ runner.temp }}/security-reports
+        run: bash tests/run.sh security "$IMAGE"
+      - name: Keep the security reports
+        if: always() && matrix.arch == 'amd64'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-${{ matrix.variant }}
+          path: ${{ runner.temp }}/security-reports
+          if-no-files-found: warn
       - name: Emulated checks
         if: matrix.tests == 'emulated'
         env:

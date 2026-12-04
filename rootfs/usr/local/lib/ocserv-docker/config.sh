@@ -212,7 +212,7 @@ conf_auth() {
         conf_add enable-auth "\"oidc[config=$(oidc_config),mode=browser]\""
     fi
     [[ $AUTH_MODE != password ]] || return 0
-    conf_set ca-cert "$certs/client-ca.pem"
+    conf_set ca-cert "$(client_ca_cert "$certs")"
     conf_set crl "$certs/client-crl.pem"
     conf_set cert-user-oid 0.9.2342.19200300.100.1.1
     if [[ $AUTH_MODE != both ]]; then
@@ -435,9 +435,14 @@ conf_build() {
         conf_add included-http-headers "Strict-Transport-Security: max-age=31536000 ; includeSubDomains"
         conf_add included-http-headers "X-Frame-Options: deny"
         conf_add included-http-headers "X-Content-Type-Options: nosniff"
-        conf_add included-http-headers "Content-Security-Policy: default-src 'none'"
+        conf_add included-http-headers "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'"
         conf_add included-http-headers "Referrer-Policy: no-referrer"
         conf_add included-http-headers "Cache-Control: no-store"
+        conf_add included-http-headers "Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=()"
+        conf_add included-http-headers "Cross-Origin-Opener-Policy: same-origin"
+        conf_add included-http-headers "Cross-Origin-Resource-Policy: same-origin"
+        conf_add included-http-headers "Cross-Origin-Embedder-Policy: require-corp"
+        conf_add included-http-headers "X-Permitted-Cross-Domain-Policies: none"
     fi
 
     if [[ -d $CONFIG_DIR/config-per-user ]]; then

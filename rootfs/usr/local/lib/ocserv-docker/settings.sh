@@ -3,7 +3,7 @@
 # load_settings normalizes each variable in place and is the only place
 # defaults are applied. Requires common.sh.
 
-readonly DEFAULT_TLS_PRIORITIES='NORMAL:%SERVER_PRECEDENCE:%COMPAT:-VERS-ALL:+VERS-TLS1.3:+VERS-TLS1.2:-RSA:-DHE-RSA:-AES-128-CBC:-AES-256-CBC:-CAMELLIA-128-CBC:-CAMELLIA-256-CBC:-3DES-CBC:-ARCFOUR-128:-SHA1'
+readonly DEFAULT_TLS_PRIORITIES='NORMAL:%SERVER_PRECEDENCE:%COMPAT:-VERS-ALL:+VERS-TLS1.3:+VERS-TLS1.2:-RSA:-DHE-RSA:-AES-128-CBC:-AES-256-CBC:-CAMELLIA-128-CBC:-CAMELLIA-256-CBC:-3DES-CBC:-ARCFOUR-128:-SHA1:-SIGN-RSA-SHA1:-SIGN-ECDSA-SHA1:-SIGN-DSA-SHA1'
 
 # Variables that map one-to-one onto a numeric ocserv option.
 # Columns: variable, ocserv option, default ("-" leaves the option unset).
@@ -77,7 +77,6 @@ TUNNEL_ROUTES               start   route
 NO_ROUTES                   start   no-route
 RESTRICT_TO_ROUTES          start   restrict-user-to-routes
 NAT                         start   -
-CLIENT_TO_CLIENT            start   -
 CISCO_COMPAT                start   cisco-client-compat
 LOG_LEVEL                   start   log-level
 RADIUS_SERVER               start   auth
@@ -98,6 +97,10 @@ OIDC_UNREACHABLE            start   enable-auth
 METRICS_PORT                start   -
 METRICS_NETWORKS            start   -
 METRICS_PER_USER            reload  -
+IDS_ENABLED                 start   -
+IDS_ALERT_PRIORITY          reload  -
+IDS_SKIP_FAMILIES           reload  -
+IDS_GROUP_MINUTES           reload  -
 BACKUP_MAX_MB               reload  -
 BACKUP_UNPACKED_MAX_MB      reload  -
 BACKUP_PASSPHRASE_MIN_LENGTH reload -
@@ -137,12 +140,19 @@ load_panel_settings() {
     while read -r name _; do
         [[ -n $name && -n ${!name:-} ]] && ENV_SETTINGS[$name]=1
     done <<<"$PANEL_SETTINGS"
+    STORED_CLIENT_TO_CLIENT=""
     [[ -f $file ]] || return 0
     while IFS= read -r line || [[ -n $line ]]; do
         [[ -z $line || $line == '#'* ]] && continue
         [[ $line =~ ^([A-Z0-9_]+)=(.*)$ ]] || die "$file: '$line' is not a setting and a value"
         name=${BASH_REMATCH[1]}
         value=${BASH_REMATCH[2]}
+        # A stored CLIENT_TO_CLIENT seeds the firewall policy's isolation
+        # rule once: ocpanel site-sync reads it and removes the line.
+        if [[ $name == CLIENT_TO_CLIENT ]]; then
+            STORED_CLIENT_TO_CLIENT=$value
+            continue
+        fi
         is_panel_setting "$name" || die "$file: $name is not a setting the admin panel manages"
         if [[ -z ${!name:-} ]]; then
             printf -v "$name" '%s' "$value"
@@ -271,6 +281,12 @@ load_sign_in_groups() {
     SIGN_IN_GROUPS="${SIGN_IN_GROUP_LIST[*]}"
 }
 
+# client_ca_cert <dir> and client_ca_key <dir> print the client CA's
+# certificate and key: CLIENT_CA_CERT and CLIENT_CA_KEY when the admin names
+# their own, else the pair the image makes in <dir>.
+client_ca_cert() { printf '%s\n' "${CLIENT_CA_CERT:-$1/client-ca.pem}"; }
+client_ca_key() { printf '%s\n' "${CLIENT_CA_KEY:-$1/client-ca-key.pem}"; }
+
 load_settings() {
     local var default item
 
@@ -325,6 +341,11 @@ load_settings() {
     if [[ $RESTRICT_TO_ROUTES != auto ]]; then
         set_bool RESTRICT_TO_ROUTES auto
     fi
+    # Set, CLIENT_TO_CLIENT keeps the firewall policy's isolation rule;
+    # ocpanel site-sync reads CLIENT_TO_CLIENT_SET to tell it from the
+    # default.
+    CLIENT_TO_CLIENT_SET=false
+    [[ -n ${CLIENT_TO_CLIENT:-} ]] && CLIENT_TO_CLIENT_SET=true
     set_bool CLIENT_TO_CLIENT false
     set_bool NAT true
     set_default FIREWALL_BACKEND auto
@@ -346,6 +367,37 @@ load_settings() {
             die "MAXMIND_ACCOUNT_ID must be a MaxMind account's number, set with MAXMIND_LICENSE_KEY"
         [[ ${MAXMIND_LICENSE_KEY:-} =~ ^[A-Za-z0-9_]{6,128}$ ]] ||
             die "MAXMIND_LICENSE_KEY must be a MaxMind license key of letters, digits and underscores, set with MAXMIND_ACCOUNT_ID"
+    fi
+    # The admin panel's CrowdSec bouncer: the LAPI's address and a bouncer
+    # key, a machine login that reports the panel's automatic blocks, a CA
+    # file under the config directory for a LAPI served over https with a
+    # private CA, and the seconds between pulls. No message names the key or
+    # the password.
+    if [[ -n ${CROWDSEC_LAPI_URL:-} ]]; then
+        local lapi='^https?://[^/[:space:]?#"\\][^[:space:]?#"\\]*$'
+        [[ $CROWDSEC_LAPI_URL =~ $lapi ]] ||
+            die "CROWDSEC_LAPI_URL must be http:// or https:// and a host, without spaces, quotes, a query or a fragment (got '$CROWDSEC_LAPI_URL')"
+    fi
+    [[ ${CROWDSEC_BOUNCER_KEY:-} != *[[:space:]]* ]] || die "CROWDSEC_BOUNCER_KEY must not hold spaces"
+    if [[ -n ${CROWDSEC_MACHINE_ID:-} && -z ${CROWDSEC_MACHINE_PASSWORD:-} ]]; then
+        die "CROWDSEC_MACHINE_ID is set without CROWDSEC_MACHINE_PASSWORD"
+    fi
+    if [[ -z ${CROWDSEC_MACHINE_ID:-} && -n ${CROWDSEC_MACHINE_PASSWORD:-} ]]; then
+        die "CROWDSEC_MACHINE_PASSWORD is set without CROWDSEC_MACHINE_ID"
+    fi
+    if [[ -n ${CROWDSEC_POLL_SECONDS:-} ]]; then
+        require_uint CROWDSEC_POLL_SECONDS
+        ((CROWDSEC_POLL_SECONDS >= 1)) ||
+            die "CROWDSEC_POLL_SECONDS must be at least 1 (got '$CROWDSEC_POLL_SECONDS')"
+    fi
+    if [[ -n ${CROWDSEC_CA_FILE:-} ]]; then
+        local crowdsec_config=${CONFIG_DIR:-/config}
+        [[ $CROWDSEC_CA_FILE == "$crowdsec_config"/?* && $CROWDSEC_CA_FILE != *..* ]] ||
+            die "CROWDSEC_CA_FILE must be the path of a file under $crowdsec_config (got '$CROWDSEC_CA_FILE')"
+        [[ -f $CROWDSEC_CA_FILE && -r $CROWDSEC_CA_FILE ]] ||
+            die "CROWDSEC_CA_FILE: $CROWDSEC_CA_FILE is not a file this container can read"
+        [[ $(<"$CROWDSEC_CA_FILE") == *"-----BEGIN CERTIFICATE-----"* ]] ||
+            die "CROWDSEC_CA_FILE: $CROWDSEC_CA_FILE holds no PEM certificate"
     fi
     # Unset, the mail server for email alerts is the one the admin panel
     # saved. No message here names the password.
@@ -409,6 +461,30 @@ load_settings() {
     set_bool PROXY_PROTOCOL false
     set_bool DYNAMIC_DNS false
     set_bool METRICS_PER_USER false
+    set_bool IDS_ENABLED false
+    # The admin panel's alerts about Suricata's detections read these: the
+    # least severe priority that reaches the admins' alert channels, the rule
+    # families kept off them, and the minutes after an alert in which its
+    # repeats are counted into one message, 0 to send each alone.
+    for var in IDS_ALERT_PRIORITY IDS_SKIP_FAMILIES IDS_GROUP_MINUTES; do
+        if [[ -n ${ENV_SETTINGS[$var]:-} && $PANEL_ENABLED != true ]]; then
+            die "$var needs PANEL_ENABLED=true, since the admin panel sends the alerts it filters"
+        fi
+    done
+    set_default IDS_ALERT_PRIORITY 1
+    require_choice IDS_ALERT_PRIORITY 1 2 3 4
+    local family
+    local -a families=()
+    [[ -z ${IDS_SKIP_FAMILIES:-} ]] || IFS=, read -ra families <<<"$IDS_SKIP_FAMILIES"
+    for family in "${families[@]}"; do
+        [[ $family =~ ^[[:space:]]*([A-Za-z0-9_]+[[:space:]]+[A-Za-z0-9_]+)?[[:space:]]*$ ]] ||
+            die "IDS_SKIP_FAMILIES must be rule families separated by commas, each the first two words of its rules' messages, as ET INFO (got '$family')"
+    done
+    set_default IDS_GROUP_MINUTES 10
+    if [[ ! $IDS_GROUP_MINUTES =~ ^0*([0-9]{1,20})$ ]] ||
+        { ((${#BASH_REMATCH[1]} == 20)) && [[ ${BASH_REMATCH[1]} > 18446744073709551615 ]]; }; then
+        die "IDS_GROUP_MINUTES must be a whole number of minutes from 0 to 18446744073709551615 (got '$IDS_GROUP_MINUTES')"
+    fi
     # The admin panel's web process serves the plain metrics port, and ocpanel
     # checks the port and its networks when the panel starts. They are
     # exported so that ocpanel reads them, for the helper and for the
@@ -579,12 +655,18 @@ load_settings() {
     set_default CA_DAYS 3650
     set_default SRV_CN vpn.example.com
     set_default SRV_ORG OCSERV
-    set_default SRV_DAYS 825
+    set_default SRV_DAYS 397
     for var in CA_CN CA_ORG SRV_CN SRV_ORG; do
         require_plain_text "$var"
     done
     require_uint CA_DAYS
     require_uint SRV_DAYS
+    if [[ -n ${CLIENT_CA_CERT:-}${CLIENT_CA_KEY:-} ]]; then
+        [[ -n ${CLIENT_CA_CERT:-} && -n ${CLIENT_CA_KEY:-} ]] ||
+            die "set CLIENT_CA_CERT and CLIENT_CA_KEY together, or neither"
+        [[ -f $CLIENT_CA_CERT && -r $CLIENT_CA_CERT && -f $CLIENT_CA_KEY && -r $CLIENT_CA_KEY ]] ||
+            die "CLIENT_CA_CERT ($CLIENT_CA_CERT) and CLIENT_CA_KEY ($CLIENT_CA_KEY) must both be readable files"
+    fi
     split_list SRV_SAN_LIST "${SRV_SAN:-}"
     for item in "${SRV_SAN_LIST[@]}"; do
         [[ $item =~ ^[A-Za-z0-9.:*-]+$ ]] || die "SRV_SAN: '$item' is not a host name or IP address"

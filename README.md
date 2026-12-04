@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/MarkusMcNugen/docker-openconnect/main/panel/assets/logo.svg" alt="OpenConnect logo" width="128"/>
+<img src="https://raw.githubusercontent.com/MarkusMcNugen/docker-openconnect/main/wiki/static/logo.svg" alt="OpenConnect logo" width="128"/>
 
 # OpenConnect VPN Server
 
@@ -10,7 +10,7 @@
 [![Publish](https://img.shields.io/github/actions/workflow/status/MarkusMcNugen/docker-openconnect/publish.yml?branch=main&label=publish&style=flat-square)](https://github.com/MarkusMcNugen/docker-openconnect/actions/workflows/publish.yml)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg?style=flat-square)](https://github.com/MarkusMcNugen/docker-openconnect/blob/main/LICENSE)
 
-**[Documentation](https://markusmcnugen.github.io/docker-openconnect/)** | [Getting started](https://markusmcnugen.github.io/docker-openconnect/docs/tutorials/getting-started/) | [Environment variables](https://markusmcnugen.github.io/docker-openconnect/docs/reference/environment-variables/) | [Docker Hub](https://hub.docker.com/r/markusmcnugen/openconnect) | [Changelog](https://github.com/MarkusMcNugen/docker-openconnect/blob/main/CHANGELOG.md)
+**[Documentation](https://wiki.variablyconstant.com/docker-openconnect/)** | [Getting started](https://wiki.variablyconstant.com/docker-openconnect/tutorial/getting-started/) | [Environment variables](https://wiki.variablyconstant.com/docker-openconnect/reference/environment-variables/) | [Docker Hub](https://hub.docker.com/r/markusmcnugen/openconnect) | [Changelog](https://github.com/MarkusMcNugen/docker-openconnect/blob/main/CHANGELOG.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/MarkusMcNugen/docker-openconnect/main/wiki/static/images/readme/dashboard-dark.png">
@@ -50,26 +50,31 @@
 <details open>
 <summary><b>What you get</b></summary>
 
-- The newest ocserv release, compiled from its signed tarball; a new upstream release is [published within a day](https://markusmcnugen.github.io/docker-openconnect/docs/explanation/how-the-image-stays-current/).
-- [No leaks](https://markusmcnugen.github.io/docker-openconnect/docs/explanation/security-model/#leak-protection): full-tunnel clients get an IPv6 address and route through the VPN, so native IPv6 cannot bypass it, and DNS goes through the tunnel.
+- The newest ocserv release, compiled from its signed tarball; a new upstream release is [published within a day](https://wiki.variablyconstant.com/docker-openconnect/explanation/how-the-image-stays-current/).
+- [No leaks](https://wiki.variablyconstant.com/docker-openconnect/explanation/security-model/#leak-protection): full-tunnel clients get an IPv6 address and route through the VPN, so native IPv6 cannot bypass it, and DNS goes through the tunnel.
 - TLS 1.3 and 1.2 with forward secrecy and AEAD ciphers only.
 - A default-drop firewall inside the container, with VPN clients isolated from each other and route restriction in split-tunnel mode.
 - No `--privileged`: a read-only container with only the capabilities it uses, and no package manager or OpenSSL inside.
-- [Every ocserv option as an environment variable](https://markusmcnugen.github.io/docker-openconnect/docs/reference/environment-variables/), with moderate defaults for each limit.
-- [Two-factor login](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/add-two-factor-login/) with time-based one-time codes.
-- [Certificate sign-in](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/sign-in-with-certificates/), alone or with the password, from a client CA that signs nothing else.
-- [Camouflage](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/hide-the-server-with-camouflage/): the server looks like an empty web site without a secret in the URL.
-- A private CA and server certificate created on first start and renewed with the same key, or [your own certificate](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/use-your-own-certificate/), reloaded when it changes.
-- [PROXY protocol](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/run-behind-a-reverse-proxy/) for running behind Traefik or HAProxy on a shared port 443.
-- [Several servers behind one load balancer](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/run-several-servers-behind-a-load-balancer/), each draining its sessions when it stops.
-- [Failover to a second server](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/set-up-failover/) that keeps the users, codes, certificates and panel settings in step and takes the VPN's address within seconds, with a small witness that makes it the primary.
+- [Every ocserv option as an environment variable](https://wiki.variablyconstant.com/docker-openconnect/reference/environment-variables/), with moderate defaults for each limit.
+- [Two-factor login](https://wiki.variablyconstant.com/docker-openconnect/how-to/add-two-factor-login/) with time-based one-time codes.
+- [Certificate sign-in](https://wiki.variablyconstant.com/docker-openconnect/how-to/sign-in-with-certificates/), alone or with the password, from a client CA that signs nothing else or [a CA of your own](https://wiki.variablyconstant.com/docker-openconnect/how-to/sign-in-with-certificates/#use-your-own-ca).
+- [Camouflage](https://wiki.variablyconstant.com/docker-openconnect/how-to/hide-the-server-with-camouflage/): the server looks like an empty web site without a secret in the URL.
+- A private CA and server certificate created on first start and renewed with the same key, or [your own certificate](https://wiki.variablyconstant.com/docker-openconnect/how-to/use-your-own-certificate/), reloaded when it changes.
+- [PROXY protocol](https://wiki.variablyconstant.com/docker-openconnect/how-to/run-behind-a-reverse-proxy/) for running behind Traefik or HAProxy on a shared port 443.
+- [Several servers behind one load balancer](https://wiki.variablyconstant.com/docker-openconnect/how-to/run-several-servers-behind-a-load-balancer/), each draining its sessions when it stops.
+- [Failover to a second server](https://wiki.variablyconstant.com/docker-openconnect/how-to/set-up-failover/) that keeps the users, codes, certificates and panel settings in step and takes the VPN's address within seconds, with a small witness that makes it the primary.
 - Images for `linux/amd64`, `linux/arm64` and `linux/arm/v7`, each with an SBOM and build provenance.
-- [Upgrades in place](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/upgrade-from-1x/) from the 1.x image, keeping users, certificates and hand-edited settings.
-- An optional [web admin panel](https://markusmcnugen.github.io/docker-openconnect/docs/reference/environment-variables/#admin-panel), off by default: sessions, VPN users with a printable onboarding kit, groups, bans, live events and an audit log, behind passkeys or authenticator codes.
+- Every image [scanned with Trivy, ZAP and testssl.sh](https://wiki.variablyconstant.com/docker-openconnect/reference/security-checks/) before it is published, and assessed signed in before each release.
+- [Upgrades in place](https://wiki.variablyconstant.com/docker-openconnect/how-to/upgrade-from-1x/) from the 1.x image, keeping users, certificates and hand-edited settings.
+- An optional [web admin panel](https://wiki.variablyconstant.com/docker-openconnect/reference/environment-variables/#admin-panel), off by default: sessions, VPN users with a printable onboarding kit, groups, bans, live events and an audit log, behind passkeys or authenticator codes.
+- An ordered [firewall policy](https://wiki.variablyconstant.com/docker-openconnect/how-to/control-what-vpn-clients-reach/) for what VPN clients reach, by user, group, network and service.
+- A [CrowdSec bouncer](https://wiki.variablyconstant.com/docker-openconnect/how-to/block-attackers-with-crowdsec/) that drops the addresses your CrowdSec bans.
+- [Intrusion detection](https://wiki.variablyconstant.com/docker-openconnect/how-to/detect-intrusions-with-suricata/) with Suricata and the free ET Open rules, alerting without blocking.
+- A [search box](https://wiki.variablyconstant.com/docker-openconnect/how-to/use-the-admin-panel/#search-the-panel) in the admin panel for pages, firewall rules, users, sessions and addresses.
 - A firewall blocklist that drops an address on every port, by hand or after repeated bans.
-- [Country rules](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/block-countries/) that block listed countries, or allow only them, at the firewall, with DB-IP Lite in the image or MaxMind GeoLite2 with your own key.
-- [Location checks](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/check-where-sign-ins-come-from/) that score each VPN and panel sign-in by where it comes from against the account's habits, alert on an unusual one and refuse an implausible one, with vacations and Allow this place.
-- [Alerts](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/get-alerts/) to each admin's phone, chat or inbox through ntfy, Telegram, a webhook or email: automatic blocks, panel sign-ins from outside your networks, location check refusals, and a daily count of country rule drops.
+- [Country rules](https://wiki.variablyconstant.com/docker-openconnect/how-to/block-countries/) that block listed countries, or allow only them, at the firewall, with DB-IP Lite in the image or MaxMind GeoLite2 with your own key.
+- [Location checks](https://wiki.variablyconstant.com/docker-openconnect/how-to/check-where-sign-ins-come-from/) that score each VPN and panel sign-in by where it comes from against the account's habits, alert on an unusual one and refuse an implausible one, with vacations and Allow this place.
+- [Alerts](https://wiki.variablyconstant.com/docker-openconnect/how-to/get-alerts/) to each admin's phone, chat or inbox through ntfy, Telegram, a webhook or email: automatic blocks, panel sign-ins from outside your networks, location check refusals, and a daily count of country rule drops.
 - An optional user portal where VPN users see how to connect, change their password and set up their authenticator app.
 
 </details>
@@ -117,7 +122,7 @@ Forward TCP and UDP port 4443 to the host, then connect with the pin the log pri
 sudo openconnect --user=alice --servercert=pin-sha256:... https://vpn.example.com:4443/
 ```
 
-[Getting Started](https://markusmcnugen.github.io/docker-openconnect/docs/tutorials/getting-started/) walks through the same steps with the `docker run` form, Cisco Secure Client, and a check that the tunnel carries IPv4 and IPv6.
+[Getting Started](https://wiki.variablyconstant.com/docker-openconnect/tutorial/getting-started/) walks through the same steps with the `docker run` form, Cisco Secure Client, and a check that the tunnel carries IPv4 and IPv6.
 
 ## Why this image
 
@@ -151,7 +156,7 @@ Users: `PASSWD_FILE`, `OTP_FILE`, `AUTH_MODE`, `SIGN_IN_GROUPS`, `GROUP_BY_URL`.
 Certificates: `SERVER_CERT`, `SERVER_KEY`, `CERT_KEY_TYPE`, `SRV_CN`, `SRV_SAN`, `SRV_ORG`, `SRV_DAYS`, `CA_CN`, `CA_ORG`, `CA_DAYS`.
 Files: `POWER_USER`, `EXTRA_CONFIG`, `PUID`, `PGID`, `CONFIG_DIR`, `RUNTIME_DIR`.
 
-Each is described, with its default and the ocserv option it sets, in the [environment variables reference](https://markusmcnugen.github.io/docker-openconnect/docs/reference/environment-variables/).
+Each is described, with its default and the ocserv option it sets, in the [environment variables reference](https://wiki.variablyconstant.com/docker-openconnect/reference/environment-variables/).
 
 </details>
 
@@ -162,29 +167,29 @@ Each is described, with its default and the ocserv option it sets, in the [envir
 - Banning, session limits, optional one-time codes and camouflage protect logins.
 - Alpine is pinned by digest and every workflow action by commit.
 
-The [security model](https://markusmcnugen.github.io/docker-openconnect/docs/explanation/security-model/) covers each protection and where it is set.
+The [security model](https://wiki.variablyconstant.com/docker-openconnect/explanation/security-model/) covers each protection and where it is set.
 
 ## Upgrading from 1.x
 
-Pull the new image and recreate the container on the same `/config`. Untouched 1.x files are renamed `*.legacy` and the environment takes over; a hand-edited `ocserv.conf` keeps working as the whole configuration. `--privileged` can be replaced by the flags above. [Upgrade From 1.x](https://markusmcnugen.github.io/docker-openconnect/docs/how-to/upgrade-from-1x/) lists every change.
+Pull the new image and recreate the container on the same `/config`. Untouched 1.x files are renamed `*.legacy` and the environment takes over; a hand-edited `ocserv.conf` keeps working as the whole configuration. `--privileged` can be replaced by the flags above. [Upgrade From 1.x](https://wiki.variablyconstant.com/docker-openconnect/how-to/upgrade-from-1x/) lists every change.
 
 ## Repository layout
 
 | Path | Role |
 |---|---|
-| `Dockerfile` | Three stages: resolve, verify and compile ocserv; cross-compile the admin panel; then the runtime image |
+| `Dockerfile` | Resolve, verify and compile ocserv; fetch the admin panel's release archive, check it and cross-compile it; then the runtime image |
+| `VERSION` | The image's own version, which the admin panel shows and failover exchanges |
 | `scripts/latest-ocserv-version.sh` | The newest stable ocserv version on the upstream server |
-| `scripts/check-crate-age.py` | CI check that every locked crate release is at least 14 days old |
-| `panel/` | The admin panel, in Rust |
 | `keys/ocserv-signing-key.asc` | The ocserv maintainer's public key |
 | `patches/` | Patches the build applies to the ocserv source |
 | `rootfs/usr/local/bin/docker-entrypoint.sh` | Start sequence |
 | `rootfs/usr/local/lib/ocserv-docker/` | Settings, configuration, certificates, firewall, system checks, 1.x upgrade |
 | `rootfs/usr/local/libexec/ocserv-docker/session-hook` | Connect and disconnect logging and user hooks |
-| `tests/run.sh` | Unit, smoke and emulated tests |
+| `tests/run.sh` | Unit, smoke, emulated and security tests |
 | `tests/fixtures/legacy-1.x/` | Files the 1.x image shipped |
+| `tools/security/` | The security assessment before a release, and the findings it accepts |
 | `docker-compose.yml` | The hardened run settings |
-| `.github/workflows/` | Publishing and the wiki |
+| `.github/workflows/` | Publishing, the wiki and the security assessment |
 | `wiki/` | The documentation site |
 | `CHANGELOG.md` | What changed in each version; each version ships as one commit on top of the one before |
 
@@ -194,9 +199,10 @@ Pull the new image and recreate the container on the same `/config`. Untouched 1
 docker build -t openconnect .
 bash tests/run.sh unit
 bash tests/run.sh smoke openconnect
+bash tests/run.sh security openconnect
 ```
 
-`unit` checks the entrypoint modules in any bash 5 shell. `smoke` starts the image with the settings above, under Docker or podman, connects OpenConnect clients built with OpenSSL and with GnuTLS, and checks the tunnel, the UDP channel, IPv6 leak protection, DNS, client isolation, split tunneling with route restriction, camouflage, two-factor login, restarts and 1.x upgrades. [Tests](https://markusmcnugen.github.io/docker-openconnect/docs/reference/tests/) lists every check. `--build-arg OCSERV_VERSION=1.6.0` builds a specific release.
+`unit` checks the entrypoint modules in any bash 5 shell. `smoke` starts the image with the settings above, under Docker or podman, connects OpenConnect clients built with OpenSSL and with GnuTLS, and checks the tunnel, the UDP channel, IPv6 leak protection, DNS, client isolation, split tunneling with route restriction, camouflage, two-factor login, restarts and 1.x upgrades. `security` scans the image with Trivy and a running server with ZAP's baseline scan and testssl.sh, as every build is scanned before it is published; before a release, `tools/security/assess.sh` scans a server signed in, as [Security Checks](https://wiki.variablyconstant.com/docker-openconnect/reference/security-checks/) describes. [Tests](https://wiki.variablyconstant.com/docker-openconnect/reference/tests/) lists every check. `--build-arg OCSERV_VERSION=1.6.0` builds a specific release. The admin panel is [ocpanel](https://github.com/Variably-Constant/ocpanel), built from the release archive the Dockerfile pins by version and SHA-256; `--build-context ocpanel=<directory>` builds an ocpanel checkout instead.
 
 ## Platforms
 
@@ -206,7 +212,7 @@ bash tests/run.sh smoke openconnect
 
 ## Wiki
 
-The documentation site is at **[markusmcnugen.github.io/docker-openconnect](https://markusmcnugen.github.io/docker-openconnect/)**, built from [`wiki/`](https://github.com/MarkusMcNugen/docker-openconnect/tree/main/wiki) on every push to main. It is organized by the Diataxis framework: a getting-started tutorial; how-to guides for users, certificates, split tunnels, camouflage, two-factor login, reverse proxies, unRAID, customizing ocserv, upgrading and troubleshooting; explanations of the security model, the configuration and how the image stays current; and reference pages for every variable, file, command, log line and test.
+The documentation is at **[wiki.variablyconstant.com/docker-openconnect](https://wiki.variablyconstant.com/docker-openconnect/)**, built from the pages in [`wiki/`](https://github.com/MarkusMcNugen/docker-openconnect/tree/main/wiki) and organized by the Diataxis framework: a getting-started tutorial; how-to guides for users, certificates, split tunnels, camouflage, two-factor login, reverse proxies, unRAID, customizing ocserv, upgrading and troubleshooting; explanations of the security model, the configuration and how the image stays current; and reference pages for every variable, file, command, log line and test.
 
 ## Credits
 

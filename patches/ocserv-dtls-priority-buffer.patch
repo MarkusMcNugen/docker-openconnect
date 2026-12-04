@@ -1,0 +1,9 @@
+--- a/src/worker-vpn.c
++++ b/src/worker-vpn.c
+@@ -275,5 +275,5 @@
+ {
+ 	int ret;
+-	char prio_string[256];
++	char prio_string[1024];
+ 	gnutls_mac_algorithm_t mac;
+ 	gnutls_cipher_algorithm_t cipher;

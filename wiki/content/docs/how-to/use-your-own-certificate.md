@@ -49,4 +49,4 @@ With `SERVER_CERT` set, give `certtool` that file instead.
 
 ## The private CA instead
 
-Without `SERVER_CERT` and `SERVER_KEY`, the container creates a private CA and a server certificate for `SRV_CN` and `SRV_SAN`. It renews that certificate with the same key 30 days before it expires and when `SRV_CN` or `SRV_SAN` change, so pins keep working. Delete `/config/certs` to start over with a new CA and key.
+Without `SERVER_CERT` and `SERVER_KEY`, the container creates a private CA and a server certificate for `SRV_CN` and `SRV_SAN`. The certificate lasts `SRV_DAYS`, 397 days unless set, and the container renews it with the same key 30 days before it expires, checking at every start and every day while it runs, and when `SRV_CN` or `SRV_SAN` change, so pins keep working. Delete `/config/certs` to start over with a new CA and key.

@@ -3,17 +3,23 @@ title: Upgrade Without Downtime
 weight: 7
 ---
 
-To move to a new image on one host without a gap in sign-ins, start the new image beside the old one as the second server of a [failover cluster](../set-up-failover/), promote it, and let the old one go. Call the old container blue and the new one green.
+To move to a new image on one host without a gap in sign-ins, start a second container beside the old one as the second server of a [failover cluster](../set-up-failover/), move it to the new image, promote it, and let the old one go. Call the old container blue and the new one green. Servers sync only while they run the same version, so green joins on the image blue runs and takes everything blue has before it moves to the new one.
 
 VPN sessions do not move between containers: ocserv keeps each session's cookie in memory, so a client on blue signs in again on green. What the two shapes below change is when. With a floating address, blue's sessions end at the promotion; with HAProxy in front, they end when blue's drain time does.
 
-## 1. Run the new image beside the old one
+## 1. Start green on blue's image
 
-Blue runs with `FAILOVER_ENABLED=true`, as in [step 1 of Set Up Failover](../set-up-failover/#1-start-the-first-server-with-failover-on). On blue's panel, on **Failover**, **Add a server** shows a one-time join token with the settings green starts with. Give green its own `/config` volume, the same `SRV_CN` and a `PANEL_HOSTNAME` of its own:
+Blue runs with `FAILOVER_ENABLED=true`, as in [step 1 of Set Up Failover](../set-up-failover/#1-start-the-first-server-with-failover-on). On blue's panel, on **Failover**, **Add a server** shows a one-time join token with the settings green starts with. Green starts from the image blue runs, which this prints:
+
+```bash
+docker image inspect --format '{{index .RepoDigests 0}}' "$(docker inspect --format '{{.Image}}' blue)"
+```
+
+Give green that image, its own `/config` volume, the same `SRV_CN` and a `PANEL_HOSTNAME` of its own:
 
 ```yaml
   green:
-    image: markusmcnugen/openconnect:latest
+    image: the image the command printed
     environment:
       FAILOVER_ENABLED: "true"
       FAILOVER_NAME: green
@@ -27,11 +33,26 @@ Blue runs with `FAILOVER_ENABLED=true`, as in [step 1 of Set Up Failover](../set
 
 Green joins as a replica and takes blue's VPN users, their codes, the certificates and the panel's data. Its panel shows everything and changes nothing until it is promoted.
 
-## 2. Promote the new container
+## 2. Move green to the new image
 
-Sign in to green's panel with blue's admin password and, on **Failover**, choose **Promote this server**, then **Promote**. Green takes the primary's role once it has every change blue made, and blue becomes its replica. A promotion made by hand stays: blue does not take the role back.
+Once green's **Failover** page shows it in step, change its image to `markusmcnugen/openconnect:latest` and recreate it on the same volume:
 
-## 3. Move the clients
+```bash
+docker compose pull green
+docker compose up -d green
+```
+
+Green keeps what it took. Syncing then waits, and green's **Failover** page says that blue runs an older image:
+
+![The Failover page on a replica whose primary, vpn1, runs an older image: under vpn1, syncing waits, with this server's image and ocpanel versions and the advice to upgrade vpn1 or promote this server first](/images/panel/failover-paused.png)
+
+Promote green right away: changes made on blue from here on, and the VPN usage it counts, stay on blue.
+
+## 3. Promote green
+
+Sign in to green's panel with blue's admin password and, on **Failover**, choose **Promote this server**, then **Promote**. Blue cannot hand its role to a server on another version, so the witness grants it, or in a cluster without a witness green takes it at once. Within seconds blue becomes green's replica, and its **Failover** page says to upgrade it. A promotion made by hand stays: blue does not take the role back.
+
+## 4. Move the clients
 
 ### With a floating address
 
@@ -53,6 +74,6 @@ Give both servers `PROXY_PROTOCOL=true`, `DTLS=false`, since HAProxy carries TCP
 
 After the promotion, stop blue, with a `stop_grace_period` at least 10 s above the drain time. Blue closes its port at once and keeps its sessions for the drain time, HAProxy sends every new connection to green, and when the drain ends blue's sessions end and their clients sign in again on green.
 
-## 4. Remove the old container
+## 5. Remove the old container
 
 On green's **Failover** page, **Remove** blue from the cluster's members. Its volume is left as it was; to use it again, remove its failover state and join with a new token.

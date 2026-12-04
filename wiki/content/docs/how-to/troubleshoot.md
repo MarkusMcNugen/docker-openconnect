@@ -17,7 +17,7 @@ The container checks its environment before ocserv starts and stops with a messa
 | `SERVER_CERT (...) and SERVER_KEY (...) must both exist` | Mount the certificate folder, or unset both to use the private CA. |
 | `<VARIABLE> must be ...` | The variable's value is invalid; the message names the accepted values. |
 | `command failed: ocserv --test-config ...` | ocserv rejected the configuration; the lines above the message name the option. Check `EXTRA_CONFIG` and `OCSERV_CONF_*` values. |
-| `could not load the firewall's site-to-site rules` | The line above names the problem in `/config/panel/site-rules.json`, such as a rule that cannot work; correct it as in [Connect Sites Through The VPN](../connect-sites-through-the-vpn/#3-open-the-way-with-rules). |
+| `could not load the firewall policy` | The line above names the problem in `/config/panel/firewall-policy.json`, such as a rule that cannot work; correct it as in [Control What VPN Clients Reach](../control-what-vpn-clients-reach/#from-the-command-line). |
 
 ## Warnings at start
 
@@ -25,7 +25,7 @@ The container checks its environment before ocserv starts and stops with a messa
 |---|---|
 | `IPv6 leak protection is off because ...` | The tunnel cannot carry IPv6, so a full-tunnel client with native IPv6 could send IPv6 around the VPN. Add the IPv6 sysctls. |
 | `IPv6 forwarding is off` | Client IPv6 traffic stays in the tunnel and is dropped there; IPv6-only sites do not load over the VPN. Add `--sysctl net.ipv6.conf.all.forwarding=1`. |
-| `nftables is unavailable on this kernel; using legacy iptables` | The firewall works; route restriction in split-include mode is off, and site-to-site rules cannot name a group. |
+| `nftables is unavailable on this kernel; using legacy iptables` | The firewall works through legacy iptables, with every feature. |
 | `this kernel cannot check where tunnel traffic comes from ...` | A VPN client could send as another, so no site-to-site rule opens anything. Load `nft_fib_inet` on the host, or `ipt_rpfilter` and `ip6t_rpfilter` where the firewall is legacy iptables. |
 | `no VPN users exist yet` | Add one: see [Manage Users](../manage-users/). |
 | `... was edited by hand under the 1.x image ...` | See [Upgrade From 1.x](../upgrade-from-1x/). |

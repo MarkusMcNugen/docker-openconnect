@@ -7,6 +7,10 @@
 #                                  the firewall, leak protection and the upgrade paths
 #   tests/run.sh emulated <image>  checks an image for a platform that runs only
 #                                  under QEMU emulation
+#   tests/run.sh security <image>  scans the image with trivy and its ports with
+#                                  ZAP's baseline scan and testssl.sh, keeping the
+#                                  reports in SECURITY_REPORTS, ./security-reports
+#                                  unless set
 #
 # TEST_SECTIONS="smoke_tunnel smoke_radius" runs only the sections named, and
 # IMAGE_OIDC=true says the image is the one built with single sign-on.
@@ -27,7 +31,9 @@ FAILED=0
 T=$(mktemp -d)
 readonly T
 
+# Runs every step whatever the steps before it returned.
 cleanup() {
+    set +e
     [[ -n ${SMOKE_CLEANUP:-} ]] && "$SMOKE_CLEANUP"
     [[ $T == /tmp/* || $T == "${TMPDIR:-/tmp}"/* ]] && rm -rf -- "$T"
     return 0
@@ -131,8 +137,20 @@ matches() {
     }
 }
 
+# same_lines <one> <other> passes when the two texts hold the same lines in
+# any order, and else prints the lines only one of them holds.
+same_lines() {
+    local first second
+    first=$(LC_ALL=C comm -23 <(LC_ALL=C sort <<<"$1") <(LC_ALL=C sort <<<"$2"))
+    second=$(LC_ALL=C comm -13 <(LC_ALL=C sort <<<"$1") <(LC_ALL=C sort <<<"$2"))
+    [[ -z $first && -z $second ]] && return 0
+    printf 'only in the first: %s\nonly in the second: %s\n' "${first:-none}" "${second:-none}"
+    return 1
+}
+
 # lib_run [<var>=<value>...] -- <code> runs the code in a clean environment
-# with the entrypoint modules loaded.
+# with the entrypoint modules loaded, or with only those `MODULES` names, as a
+# libexec script loads them.
 lib_run() {
     local -a envs=()
     while [[ $1 != -- ]]; do
@@ -144,7 +162,7 @@ lib_run() {
         CONFIG_DIR="$T/config" RUNTIME_DIR="$T/run" IPV6_ENABLED=false \
         RESTRICT_ENABLED=false "${envs[@]}" bash -c '
         set -Eeuo pipefail
-        for module in common settings legacy certs config system firewall; do
+        for module in ${MODULES:-common settings legacy certs config system firewall ids}; do
             source "$LIB/$module.sh"
         done
         '"$1"
@@ -199,11 +217,11 @@ unit_render_defaults() {
     check "defaults: Cisco client compatibility" has_line "$c" "cisco-client-compat = true"
     check "defaults: worker isolation" has_line "$c" "isolate-workers = true"
     check "defaults: worker memory limit" has_line "$c" "limit-worker-memory = true"
-    check "defaults: strict TLS priorities" has_line "$c" "tls-priorities = \"NORMAL:%SERVER_PRECEDENCE:%COMPAT:-VERS-ALL:+VERS-TLS1.3:+VERS-TLS1.2:-RSA:-DHE-RSA:-AES-128-CBC:-AES-256-CBC:-CAMELLIA-128-CBC:-CAMELLIA-256-CBC:-3DES-CBC:-ARCFOUR-128:-SHA1\""
+    check "defaults: strict TLS priorities" has_line "$c" "tls-priorities = \"NORMAL:%SERVER_PRECEDENCE:%COMPAT:-VERS-ALL:+VERS-TLS1.3:+VERS-TLS1.2:-RSA:-DHE-RSA:-AES-128-CBC:-AES-256-CBC:-CAMELLIA-128-CBC:-CAMELLIA-256-CBC:-3DES-CBC:-ARCFOUR-128:-SHA1:-SIGN-RSA-SHA1:-SIGN-ECDSA-SHA1:-SIGN-DSA-SHA1\""
     check "defaults: IPv4 pool" has_line "$c" "ipv4-network = 192.168.255.0/24"
     check "defaults: no IPv6 pool without IPv6" key_count "$c" ipv6-network 0
     check "defaults: session hook as connect script" has_line "$c" "connect-script = /usr/local/libexec/ocserv-docker/session-hook"
-    check "defaults: six security headers" key_count "$c" included-http-headers 6
+    check "defaults: eleven security headers" key_count "$c" included-http-headers 11
     check "defaults: compression off" has_line "$c" "compression = false"
     check "defaults: no route restriction in full tunnel" has_line "$c" "restrict-user-to-routes = false"
     check "defaults: log level 2" has_line "$c" "log-level = 2"
@@ -523,6 +541,16 @@ unit_render_auth() {
     check "auth: the client CA's revocation list" has_line "$c" "crl = $T/config/certs/client-crl.pem"
     check "auth: the user is the certificate's user ID" has_line "$c" "cert-user-oid = 0.9.2342.19200300.100.1.1"
     check "auth: the groups are the certificate's units" has_line "$c" "cert-group-oid = 2.5.4.11"
+    : >"$T/admin-ca.pem"
+    : >"$T/admin-ca-key.pem"
+    render "$c" AUTH_MODE=certificate "CLIENT_CA_CERT=$T/admin-ca.pem" "CLIENT_CA_KEY=$T/admin-ca-key.pem"
+    check "auth: CLIENT_CA_CERT is the client CA ocserv trusts" has_line "$c" "ca-cert = $T/admin-ca.pem"
+    check "auth: the revocation list stays in /config/certs with CLIENT_CA_CERT" has_line "$c" \
+        "crl = $T/config/certs/client-crl.pem"
+    check "auth: render-config's modules alone build a certificate configuration" \
+        render "$c" "MODULES=common settings config" AUTH_MODE=certificate
+    check "auth: render-config's modules give ocserv the client CA" has_line "$c" \
+        "ca-cert = $T/config/certs/client-ca.pem"
     render "$c" AUTH_MODE=Both
     check "auth: both methods required" key_count "$c" auth 2
     check "auth: both includes the certificate" has_line "$c" 'auth = "certificate"'
@@ -719,7 +747,7 @@ unit_firewall() {
     local out
     out=$(lib_run -- 'load_settings; nft_filter_ruleset')
     check "firewall: forward policy drop" contains "$out" "type filter hook forward priority filter; policy drop;"
-    check "firewall: clients isolated" contains "$out" 'iifname "vpns*" oifname "vpns*" drop'
+    check "firewall: tunnel traffic goes through the policy" contains "$out" 'iifname "vpns*" jump firewall_policy'
     check "firewall: MSS clamp" contains "$out" "tcp option maxseg size set rt mtu"
     check "firewall: input limited to replies and ICMP" contains "$out" 'iifname "vpns*" drop'
     check "firewall: no rule names the panel's port while the panel is off" lacks "$out" "dport"
@@ -837,19 +865,31 @@ unit_firewall() {
     check "firewall: ip6tables drops each blocked IPv6 network" contains "$out" \
         "-w -A VPN_BLOCK -s 2001:db8::/64 -j DROP"
     out=$(lib_run CLIENT_TO_CLIENT=true -- 'load_settings; nft_filter_ruleset')
-    check "firewall: client to client allowed" contains "$out" 'iifname "vpns*" oifname "vpns*" accept'
+    check "firewall: client isolation is the policy's, not the ruleset's" lacks "$out" 'oifname "vpns*" accept'
     out=$(lib_run -- 'load_settings; nft_filter_ruleset')
-    check "firewall: the site rules chain starts empty" contains "$out" "chain site_rules {"
+    check "firewall: the policy chain starts empty" contains "$out" "chain firewall_policy {"
+    check "firewall: CrowdSec's sets time each ban out" matches "$out" \
+        'set crowdsec4 \{[^}]*flags interval, timeout.*set crowdsec6 \{[^}]*flags interval, timeout'
+    check "firewall: CrowdSec's bans drop on every port after the blocklist" matches "$out" \
+        'ip6 saddr @blocked6 drop.*ip saddr @crowdsec4 drop.*ip6 saddr @crowdsec6 drop.*chain forward'
     check "firewall: published networks have a set per family" contains "$out" "set site_closed6 {"
-    check "firewall: site rules come before client isolation, closed sites before the rest" matches "$out" \
-        'jump site_rules.*oifname "vpns\*" drop.*@site_closed4 drop.*@site_closed6 drop.*iifname "vpns\*" accept'
+    check "firewall: the metadata addresses, then closed sites, then the policy" matches "$out" \
+        'ip daddr 169\.254\.169\.254 drop.*ip6 daddr fd00:ec2::254 drop.*oifname != "vpns\*" ip saddr @site_closed4 drop.*@site_closed6 drop.*jump firewall_policy'
     check "firewall: no source check unless the kernel offers it" lacks "$out" "fib saddr"
     out=$(lib_run -- 'load_settings; SOURCE_CHECK=true; nft_filter_ruleset')
     check "firewall: forged tunnel sources are dropped before replies are admitted" matches "$out" \
         'ct state invalid drop.*iifname "vpns\*" fib saddr \. iif oif missing drop.*ct state established'
-    check "firewall: the site part loads with the firewall and the source check" lib_run FW_BACKEND=iptables -- '
-        ocpanel() { [[ $1 == site-sync && $PANEL_FIREWALL == iptables && $PANEL_SOURCE_CHECK == false ]]; }
+    check "firewall: the site part loads with the firewall, the source check and client isolation" lib_run \
+        FW_BACKEND=iptables CLIENT_TO_CLIENT=true -- '
+        ocpanel() {
+            [[ $1 == site-sync && $PANEL_FIREWALL == iptables && $PANEL_SOURCE_CHECK == false &&
+                $PANEL_CLIENT_TO_CLIENT == true && $PANEL_CLIENT_TO_CLIENT_SET == true ]]
+        }
         load_settings; load_site_rules'
+    check "firewall: a stored CLIENT_TO_CLIENT seeds the isolation rule while the environment is silent" lib_run \
+        FW_BACKEND=iptables -- '
+        ocpanel() { [[ $PANEL_CLIENT_TO_CLIENT == true && $PANEL_CLIENT_TO_CLIENT_SET == false ]]; }
+        load_settings; STORED_CLIENT_TO_CLIENT=true; load_site_rules'
     check_fails "firewall: a site part that cannot load stops the start" lib_run FW_BACKEND=nftables -- '
         ocpanel() { return 1; }
         load_settings; load_site_rules'
@@ -887,8 +927,30 @@ unit_firewall() {
         '\[warn\] MaxMind GeoLite2 was not downloaded'
     check_fails "settings: a MaxMind license key without an account stops the start" lib_run \
         MAXMIND_LICENSE_KEY=abc_DEF_123 -- 'load_settings'
+    : >"$T/client-ca.pem"
+    check "settings: CLIENT_CA_CERT and CLIENT_CA_KEY as readable files load" lib_run \
+        "CLIENT_CA_CERT=$T/client-ca.pem" "CLIENT_CA_KEY=$T/client-ca.pem" -- 'load_settings'
+    check_fails "settings: CLIENT_CA_CERT without CLIENT_CA_KEY stops the start" lib_run \
+        "CLIENT_CA_CERT=$T/client-ca.pem" -- 'load_settings'
+    check_fails "settings: an unreadable CLIENT_CA_KEY stops the start" lib_run \
+        "CLIENT_CA_CERT=$T/client-ca.pem" CLIENT_CA_KEY=/nonexistent/client-ca-key.pem -- 'load_settings'
+    check_fails "settings: a directory as CLIENT_CA_CERT stops the start" lib_run \
+        "CLIENT_CA_CERT=$T" "CLIENT_CA_KEY=$T/client-ca.pem" -- 'load_settings'
     out=$(lib_run MAXMIND_ACCOUNT_ID=123456 MAXMIND_LICENSE_KEY='not valid!' -- 'load_settings' 2>&1) || true
     check "settings: a refused MaxMind license key is not echoed" lacks "$out" "not valid!"
+    check "settings: a CrowdSec bouncer with a machine login loads" lib_run \
+        CROWDSEC_LAPI_URL=http://crowdsec:8080 CROWDSEC_BOUNCER_KEY=abc123 CROWDSEC_MACHINE_ID=vpn \
+        CROWDSEC_MACHINE_PASSWORD=machine-secret-1 CROWDSEC_POLL_SECONDS=5 -- 'load_settings'
+    check_fails "settings: a CrowdSec LAPI address without http:// stops the start" lib_run \
+        CROWDSEC_LAPI_URL=crowdsec:8080 -- 'load_settings'
+    check_fails "settings: a CrowdSec machine without its password stops the start" lib_run \
+        CROWDSEC_MACHINE_ID=vpn -- 'load_settings'
+    check_fails "settings: CrowdSec pulls at least every second" lib_run \
+        CROWDSEC_POLL_SECONDS=0 -- 'load_settings'
+    out=$(lib_run CROWDSEC_BOUNCER_KEY='abc 123' -- 'load_settings' 2>&1) || true
+    check "settings: a refused CrowdSec bouncer key is not echoed" lacks "$out" "abc 123"
+    check_fails "settings: a CrowdSec CA file outside the config directory stops the start" lib_run \
+        CROWDSEC_CA_FILE=/etc/ssl/cert.pem -- 'load_settings'
     check "settings: a mail server with TLS and a sign-in loads" lib_run \
         PANEL_SMTP_HOST=smtp.example.com PANEL_SMTP_SECURITY=TLS PANEL_SMTP_PORT=465 \
         PANEL_SMTP_USER=alerts@example.com PANEL_SMTP_PASSWORD=mail-secret-1 \
@@ -950,12 +1012,23 @@ unit_firewall() {
     out=$(lib_run -- 'load_settings
         fake_iptables() { printf "%s\n" "$*"; }
         GROUP_POOLS=(); ipt_family_rules fake_iptables icmp 192.168.255.0/24')
-    check "firewall: iptables jumps to the site rules between tunnels" contains "$out" \
-        "-w -A VPN_FORWARD -i vpns+ -o vpns+ -j VPN_SITES"
-    check "firewall: iptables drops closed sites after isolation and before the rest" matches "$out" \
-        'vpns\+ -o vpns\+ -j DROP.*-i vpns\+ -j VPN_SITES_CLOSED.*-i vpns\+ -j ACCEPT'
+    check "firewall: iptables sends tunnel traffic through the policy" contains "$out" \
+        "-w -A VPN_FORWARD -i vpns+ -j VPN_POLICY"
+    check "firewall: iptables drops the metadata address, then closed sites, then the policy" matches "$out" \
+        '-i vpns\+ -d 169\.254\.169\.254 -j DROP.*-i vpns\+ ! -o vpns\+ -j VPN_SITES_CLOSED.*-i vpns\+ -j VPN_POLICY'
+    check "firewall: iptables lets nothing from a tunnel pass on its own" lacks "$out" \
+        "-w -A VPN_FORWARD -i vpns+ -j ACCEPT"
     check "firewall: iptables translates the sites let out" contains "$out" \
         "-w -t nat -A VPN_NAT -j VPN_SITES_NAT"
+    check "firewall: iptables loads with each chain's jump put in" lib_run IPT_LOG="$T/fw-iptables.log" -- '
+        load_settings
+        fake_iptables() { printf "%s\n" "$*" >>"$IPT_LOG"; [[ " $* " != *" -C "* ]]; }
+        GROUP_POOLS=(); ipt_family_rules fake_iptables icmp 192.168.255.0/24'
+    out=$(cat "$T/fw-iptables.log" 2>&1)
+    check "firewall: iptables drops CrowdSec's bans after the blocklist and before the input rules" \
+        matches "$out" 'INPUT 1 -j VPN_INPUT.*INPUT 1 -j VPN_CROWDSEC.*INPUT 1 -j VPN_BLOCK'
+    check "firewall: iptables narrows restricted clients before the policy" \
+        matches "$out" 'FORWARD 1 -j VPN_FORWARD.*FORWARD 1 -j VPN_ROUTES'
     out=$(lib_run -- 'load_settings
         fake_iptables() { printf "%s\n" "$*"; }
         ipt_source_check fake_iptables')
@@ -976,8 +1049,164 @@ unit_firewall() {
         load_settings; resolve_route_restriction; [[ $RESTRICT_ENABLED == true ]]'
     check "firewall: no auto restriction in full tunnel" lib_run FW_BACKEND=nftables -- '
         load_settings; resolve_route_restriction; [[ $RESTRICT_ENABLED == false ]]'
-    check_fails "firewall: restriction needs nftables" lib_run RESTRICT_TO_ROUTES=true FW_BACKEND=iptables -- '
-        load_settings; resolve_route_restriction'
+    check "firewall: restriction runs on legacy iptables through its own script" lib_run \
+        RESTRICT_TO_ROUTES=true FW_BACKEND=iptables -- '
+        load_settings; resolve_route_restriction
+        [[ $RESTRICT_ENABLED == true && $OCSERV_FW_SCRIPT == /usr/local/libexec/ocserv-docker/route-restriction ]]'
+    check "firewall: auto restriction in split mode on legacy iptables" lib_run TUNNEL_MODE=split-include \
+        TUNNEL_ROUTES=10.0.0.0/8 FW_BACKEND=iptables -- 'load_settings; resolve_route_restriction; [[ $RESTRICT_ENABLED == true ]]'
+    check "firewall: nftables keeps ocserv's own firewall script" lib_run FW_BACKEND=nftables -- '
+        load_settings; resolve_route_restriction; [[ -z ${OCSERV_FW_SCRIPT:-} ]]'
+    unit_route_restriction
+}
+
+# unit_route_restriction runs the route-restriction script with fake
+# iptables-legacy and ip6tables-legacy commands, which log their arguments
+# and list no chain.
+unit_route_restriction() {
+    local bin=$T/route-bin log script=$LIB/../../libexec/ocserv-docker/route-restriction
+    mkdir -p "$bin"
+    printf '%s\n' '#!/bin/bash' 'printf "%s %s\n" "${0##*/}" "$*" >>"$ROUTE_LOG"' >"$bin/iptables-legacy"
+    cp "$bin/iptables-legacy" "$bin/ip6tables-legacy"
+    chmod +x "$bin/iptables-legacy" "$bin/ip6tables-legacy"
+    : >"$T/route.log"
+    ROUTE_LOG=$T/route.log PATH="$bin:$PATH" REASON=connect DEVICE=vpns0 OCSERV_RESTRICT_TO_ROUTES=1 \
+        OCSERV_ROUTES=10.0.0.0/255.0.0.0 OCSERV_ROUTES4=10.0.0.0/255.0.0.0 \
+        OCSERV_NO_ROUTES4=10.9.0.0/255.255.0.0 OCSERV_DNS4=10.0.0.53 bash "$script" >/dev/null 2>&1
+    log=$(cat "$T/route.log")
+    check "route restriction: a connect makes the client's chain" contains "$log" \
+        "iptables-legacy -w -N VPN_RR_vpns0"
+    check "route restriction: DNS goes on to the policy" contains "$log" \
+        "-A VPN_RR_vpns0 -d 10.0.0.53 -p udp --dport 53 -m conntrack --ctstate NEW -j RETURN"
+    check "route restriction: no-routes are rejected, routes go on to the policy, the rest is rejected" \
+        matches "$log" 'VPN_RR_vpns0 -d 10\.9\.0\.0/255\.255\.0\.0 -j REJECT.*VPN_RR_vpns0 -d 10\.0\.0\.0/255\.0\.0\.0 -j RETURN.*iptables-legacy -w -A VPN_RR_vpns0 -j REJECT'
+    check "route restriction: the client's traffic jumps to its chain" contains "$log" \
+        "iptables-legacy -w -A VPN_ROUTES -i vpns0 -j VPN_RR_vpns0"
+    : >"$T/route.log"
+    ROUTE_LOG=$T/route.log PATH="$bin:$PATH" REASON=connect DEVICE=vpns1 \
+        OCSERV_ALLOW_PORTS="tcp 443 icmp all" bash "$script" >/dev/null 2>&1
+    log=$(cat "$T/route.log")
+    check "route restriction: allowed ports go through the route chain and the rest is rejected" matches "$log" \
+        'VPN_RR_vpns1 -p tcp --dport 443 -j VPN_RT_vpns1.*VPN_RR_vpns1 -p icmp -j VPN_RT_vpns1.*iptables-legacy -w -A VPN_RR_vpns1 -j REJECT'
+    check "route restriction: IPv4's icmp stays out of IPv6's rules" lacks "$log" \
+        "ip6tables-legacy -w -A VPN_RR_vpns1 -p icmp"
+    printf '%s\n' 'touch "$NEXT_RAN"' >"$T/route-next.sh"
+    check "route restriction: a disconnect ends" env ROUTE_LOG="$T/route.log" PATH="$bin:$PATH" \
+        REASON=disconnect DEVICE=vpns0 OCSERV_NEXT_SCRIPT="$T/route-next.sh" NEXT_RAN="$T/route-next.ran" \
+        bash "$script"
+    check "route restriction: a disconnect runs ocserv's next script" test -e "$T/route-next.ran"
+    check_fails "route restriction: an unknown reason is refused" env PATH="$bin:$PATH" REASON=reload \
+        DEVICE=vpns0 bash "$script"
+}
+
+unit_ids() {
+    local out s=$T/ids-settings
+    check "ids: the IDS is off by default" lib_run -- 'load_settings; [[ $IDS_ENABLED == false ]]'
+    check "ids: the alert filters take their defaults" lib_run -- '
+        load_settings; [[ $IDS_ALERT_PRIORITY == 1 && $IDS_GROUP_MINUTES == 10 && -z ${IDS_SKIP_FAMILIES:-} ]]'
+    lib_run STATE="$s" -- 'load_settings; write_settings_state "$STATE"'
+    check "ids: turning the IDS on waits for the next start" has_line "$s" $'IDS_ENABLED\tstart\tdefault\tfalse'
+    check "ids: the alert filters change with a reload, from their defaults" has_line "$s" \
+        $'IDS_GROUP_MINUTES\treload\tdefault\t10'
+    check "ids: alert filters set with the panel load" lib_run PANEL_ENABLED=true IDS_ALERT_PRIORITY=2 \
+        IDS_SKIP_FAMILIES='ET INFO, gpl attack_response' IDS_GROUP_MINUTES=0 -- 'load_panel_settings; load_settings'
+    check "ids: the longest grouping window loads" lib_run PANEL_ENABLED=true \
+        IDS_GROUP_MINUTES=18446744073709551615 -- 'load_settings'
+    check_fails "ids: a grouping window past 64 bits stops the start" lib_run PANEL_ENABLED=true \
+        IDS_GROUP_MINUTES=18446744073709551616 -- 'load_settings'
+    check_fails "ids: a grouping window with a unit stops the start" lib_run PANEL_ENABLED=true \
+        IDS_GROUP_MINUTES=10m -- 'load_settings'
+    check_fails "ids: a priority past 4 stops the start" lib_run PANEL_ENABLED=true \
+        IDS_ALERT_PRIORITY=5 -- 'load_settings'
+    check_fails "ids: a family of one word stops the start" lib_run PANEL_ENABLED=true \
+        IDS_SKIP_FAMILIES=ET -- 'load_settings'
+    check_fails "ids: a family of three words stops the start" lib_run PANEL_ENABLED=true \
+        IDS_SKIP_FAMILIES='ET INFO extra' -- 'load_settings'
+    check_fails "ids: alert filters set without the panel stop the start" lib_run \
+        IDS_ALERT_PRIORITY=2 -- 'load_panel_settings; load_settings'
+    check "ids: alert filters the panel stored load while the panel is off" lib_run \
+        CONFIG_DIR="$T/ids-config" -- '
+        mkdir -p "$CONFIG_DIR/panel"; printf "IDS_GROUP_MINUTES=5\n" >"$CONFIG_DIR/panel/settings.env"
+        load_panel_settings; load_settings; [[ $IDS_GROUP_MINUTES == 5 ]]'
+    out=$(lib_run IDS_ENABLED=true -- 'load_settings
+        fake_iptables() { printf "%s\n" "$*"; }
+        ipt_ids_rules fake_iptables')
+    check "ids: iptables copies each packet from a tunnel" contains "$out" \
+        "-w -t raw -A VPN_IDS_IN -i vpns+ -j NFLOG --nflog-group 8"
+    check "ids: iptables marks each packet from a tunnel" contains "$out" \
+        "-w -t mangle -A VPN_IDS_MARK -i vpns+ -j MARK --or-mark 0x8000000"
+    check "ids: iptables copies each packet to a tunnel that no tunnel sent" contains "$out" \
+        "-w -t mangle -A VPN_IDS_OUT -o vpns+ -m mark ! --mark 0x8000000/0x8000000 -j NFLOG --nflog-group 8"
+    out=$(lib_run -- 'load_settings
+        fake_iptables() { printf "%s\n" "$*"; }
+        ipt_ids_rules fake_iptables')
+    check "ids: iptables copies no packet while the IDS is off" lacks "$out" "NFLOG"
+    # The fake IPv4 command writes to a file, since apply_iptables discards
+    # the source check's output, and fails each -C so each chain's jump goes
+    # in; the IPv6 one writes nothing, so the order seen is one family's.
+    check "ids: the iptables rules load with the IDS on" lib_run IDS_ENABLED=true \
+        CONF_V4_NET=192.168.255.0/24 CONF_V6_NET= PANEL_FW_PORT= PORTAL_FW_PORT= METRICS_FW_PORT= \
+        IPT_LOG="$T/ids-iptables.log" -- 'load_settings
+        iptables-legacy() { printf "%s\n" "$*" >>"$IPT_LOG"; [[ " $* " != *" -C "* ]]; }
+        ip6tables-legacy() { :; }
+        GROUP_POOLS=(); apply_iptables'
+    out=$(cat "$T/ids-iptables.log" 2>&1)
+    check "ids: iptables copies a packet from a tunnel before the source check can drop it" matches "$out" \
+        'raw -I PREROUTING 1 -j VPN_SPOOF.*raw -I PREROUTING 1 -j VPN_IDS_IN'
+    out=$(lib_run IDS_ENABLED=true -- 'load_settings; nft_filter_ruleset')
+    check "ids: each packet from a tunnel is copied before any rule drops it" contains "$out" \
+        $'type filter hook prerouting priority raw; policy accept;\n        iifname "vpns*" log group 8'
+    check "ids: a packet between two clients is copied once" contains "$out" \
+        'oifname "vpns*" iifname != "vpns*" log group 8'
+    out=$(lib_run -- 'load_settings; nft_filter_ruleset')
+    check "ids: no packet is copied while the IDS is off" lacks "$out" "log group 8"
+    out=$(lib_run IDS_RUNTIME_DIR=/run/ocserv/suricata CONF_V4_NET=192.168.255.0/24 \
+        CONF_V6_NET=fd3e:7a0c:5b19::/48 -- 'GROUP_POOLS=(10.20.0.0/24); suricata_config')
+    check "ids: the VPN pools are Suricata's home network" contains "$out" \
+        'HOME_NET: "[192.168.255.0/24,fd3e:7a0c:5b19::/48,10.20.0.0/24]"'
+    check "ids: everything else is the external network" contains "$out" 'EXTERNAL_NET: "!$HOME_NET"'
+    check "ids: Suricata reads NFLOG group 8" contains "$out" $'nflog:\n  - group: 8'
+    check "ids: alerts go to the socket in the runtime directory" contains "$out" \
+        'filename: /run/ocserv/suricata/alerts/alerts.sock'
+    check "ids: the rules come from the runtime directory" contains "$out" \
+        'default-rule-path: /run/ocserv/suricata/rules'
+    check "ids: Suricata opens no command socket" contains "$out" $'unix-command:\n  enabled: no'
+    check "ids: each connection is inspected whole, within the memory caps" contains "$out" \
+        $'  memcap: 64 MiB\n  checksum-validation: yes\n  reassembly:\n    memcap: 256 MiB\n    depth: 0\n'
+    check "ids: each HTTP body is inspected whole" contains "$out" \
+        $'request-body-limit: 0\n          response-body-limit: 0\n'
+    out=$(lib_run IDS_RUNTIME_DIR=/run/ocserv/suricata CONF_V4_NET=192.168.255.0/24 CONF_V6_NET= -- '
+        GROUP_POOLS=(); suricata_config')
+    check "ids: without IPv6 the home network is the IPv4 pool" contains "$out" 'HOME_NET: "[192.168.255.0/24]"'
+    # Suricata's version, and install without the owners and modes, which
+    # the test's account cannot always give; the smoke test runs the real
+    # ones.
+    local stubs='
+        suricata() { printf "This is Suricata version 8.0.8 RELEASE\n"; }
+        install() {
+            local -a kept=()
+            while (($# > 0)); do
+                case $1 in -o | -g | -m) shift 2 ;; *) kept+=("$1"); shift ;; esac
+            done
+            command install "${kept[@]}"
+        }
+        GROUP_POOLS=()'
+    out=$(lib_run IDS_ENABLED=true CONF_V4_NET=192.168.255.0/24 RUNTIME_DIR="$T/ids-run" -- "$stubs"'
+        ocpanel() { [[ $1 == ids-unpack ]] && return 3; }
+        load_settings; prepare_dirs; prepare_ids
+        printf "version %s\n" "$SURICATA_VERSION"
+        [[ -f $IDS_RUNTIME_DIR/suricata.yaml && -d $IDS_RUNTIME_DIR/alerts && -d $IDS_RUNTIME_DIR/log ]]
+        printf "rules %s bytes\n" "$(wc -c <"$IDS_RUNTIME_DIR/rules/emerging-all.rules")"' 2>&1)
+    check "ids: the start reads Suricata's version" contains "$out" "version 8.0.8"
+    check "ids: a first start leaves Suricata an empty rules file" contains "$out" "rules 0 bytes"
+    check "ids: a first start says Suricata waits for its rules" contains "$out" \
+        "Suricata starts without rules until the first download"
+    out=$(lib_run IDS_ENABLED=true CONF_V4_NET=192.168.255.0/24 RUNTIME_DIR="$T/ids-run-broken" -- \
+        "$stubs"'
+        ocpanel() { return 1; }
+        load_settings; prepare_dirs; prepare_ids' 2>&1) && out="started: $out"
+    check "ids: rules that cannot be unpacked stop the start" contains "$out" \
+        "rules kept in $T/config/ids could not be unpacked"
 }
 
 unit_networks() {
@@ -1076,14 +1305,16 @@ unit_session_hook() {
     out=$("${run[@]}" IP_REAL=192.0.2.1 sh "$hook" 2>&1)
     check "session hook: an address off the blocklist connects" contains "$out" \
         "user alex connected from 192.0.2.1"
-    check "session hook: a connect brings the site rules up to date" has_line "$T/hook-sync" connect
+    check "session hook: a connect brings the firewall policy up to date" has_line "$T/hook-sync" connect
     check "session hook: a disconnect passes" "${run[@]}" REASON=disconnect sh "$hook"
-    check "session hook: a disconnect brings the site rules up to date" has_line "$T/hook-sync" disconnect
-    check "session hook: a failed site sync never refuses the session" \
+    check "session hook: a disconnect brings the firewall policy up to date" has_line "$T/hook-sync" disconnect
+    check_fails "session hook: a failed policy sync at connect refuses the session" \
         "${run[@]}" SYNC_FAILS=1 IP_REAL=192.0.2.1 sh "$hook"
     out=$("${run[@]}" SYNC_FAILS=1 IP_REAL=192.0.2.1 sh "$hook" 2>&1) || true
-    check "session hook: a failed site sync is logged" contains "$out" \
-        "the firewall did not take in this connect for the site-to-site rules"
+    check "session hook: a refused session says why" contains "$out" \
+        "the firewall policy could not take in this session, so it is refused"
+    check "session hook: a failed policy sync at disconnect is only logged" \
+        "${run[@]}" SYNC_FAILS=1 REASON=disconnect sh "$hook"
     : >"$T/hook-sync"
     check_fails "session hook: an address on the blocklist is refused" \
         "${run[@]}" IP_REAL=203.0.113.9 sh "$hook"
@@ -1126,15 +1357,29 @@ run_unit() {
         unit_render_radius unit_render_oidc unit_render_overrides unit_render_auth \
         unit_render_extra_config unit_render_quotas \
         unit_panel_settings unit_group_pools \
-        unit_session_hook unit_validation unit_helpers unit_firewall unit_networks unit_legacy; do
+        unit_session_hook unit_validation unit_helpers unit_firewall unit_ids unit_networks unit_legacy; do
         section "$unit"
     done
 }
 
 readonly CLIENT_IMAGE=alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 readonly DEBIAN_CLIENT_IMAGE=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+# The published 2.1.0 image, which the upgrade across versions starts from.
+readonly PREVIOUS_IMAGE=docker.io/markusmcnugen/openconnect@sha256:be407d9e7a6b8985e7cf65b3f865f3983a103517fc9d48f8195819cb45483bbb
+# The scanners the security mode runs, each pinned to the image checked with.
+readonly TRIVY_IMAGE=docker.io/aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+readonly ZAP_IMAGE=ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
+readonly TESTSSL_IMAGE=docker.io/drwetter/testssl.sh:3.2@sha256:4d416222ad11e88e16c715e99ebb159a8f535e2f052dd722099e0a3955202e82
+# The security mode's network takes a private range no smoke network takes.
+readonly SECURITY_SUBNET=10.89.91.0/24
+# testssl.sh findings a test instance has by design: its certificates come
+# from the image's own CA, which no client trusts unaided and which offers no
+# revocation list or OCSP responder, and that caps the grade; the panel and
+# the portal answer / with a redirect to their sign-in pages.
+readonly TESTSSL_ACCEPTED="cert_chain_of_trust cert_revocation overall_grade HTTP_status_code"
 readonly SMOKE_ID=ocsmoke$$
 readonly SMOKE_NET=$SMOKE_ID-net
+readonly SECURITY_NET=$SMOKE_ID-security
 # A documentation range of RFC 5737, which belongs to no country and to no
 # private range, for a client the country rules judge. docker-sftp's tests
 # take 198.51.100.0/24 on the same test host, and podman lets one network
@@ -1208,18 +1453,19 @@ smoke_cleanup() {
 # start_server <name> [<var>=<value>...] starts the image on a fresh config
 # volume, unless the volume <name>-config already exists, which is then reused.
 # The container joins ON_NET when that is set, else SMOKE_NET, at the address
-# AT_IP when that is set.
+# AT_IP when that is set, and mounts MOUNT, as -v takes it, when that is set.
 start_server() {
     local name=$SMOKE_ID-$1 var
-    local -a envs=(-e "SRV_CN=$name") at=()
+    local -a envs=(-e "SRV_CN=$name") at=() mount=()
     shift
     for var in "$@"; do
         envs+=(-e "$var")
     done
     [[ -n ${AT_IP:-} ]] && at=(--ip "$AT_IP")
+    [[ -n ${MOUNT:-} ]] && mount=(-v "$MOUNT")
     "$ENGINE" volume inspect "$name-config" >/dev/null 2>&1 || "$ENGINE" volume create "$name-config" >/dev/null
     "$ENGINE" run -d --name "$name" --hostname "$name" --network "${ON_NET:-$SMOKE_NET}" "${at[@]}" \
-        "${SERVER_FLAGS[@]}" -v "$name-config:/config" "${envs[@]}" "$IMAGE" >/dev/null
+        "${SERVER_FLAGS[@]}" -v "$name-config:/config" "${mount[@]}" "${envs[@]}" "$IMAGE" >/dev/null
 }
 
 stop_server() {
@@ -1337,20 +1583,27 @@ server_ip() {
 # tunnel's address must match ADDRESS_RE when it is set, else the pool's.
 # With CLIENT_CERT set, the client presents CLIENT_CERT-cert.pem and its key
 # CLIENT_CERT-key.pem; CLIENT_OPTIONS adds openconnect options as they stand.
+# With COOKIE set, the client presents that session cookie, as a finished
+# browser sign-in returns it, instead of a password.
 connect() {
     local client=$1 server=$2 suffix=${3:-} secret=${4:-} user=${5:-$SMOKE_USER} pass=${6:-$SMOKE_PASS}
     local pin ip i line addr input pattern=${ADDRESS_RE:-$VPN_ADDRESS_RE} cert=""
+    local sign_in="--passwd-on-stdin --user='$user'"
     pin=$(pin_of "$server" "$client")
     ip=${VIA:-$(server_ip "$server")}
     input="printf '%s\n' '$pass'"
     if [[ -n $secret ]]; then
         input="printf '%s\n%s\n' '$pass' \"\$(oathtool --totp $secret)\""
     fi
+    if [[ -n ${COOKIE:-} ]]; then
+        input="printf '%s\n' '$COOKIE'"
+        sign_in=--cookie-on-stdin
+    fi
     if [[ -n ${CLIENT_CERT:-} ]]; then
         cert="--certificate='$CLIENT_CERT-cert.pem' --sslkey='$CLIENT_CERT-key.pem'"
     fi
-    "$ENGINE" exec -d "$SMOKE_ID-$client" sh -c "$input | openconnect --passwd-on-stdin \
-        --user='$user' --servercert='pin-sha256:$pin' --interface=tun0 $cert ${CLIENT_OPTIONS:-} \
+    "$ENGINE" exec -d "$SMOKE_ID-$client" sh -c "$input | openconnect $sign_in \
+        --servercert='pin-sha256:$pin' --interface=tun0 $cert ${CLIENT_OPTIONS:-} \
         'https://$ip:4443/$suffix' >/tmp/openconnect.log 2>&1" >/dev/null
     for i in $(seq 1 30); do
         if line=$(client_exec "$client" ip -4 -o addr show dev tun0 2>/dev/null) && [[ -n $line ]]; then
@@ -1392,6 +1645,14 @@ connect_with_cert() {
 # does, with more openconnect options, such as a key file and its passphrase.
 connect_with_options() {
     local CLIENT_OPTIONS=$1
+    shift
+    connect "$@"
+}
+
+# connect_with_cookie <cookie> <client> <server> [...] connects as connect
+# does, presenting the session cookie instead of a password.
+connect_with_cookie() {
+    local COOKIE=$1
     shift
     connect "$@"
 }
@@ -1546,6 +1807,15 @@ smoke_tunnel() {
     check "panel: passkeys bind to the server name" contains "$out" \
         "passkeys: available, bound to $SMOKE_ID-main"
     check_fails "panel: off by default, no ocpanel process" server_exec main pgrep -x ocpanel
+    out=$(server_exec main cat /usr/local/lib/ocserv-docker/settings.sh 2>&1)
+    out=${out#*"readonly PANEL_SETTINGS='"}
+    check "panel: its Settings page changes the entrypoint's panel settings" same_lines \
+        "$(server_exec main ocpanel panel-settings 2>&1)" "$(awk 'NF {print $1}' <<<"${out%%\'*}")"
+    out=$(<"$REPO/patches/ocserv-session-auth-method.patch")
+    out=${out#*'auth_method_name(unsigned int type)'}
+    check "panel: it names each sign-in method ocserv's patch reports" same_lines \
+        "$(server_exec main ocpanel sign-in-methods 2>&1)" \
+        "$(grep -o '"[^"]*"' <<<"${out%%$'\n+}'*}" | tr -d '"' | grep -v -x unknown)"
 
     start_client c1
     start_client c2
@@ -1629,6 +1899,25 @@ smoke_tunnel() {
     check "restart: certificate kept" test "$before" == "$after"
     out=$(server_exec main nft list tables 2>&1)
     check "restart: firewall table loaded once" test "$(count_lines "$out" "table inet vpn_gateway")" == 1
+
+    # renew_daily, which the entrypoint runs once a day, here runs at once
+    # over a marker that says the certificate expires tomorrow.
+    local pin
+    pin=$(pin_of main c1)
+    before=$(server_exec main sha256sum /config/certs/server-cert.pem)
+    out=$(server_exec main bash -c '
+        for module in common settings certs; do
+            source "/usr/local/lib/ocserv-docker/$module.sh"
+        done
+        load_settings
+        marker=$CONFIG_DIR/certs/.generated
+        awk -v soon="$(($(date +%s) + 86400))" "/^expires=/ { print \"expires=\" soon; next } { print }" \
+            "$marker" >"$marker.next" && mv "$marker.next" "$marker" && renew_daily' 2>&1)
+    after=$(server_exec main sha256sum /config/certs/server-cert.pem)
+    check "renewal: a day's check reissues the certificate it issued near expiry" test "$before" != "$after"
+    check "renewal: the reissued certificate keeps the key pin" test "$(pin_of main c1)" == "$pin"
+    check "renewal: the reissue is logged" contains "$out" \
+        "reissued the self-signed server certificate because it expires within 30 days"
     stop_server main
 }
 
@@ -1651,8 +1940,6 @@ smoke_split() {
     check "split: listed route goes into the tunnel" contains "$(route_dev c1 -4 10.99.1.1)" "dev tun0"
     check "split: DNS servers go into the tunnel" contains "$(route_dev c1 -4 9.9.9.9)" "dev tun0"
     check "split: other traffic stays outside" lacks "$(route_dev c1 -4 203.0.113.1)" "dev tun0"
-    out=$(server_exec split nft list tables 2>&1)
-    check "split: ocserv restricts the client to its routes" contains "$out" "table inet ocserv_vpns"
     disconnect c1 >/dev/null
     # ocserv serves the AnyConnect profile to signed-in clients only, from
     # the file the image writes for BACKUP_SERVERS.
@@ -1690,6 +1977,60 @@ smoke_split() {
         "https://$ip:4443/profiles/servers.xml" 2>&1)
     check "split: the profile is not served without a session" lacks "$out" "<HostName>"
     stop_server split
+    split_restriction splitrr nftables
+}
+
+# split_restriction <server> <firewall> starts <server> in split-tunnel mode
+# on the firewall named, nftables or iptables, which restricts clients to
+# their routes by default, with a far web host's address among the routes.
+# A client connects, which puts its rules in the firewall and still runs the
+# session hook, and reaches the far host through the tunnel. What it sends
+# through the tunnel to an address outside its routes, which no host holds,
+# the server rejects: the client sees a refused connection, where a forward
+# would have ended unreachable. The disconnect takes the rules out.
+split_restriction() {
+    local out server=$1 firewall=$2 label="split restriction ($2)" mark=VPN_RR_vpns
+    local far_ip=203.0.113.40 outside=203.0.113.41 server_far=203.0.113.16
+    local -a rules=(iptables-legacy -w -S)
+    if [[ $firewall == nftables ]]; then
+        rules=(nft list tables)
+        mark=ocserv_vpns
+    fi
+    check "$label: the far web host starts" start_far_client "$server-far" "$far_ip" || return 1
+    "$ENGINE" exec -d "$SMOKE_ID-$server-far" sh -c 'while true; do
+        printf "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nfar page\n" | nc -l -p 80
+        done'
+    start_server "$server" "FIREWALL_BACKEND=$firewall" TUNNEL_MODE=split-include \
+        "TUNNEL_ROUTES=10.99.0.0/16,$far_ip/32"
+    check "$label: server starts" wait_ready "$server" || return 1
+    check "$label: the server joins the far network" attach_far "$server" "$server_far" || return 1
+    check "$label: a connect hook logs how each session signs in" log_sign_ins "$server"
+    check "$label: user added" add_user "$server"
+    if out=$(connect c1 "$server"); then
+        pass "$label: a client restricted to its routes connects"
+    else
+        fail "$label: a client restricted to its routes connects" \
+            "$out$(printf '\nthe server log ends:\n')$(server_logs "$server" | tail -n 30)"
+        return 1
+    fi
+    check "$label: the session hook runs behind the restriction" \
+        within 10 logged "$server" "hook: $SMOKE_USER signed in by"
+    out=$(server_exec "$server" "${rules[@]}" 2>&1)
+    check "$label: the client's rules are in the firewall" contains "$out" "$mark"
+    out=$(client_exec c1 curl -sS -m 20 "http://$far_ip/" 2>&1)
+    check "$label: the client reaches its route through the tunnel" contains "$out" "far page"
+    check "$label: the client sends an address outside its routes into the tunnel" \
+        client_exec c1 ip route add "$outside/32" dev tun0
+    out=$(client_exec c1 curl -sS -v -m 20 "http://$outside/" 2>&1)
+    check "$label: the server rejects what the client sends outside its routes" \
+        contains "$out" "Connection refused"
+    disconnect c1 >/dev/null 2>&1
+    check "$label: the disconnect takes the client's rules out" within 10 server_exec "$server" \
+        sh -c 'listed=$("$@") && ! printf "%s\n" "$listed" | grep -F -e "$0"' "$mark" "${rules[@]}"
+    stop_server "$server"
+    "$ENGINE" rm -f "$SMOKE_ID-$server-far" >/dev/null 2>&1
+    "$ENGINE" network inspect "$FAR_NET" >/dev/null 2>&1 && "$ENGINE" network rm "$FAR_NET" >/dev/null 2>&1
+    return 0
 }
 
 smoke_camouflage() {
@@ -1699,6 +2040,11 @@ smoke_camouflage() {
     check "camouflage: user added" add_user hidden
     code=$(client_exec c1 curl -sk -o /dev/null -w '%{http_code}' "https://$(server_ip hidden):4443/" 2>&1)
     check "camouflage: returns 404 without the secret" test "$code" == 404
+    out=$(client_exec c1 curl -sk -D - -o /dev/null "https://$(server_ip hidden):4443/" 2>&1)
+    check "camouflage: the 404 names its content type" contains "$out" "Content-Type: text/html; charset=utf-8"
+    check "camouflage: the 404 sends strict transport security" contains "$out" \
+        "Strict-Transport-Security: max-age=31536000"
+    check "camouflage: the 404 sends the resource policy" contains "$out" "Cross-Origin-Resource-Policy: same-origin"
     if out=$(connect c1 hidden "?smokesecret"); then
         pass "camouflage: client with the secret connects"
     else
@@ -1851,6 +2197,71 @@ smoke_panel_codes() {
     stop_server codes
 }
 
+# panel_json <server> <client> <path> prints the panel's answer to the
+# signed-in client's request for <path>, with the client's cookie jar and CA
+# from panel_sign_in.
+panel_json() {
+    client_exec "$2" curl -sS -m 20 --cacert "/tmp/$1-ca.pem" \
+        --resolve "$SMOKE_ID-$1:8443:$(server_ip "$1")" -b "/tmp/$1.jar" \
+        "https://$SMOKE_ID-$1:8443$3"
+}
+
+# panel_json_holds <server> <client> <path> <text> passes when the panel's
+# answer for <path> holds <text>, and else prints the answer.
+panel_json_holds() {
+    local out
+    out=$(panel_json "$1" "$2" "$3" 2>&1)
+    [[ $out == *"$4"* ]] && return 0
+    printf '%s\n' "$out"
+    return 1
+}
+
+# The panel across a restart: the dashboard's first sample and a Live event
+# from before the container stops are there after it starts again, the
+# helper says it saved them as the container stopped and how many it kept at
+# the start, and the saved file is root's alone.
+smoke_panel_restart() {
+    local out admin first event password=smoke-restart-password-1
+    admin=$(server_ip c1)
+    start_server prestart PANEL_ENABLED=true "PANEL_LAN_NETWORKS=$admin/32" PANEL_SAMPLE_SECONDS=2
+    check "panel restart: server starts with the panel on" wait_ready prestart || return 1
+    check "panel restart: user added" add_user prestart
+    check "panel restart: the panel serves" within 30 logged prestart "panel: serving https on port 8443" ||
+        return 1
+    check "panel restart: the first owner sets a password" panel_sign_in prestart c1 "$password" || return 1
+    if out=$(connect c2 prestart); then
+        pass "panel restart: a client connects"
+    else
+        fail "panel restart: a client connects" "$out"
+        return 1
+    fi
+    disconnect c2 >/dev/null 2>&1
+    check "panel restart: Live events shows the connection" within 30 \
+        panel_json_holds prestart c1 /api/events '"kind":"connection"' || return 1
+    out=$(panel_json prestart c1 /api/events 2>&1)
+    event=$(grep -o '"number":[0-9]*,"kind":"connection"' <<<"$out" | head -n 1)
+    out=$(panel_json prestart c1 /api/history 2>&1)
+    first=$(grep -o '"time":\[[0-9]*' <<<"$out")
+    if [[ -z $event || -z $first ]]; then
+        fail "panel restart: the dashboard has a sample and Live events a connection" "$out"
+        return 1
+    fi
+    "$ENGINE" restart "$SMOKE_ID-prestart" >/dev/null
+    check "panel restart: the helper saved the dashboard and Live events as the container stopped" \
+        logged prestart "the dashboard and Live events are saved for the next start"
+    check "panel restart: server starts again" wait_ready prestart || return 1
+    check "panel restart: the start kept them" within 30 \
+        logged prestart "Live events from before the last stop"
+    check "panel restart: the owner signs in again" panel_sign_in prestart c1 "$password" || return 1
+    out=$(panel_json prestart c1 /api/events 2>&1)
+    check "panel restart: Live events keeps the connection from before the restart" contains "$out" "$event"
+    out=$(panel_json prestart c1 /api/history 2>&1)
+    check "panel restart: the dashboard keeps its first sample from before the restart" contains "$out" "$first"
+    out=$(server_exec prestart stat -c '%U %a' /config/panel/history.json 2>&1)
+    check "panel restart: the saved history is root's alone" test "$out" == "root 600"
+    stop_server prestart
+}
+
 # The VPN user portal while ocserv asks every user for a code: a user with a
 # key signs in with the password and a code and sees how to connect; a user
 # without one signs in to a session that can only set up a key, sets one up
@@ -1920,6 +2331,14 @@ smoke_portal() {
         "$base/account/password" 2>&1)
     check "portal: the user changes their password" test "$out" == "303 $base/account?done=password"
     out=$("${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" -d '' "$base/logout" 2>&1)
+    check "portal: a sign-out without the session's token is sent to the sign-in page" \
+        test "$out" == "303 $base/login"
+    out=$("${web[@]}" "$base/account" 2>&1)
+    check "portal: which leaves the session open" contains "$out" "Change password"
+    csrf=${out#*name=\"csrf\" value=\"}
+    csrf=${csrf%%\"*}
+    out=$("${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" \
+        --data-urlencode "csrf=$csrf" "$base/logout" 2>&1)
     check "portal: sign out" test "$out" == "303 $base/login"
     out=$("${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' "$base/" 2>&1)
     check "portal: signed out, the home page sends to the sign-in page" test "$out" == "303 $base/login"
@@ -2101,6 +2520,8 @@ smoke_onboarding() {
     check "onboarding: the user chooses a password" test "$out" == "303 $base/?done=password"
     out=$("${web[@]}" "$base/?done=password" 2>&1)
     check "onboarding: the portal then says the password is set" contains "$out" "Your password is set."
+    csrf=${out#*name=\"csrf\" value=\"}
+    csrf=${csrf%%\"*}
     check "onboarding: and shows how to connect, with the server key's pin" contains "$out" \
         "pin-sha256:$(pin_of onboard c1)"
     if out=$(connect c1 onboard "" "" "$user" "$chosen"); then
@@ -2109,7 +2530,8 @@ smoke_onboarding() {
         fail "onboarding: the user connects to the VPN with the password they chose" "$out"
     fi
     disconnect c1 >/dev/null 2>&1
-    out=$("${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" -d '' "$base/logout" 2>&1)
+    out=$("${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" \
+        --data-urlencode "csrf=$csrf" "$base/logout" 2>&1)
     check "onboarding: sign out of the portal" test "$out" == "303 $base/login"
     out=$("${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" \
         --data-urlencode "name=$user" --data-urlencode "password=$chosen" "$base/login" 2>&1)
@@ -2270,6 +2692,339 @@ smoke_blocklist() {
     check "block: audit log records the block" contains "$out" "blocked $blocked/32 until lifted"
     check "block: audit log records the lifted block" contains "$out" "lifted the block of $blocked/32"
     stop_server block
+}
+
+# start_mock_lapi <decisions> starts a mock of the CrowdSec service the
+# bouncer pulls bans from, as the client lapi on the smoke network, on port
+# 8080. A startup pull with the bouncer key smoke-bouncer-key gets the list
+# of decisions given, and each pull after it /tmp/delta.json once when it is
+# there; the machine smoke-vpn signs in with smoke-machine-password, and
+# each alert it posts goes on a line of /tmp/alerts.json.
+start_mock_lapi() {
+    "$ENGINE" run -d --name "$SMOKE_ID-lapi" --network "$SMOKE_NET" "$CLIENT_IMAGE" sleep 3600 \
+        >/dev/null || return 1
+    check "mock lapi: its tools are installed" \
+        client_exec lapi apk add --no-cache --quiet python3 || return 1
+    printf '%s\n' \
+        'import json, os, http.server' \
+        'def read(name, default):' \
+        '    try:' \
+        '        with open(name) as kept:' \
+        '            return json.load(kept)' \
+        '    except FileNotFoundError:' \
+        '        return default' \
+        'class Lapi(http.server.BaseHTTPRequestHandler):' \
+        '    def answer(self, code, body):' \
+        '        data = json.dumps(body).encode()' \
+        '        self.send_response(code)' \
+        '        self.send_header("Content-Type", "application/json")' \
+        '        self.send_header("Content-Length", str(len(data)))' \
+        '        self.end_headers()' \
+        '        self.wfile.write(data)' \
+        '    def do_GET(self):' \
+        '        if not self.path.startswith("/v1/decisions/stream"):' \
+        '            return self.answer(404, {"message": "no such page"})' \
+        '        if self.headers.get("X-Api-Key") != "smoke-bouncer-key":' \
+        '            return self.answer(403, {"message": "access forbidden"})' \
+        '        if "startup=true" in self.path:' \
+        '            return self.answer(200, {"new": read("/tmp/startup.json", []), "deleted": []})' \
+        '        delta = read("/tmp/delta.json", {"new": [], "deleted": []})' \
+        '        if os.path.exists("/tmp/delta.json"):' \
+        '            os.remove("/tmp/delta.json")' \
+        '        self.answer(200, delta)' \
+        '    def do_POST(self):' \
+        '        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))' \
+        '        if self.path == "/v1/watchers/login":' \
+        '            if body.get("machine_id") == "smoke-vpn" and body.get("password") == "smoke-machine-password":' \
+        '                return self.answer(200, {"code": 200, "expire": "2099-01-01T00:00:00Z", "token": "smoke-token"})' \
+        '            return self.answer(403, {"message": "incorrect Username or Password"})' \
+        '        if self.headers.get("Authorization") != "Bearer smoke-token":' \
+        '            return self.answer(401, {"message": "cookie token is empty"})' \
+        '        if self.path == "/v1/allowlists/check":' \
+        '            return self.answer(200, {"results": []})' \
+        '        if self.path == "/v1/alerts":' \
+        '            with open("/tmp/alerts.json", "a") as kept:' \
+        '                kept.write(json.dumps(body) + "\n")' \
+        '            return self.answer(201, ["1"])' \
+        '        self.answer(404, {"message": "no such page"})' \
+        'http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Lapi).serve_forever()' |
+        "$ENGINE" exec -i "$SMOKE_ID-lapi" sh -c 'cat > /tmp/lapi.py' || return 1
+    printf '%s\n' "$1" | "$ENGINE" exec -i "$SMOKE_ID-lapi" sh -c 'cat > /tmp/startup.json' || return 1
+    "$ENGINE" exec -d "$SMOKE_ID-lapi" sh -c 'python3 /tmp/lapi.py >/tmp/lapi.log 2>&1'
+    check "mock lapi: it listens" within 20 client_exec lapi sh -c 'netstat -ltn | grep -q ":8080 "'
+}
+
+# CrowdSec: the panel pulls a mock LAPI's bans into the firewall's sets, so
+# the VPN's port drops a banned client, leaves out a decision that is not a
+# ban, lifts a ban the LAPI deletes, reports an automatic block as an alert
+# carrying a ban, and keeps the bouncer key out of /config.
+smoke_crowdsec() {
+    local out admitted banned failing lapi base=https://$SMOKE_ID-cs:8443 password=smoke-cs-password-1
+    admitted=$(server_ip c1)
+    banned=$(server_ip c2)
+    failing=$(server_ip c3)
+    start_mock_lapi "$(printf '[%s,%s,%s]' \
+        "{\"id\":1,\"origin\":\"cscli\",\"type\":\"ban\",\"scope\":\"Ip\",\"value\":\"$banned\",\"duration\":\"1h0m0s\",\"scenario\":\"smoke ban\"}" \
+        '{"id":2,"origin":"lists","type":"ban","scope":"Range","value":"203.0.113.0/28","duration":"1h0m0s","scenario":"smoke list"}' \
+        '{"id":3,"origin":"cscli","type":"captcha","scope":"Ip","value":"198.51.100.99","duration":"1h0m0s","scenario":"smoke captcha"}')" ||
+        return 1
+    lapi=$(server_ip lapi)
+    # A ban score of 20 bans c3 after two wrong passwords, and one ban makes an
+    # automatic block, which the bouncer reports.
+    start_server cs PANEL_ENABLED=true "PANEL_LAN_NETWORKS=$admitted/32" MAX_BAN_SCORE=20 \
+        PANEL_BLOCK_AFTER_BANS=1 "CROWDSEC_LAPI_URL=http://$lapi:8080" CROWDSEC_BOUNCER_KEY=smoke-bouncer-key \
+        CROWDSEC_MACHINE_ID=smoke-vpn CROWDSEC_MACHINE_PASSWORD=smoke-machine-password CROWDSEC_POLL_SECONDS=2
+    check "crowdsec: server starts with the bouncer set" wait_ready cs || return 1
+    check "crowdsec: the panel serves" within 30 logged cs "panel: serving https on port 8443" || return 1
+    check "crowdsec: user added" add_user cs
+    check "crowdsec: the bouncer loads the LAPI's address ban" within 30 \
+        server_exec cs sh -c "nft list set inet vpn_gateway crowdsec4 | grep -q '$banned'"
+    out=$(server_exec cs nft list set inet vpn_gateway crowdsec4 2>&1)
+    check "crowdsec: the bouncer loads the LAPI's range ban" contains "$out" "203.0.113.0/28"
+    check "crowdsec: each ban carries a timeout" matches "$out" "$banned timeout"
+    check "crowdsec: a decision that is not a ban stays out" lacks "$out" "198.51.100.99"
+    check_fails "crowdsec: the VPN refuses the banned c2" connect c2 cs
+    disconnect c2 >/dev/null 2>&1
+    printf '%s\n' \
+        "{\"new\":[],\"deleted\":[{\"id\":1,\"origin\":\"cscli\",\"type\":\"ban\",\"scope\":\"Ip\",\"value\":\"$banned\",\"duration\":\"-1s\",\"scenario\":\"smoke ban\"}]}" |
+        "$ENGINE" exec -i "$SMOKE_ID-lapi" sh -c 'cat > /tmp/delta.json'
+    check "crowdsec: a ban the LAPI deletes is lifted" within 30 \
+        server_exec cs sh -c "! nft list set inet vpn_gateway crowdsec4 | grep -q '$banned'"
+    if out=$(connect c2 cs); then
+        pass "crowdsec: c2 connects once its ban is lifted"
+    else
+        fail "crowdsec: c2 connects once its ban is lifted" "$out"
+    fi
+    disconnect c2 >/dev/null 2>&1
+    check_fails "crowdsec: a wrong password is refused" connect c3 cs "" "" "$SMOKE_USER" wrong-password-1
+    disconnect c3 >/dev/null 2>&1
+    check_fails "crowdsec: a second wrong password is refused" connect c3 cs "" "" "$SMOKE_USER" wrong-password-2
+    disconnect c3 >/dev/null 2>&1
+    check "crowdsec: the automatic block is reported to the LAPI" within 60 \
+        client_exec lapi sh -c "grep -q 'ocpanel/vpn-sign-in-bans' /tmp/alerts.json && grep -q '$failing' /tmp/alerts.json"
+    out=$(client_exec lapi cat /tmp/alerts.json 2>&1)
+    check "crowdsec: the report carries a ban of the block's length" contains "$out" '"duration": "86400s"'
+    check "crowdsec: server signs the admin in" panel_sign_in cs c1 "$password"
+    out=$(client_exec c1 curl -sS -m 20 --cacert /tmp/cs-ca.pem --resolve "$SMOKE_ID-cs:8443:$(server_ip cs)" \
+        -b /tmp/cs.jar "$base/bans" 2>&1)
+    check "crowdsec: the Bans page shows the bouncer" contains "$out" \
+        "Pulls bans from http://$lapi:8080 every 2 s. Reports automatic blocks as machine smoke-vpn."
+    check "crowdsec: the Bans page reports the block it sent" contains "$out" "Reported the block of $failing"
+    check_fails "crowdsec: no file under /config holds the bouncer key" \
+        server_exec cs grep -rq smoke-bouncer-key /config
+    stop_server cs
+    "$ENGINE" rm -f "$SMOKE_ID-lapi" >/dev/null 2>&1
+}
+
+# ids_events_hold <server> <client> <text> passes when the panel's Live events
+# data, as the page's script reads it, holds the text.
+ids_events_hold() {
+    local out
+    out=$(client_exec "$2" curl -sS -m 20 --cacert "/tmp/$1-ca.pem" \
+        --resolve "$SMOKE_ID-$1:8443:$(server_ip "$1")" -b "/tmp/$1.jar" \
+        "https://$SMOKE_ID-$1:8443/api/events" 2>&1)
+    contains "$out" "$3"
+}
+
+# Intrusion detection: with IDS_ENABLED the server downloads ET Open at start
+# and Suricata, running as its own account, loads it. c2 fetches a page
+# reading uid=0(root) from a host on the far network through the tunnel,
+# which ET Open's sid 2100498, of priority 2, matches: the alert shows on
+# Live events with the VPN user and, with IDS_ALERT_PRIORITY=2 and every
+# alert sent alone, reaches an owner's webhook, until the owner mutes the
+# signature. Without the panel the alert reaches the container log as one
+# line. smoke_iptables runs the same alert through legacy iptables.
+smoke_ids() {
+    local out csrf ip admin pid base=https://$SMOKE_ID-ids:8443 password=smoke-ids-password-1
+    local far_ip=203.0.113.31 token=smoke-ids-hook-4q2r
+    local signature="GPL ATTACK_RESPONSE id check returned root"
+    admin=$(server_ip c1)
+    check "ids: the far web host starts" start_far_client idsfar "$far_ip" || return 1
+    "$ENGINE" exec -d "$SMOKE_ID-idsfar" sh -c 'while true; do
+        printf "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 39\r\nConnection: close\r\n\r\nuid=0(root) gid=0(root) groups=0(root)\n" | nc -l -p 80
+        done'
+    start_server ids PANEL_ENABLED=true "PANEL_LAN_NETWORKS=$admin/32" IDS_ENABLED=true \
+        IDS_ALERT_PRIORITY=2 IDS_GROUP_MINUTES=0
+    check "ids: server starts with intrusion detection on" wait_ready ids || return 1
+    check "ids: the server joins the far network" attach_far ids 203.0.113.13 || return 1
+    check "ids: the panel serves" within 30 logged ids "panel: serving https on port 8443" || return 1
+    check "ids: the server downloads and checks ET Open" within 300 logged ids "downloaded and checked" ||
+        return 1
+    check "ids: Suricata loads the rules" within 300 logged ids "rule reload complete" || return 1
+    pid=$(server_exec ids cat /run/ocserv/suricata/suricata.pid 2>&1)
+    out=$(server_exec ids cat "/proc/$pid/status" 2>&1)
+    check "ids: Suricata runs as its own account" matches "$out" $'Uid:\t[1-9][0-9]*\t'
+    check "ids: Suricata keeps only NET_ADMIN" matches "$out" $'CapEff:\t0000000000001000'
+    note "ids: Suricata's memory with the rules loaded: $(grep -E '^Vm(RSS|HWM)' <<<"$out" | tr -s '\t\n' '  ')"
+    note "ids: the container's memory: $(server_exec ids cat /sys/fs/cgroup/memory.current 2>&1) bytes"
+    check "ids: the rules archive is kept in /config" server_exec ids test -s /config/ids/emerging-all.rules.tar.gz
+    check "ids: the first owner sets a password" panel_sign_in ids c1 "$password" || return 1
+    check "ids: user added" add_user ids
+    ip=$(server_ip ids)
+    local -a web=(client_exec c1 curl -sS -m 30 --cacert /tmp/ids-ca.pem
+        --resolve "$SMOKE_ID-ids:8443:$ip" -b /tmp/ids.jar -c /tmp/ids.jar)
+    "$ENGINE" exec -d "$SMOKE_ID-c1" sh -c \
+        '(sleep 3; printf "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") | nc -l -p 8099 >/tmp/ids-hook.txt 2>&1'
+    out=$("${web[@]}" "$base/alerts" 2>&1)
+    csrf=${out#*name=\"csrf\" value=\"}
+    csrf=${csrf%%\"*}
+    out=$("${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" \
+        --data-urlencode "csrf=$csrf" --data-urlencode kind=webhook \
+        --data-urlencode "url=http://$admin:8099/hook/$token" "$base/alerts/channels" 2>&1)
+    check "ids: an owner adds a webhook" test "$out" == "303 $base/alerts?done=added"
+    if out=$(connect c2 ids); then
+        pass "ids: c2 connects"
+    else
+        fail "ids: c2 connects" "$out"
+        return 1
+    fi
+    out=$(client_exec c2 curl -sS -m 20 "http://$far_ip/" 2>&1)
+    check "ids: c2 fetches the page through the tunnel" contains "$out" "uid=0(root)"
+    check "ids: Live events shows the alert" within 30 ids_events_hold ids c1 "$signature"
+    out=$("${web[@]}" "$base/api/events" 2>&1)
+    check "ids: the alert names the VPN user" matches "$out" "\"kind\":\"intrusion\"[^}]*\"name\":\"$SMOKE_USER\""
+    check "ids: the alert names its signature ID" contains "$out" "Signature 2100498"
+    check "ids: the webhook gets the alert" within 60 client_exec c1 grep -q "Priority 2: $SMOKE_USER" \
+        /tmp/ids-hook.txt
+    out=$(client_exec c1 cat /tmp/ids-hook.txt 2>&1)
+    check "ids: the alert names its signature" contains "$out" "$signature"
+    check "ids: the alert's subject names it an intrusion alert" contains "$out" ": intrusion alert"
+    out=$("${web[@]}" "$base/events?kind=intrusion" 2>&1)
+    csrf=${out#*name=\"csrf\" value=\"}
+    csrf=${csrf%%\"*}
+    out=$("${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" \
+        --data-urlencode "csrf=$csrf" --data-urlencode sid=2100498 --data-urlencode kind=intrusion \
+        "$base/events/mute" 2>&1)
+    check "ids: an owner mutes the signature" test "$out" == "303 $base/events?kind=intrusion&done=muted"
+    out=$("${web[@]}" "$base/events?kind=intrusion" 2>&1)
+    check "ids: Live events hides the muted alert" lacks "$out" "Signature 2100498"
+    out=$("${web[@]}" "$base/events?kind=intrusion&muted=show" 2>&1)
+    check "ids: Live events shows it on request, marked muted" contains "$out" ">Muted</span>"
+    "$ENGINE" exec -d "$SMOKE_ID-c1" sh -c \
+        '(sleep 3; printf "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") | nc -l -p 8099 >/tmp/ids-hook-2.txt 2>&1'
+    client_exec c2 curl -sS -m 20 -o /dev/null "http://$far_ip/" >/dev/null 2>&1
+    check "ids: a muted alert still reaches Live events" within 30 ids_alerts_at_least ids c1 2
+    sleep 15
+    out=$(client_exec c1 cat /tmp/ids-hook-2.txt 2>&1)
+    check "ids: a muted alert stays off the alert channels" lacks "$out" "$signature"
+    # A request of its own ends the listener no alert reached, freeing c1's
+    # port 8099 for the sections after this one.
+    client_exec c1 curl -sS -m 10 -o /dev/null "http://127.0.0.1:8099/" >/dev/null 2>&1
+    out=$(server_exec ids cat /config/panel/audit.log 2>&1)
+    check "ids: the mute is audited" contains "$out" "muted signature 2100498, $signature"
+    disconnect c2 >/dev/null 2>&1
+    stop_server ids
+    start_server idslog IDS_ENABLED=true
+    check "ids: a server without the panel starts with intrusion detection on" wait_ready idslog || return 1
+    check "ids: it joins the far network" attach_far idslog 203.0.113.14 || return 1
+    check "ids: without the panel Suricata loads the rules" within 300 logged idslog "rule reload complete" ||
+        return 1
+    check "ids: user added without the panel" add_user idslog
+    if out=$(connect c2 idslog); then
+        pass "ids: c2 connects without the panel"
+    else
+        fail "ids: c2 connects without the panel" "$out"
+        return 1
+    fi
+    client_exec c2 curl -sS -m 20 -o /dev/null "http://$far_ip/" >/dev/null 2>&1
+    check "ids: without the panel the alert reaches the container log" within 30 logged idslog \
+        "ids: alert, priority 2, signature 2100498: $signature (Potentially Bad Traffic); TCP $far_ip:80 -> "
+    disconnect c2 >/dev/null 2>&1
+    stop_server idslog
+    "$ENGINE" rm -f "$SMOKE_ID-idsfar" >/dev/null 2>&1
+    "$ENGINE" network inspect "$FAR_NET" >/dev/null 2>&1 && "$ENGINE" network rm "$FAR_NET" >/dev/null 2>&1
+    return 0
+}
+
+# ids_alerts_at_least <server> <client> <count> passes when the panel's Live
+# events data holds at least that many alerts of sid 2100498.
+ids_alerts_at_least() {
+    local out
+    out=$(client_exec "$2" curl -sS -m 20 --cacert "/tmp/$1-ca.pem" \
+        --resolve "$SMOKE_ID-$1:8443:$(server_ip "$1")" -b "/tmp/$1.jar" \
+        "https://$SMOKE_ID-$1:8443/api/events" 2>&1)
+    (($(grep -o 'Signature 2100498' <<<"$out" | wc -l) >= $3))
+}
+
+# Legacy iptables, which the container falls back to on kernels without
+# nf_tables, forced here: c2, banned by a mock CrowdSec service, is refused
+# while the bouncer's ipset set holds it and connects once the ban is
+# deleted, a country rule allowing only US drops the far host, in no
+# country, and counts it, and Suricata, given the tunnels' packets by the
+# firewall's log copies, alerts on the far host's page reading
+# uid=0(root). Then a site rule written by hand puts its destination in
+# the policy's ipset set, through which a client reaches the site, and a
+# split-tunnel client restricted to its routes reaches them and is refused
+# the rest. The host must have loaded the kernel modules the fallback
+# needs, since rootless podman cannot load them.
+smoke_iptables() {
+    local out tried module admin banned lapi far_ip=203.0.113.32 password=smoke-ipt-password-1
+    local signature="GPL ATTACK_RESPONSE id check returned root"
+    out=$(client_exec c1 cat /proc/modules 2>&1)
+    for module in iptable_mangle iptable_raw xt_TCPMSS xt_NFLOG xt_multiport xt_set ip_set_hash_net; do
+        check "iptables: the host has loaded $module" contains "$out" "$module " || return 1
+    done
+    admin=$(server_ip c1)
+    banned=$(server_ip c2)
+    start_mock_lapi "[{\"id\":1,\"origin\":\"cscli\",\"type\":\"ban\",\"scope\":\"Ip\",\"value\":\"$banned\",\"duration\":\"1h0m0s\",\"scenario\":\"smoke ban\"}]" ||
+        return 1
+    lapi=$(server_ip lapi)
+    check "iptables: the far web host starts" start_far_client iptfar "$far_ip" || return 1
+    "$ENGINE" exec -d "$SMOKE_ID-iptfar" sh -c 'while true; do
+        printf "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 39\r\nConnection: close\r\n\r\nuid=0(root) gid=0(root) groups=0(root)\n" | nc -l -p 80
+        done'
+    start_server ipt FIREWALL_BACKEND=iptables PANEL_ENABLED=true "PANEL_LAN_NETWORKS=$admin/32" IDS_ENABLED=true \
+        "CROWDSEC_LAPI_URL=http://$lapi:8080" CROWDSEC_BOUNCER_KEY=smoke-bouncer-key CROWDSEC_POLL_SECONDS=2 \
+        COUNTRY_RULE=allow COUNTRIES=US
+    check "iptables: server starts with legacy iptables" wait_ready ipt || return 1
+    check "iptables: the server joins the far network" attach_far ipt 203.0.113.15 || return 1
+    check "iptables: user added" add_user ipt
+    check "iptables: the bouncer loads the ban into its ipset set" within 30 \
+        server_exec ipt sh -c "ipset list crowdsec4 | grep -q '^$banned timeout '"
+    out=$(server_exec ipt iptables-legacy -w -S VPN_CROWDSEC 2>&1)
+    check "iptables: the CrowdSec chain drops the set's sources" contains "$out" \
+        "-A VPN_CROWDSEC -m set --match-set crowdsec4 src -j DROP"
+    check_fails "iptables: the VPN refuses the banned c2" connect c2 ipt
+    disconnect c2 >/dev/null 2>&1
+    out=$(server_exec ipt iptables-legacy -w -S VPN_COUNTRIES 2>&1)
+    check "iptables: an allow rule returns the listed countries" contains "$out" \
+        "-A VPN_COUNTRIES -m set --match-set countries-listed4 src -j RETURN"
+    if tried=$(connect_via 203.0.113.15 iptfar ipt 2>&1); then
+        fail "iptables: an allow rule drops an address in no country" "$tried"
+    else
+        pass "iptables: an allow rule drops an address in no country"
+    fi
+    disconnect iptfar >/dev/null 2>&1
+    out=$(server_exec ipt iptables-legacy -w -L VPN_COUNTRY_DROP -v -x -n 2>&1)
+    if [[ $out =~ [[:space:]][1-9][0-9]*[[:space:]]+[1-9][0-9]*[[:space:]]+DROP ]]; then
+        pass "iptables: the drop chain counts what the country rules drop"
+    else
+        fail "iptables: the drop chain counts what the country rules drop" "$out"
+    fi
+    printf '%s\n' \
+        "{\"new\":[],\"deleted\":[{\"id\":1,\"origin\":\"cscli\",\"type\":\"ban\",\"scope\":\"Ip\",\"value\":\"$banned\",\"duration\":\"-1s\",\"scenario\":\"smoke ban\"}]}" |
+        "$ENGINE" exec -i "$SMOKE_ID-lapi" sh -c 'cat > /tmp/delta.json'
+    check "iptables: a ban the mock service deletes leaves the set" within 30 \
+        server_exec ipt sh -c "! ipset list crowdsec4 | grep -q '^$banned '"
+    check "iptables: Suricata loads the rules" within 300 logged ipt "rule reload complete" || return 1
+    if out=$(connect c2 ipt); then
+        pass "iptables: c2 connects once its ban is lifted"
+    else
+        fail "iptables: c2 connects once its ban is lifted" "$out"
+        return 1
+    fi
+    out=$(client_exec c2 curl -sS -m 20 "http://$far_ip/" 2>&1)
+    check "iptables: c2 fetches the far page through the tunnel" contains "$out" "uid=0(root)"
+    check "iptables: the first owner sets a password" panel_sign_in ipt c1 "$password" || return 1
+    check "iptables: Suricata alerts on the page from the firewall's copy" within 30 \
+        ids_events_hold ipt c1 "$signature"
+    disconnect c2 >/dev/null 2>&1
+    stop_server ipt
+    sites_by_hand siteshandipt iptables
+    split_restriction splitrript iptables
+    "$ENGINE" rm -f "$SMOKE_ID-lapi" "$SMOKE_ID-iptfar" >/dev/null 2>&1
+    "$ENGINE" network inspect "$FAR_NET" >/dev/null 2>&1 && "$ENGINE" network rm "$FAR_NET" >/dev/null 2>&1
+    return 0
 }
 
 # panel_sign_in <server> <client> <password> signs the panel's first admin in
@@ -2873,15 +3628,35 @@ smoke_sign_in_groups() {
     stop_server choose
 }
 
-# Site-to-site networks: a user publishes 10.88.0.0/24, held by the client it
-# connects from. No other client reaches the network without a rule; a rule
-# from every client lets them in one way only; a rule back to the group staff
-# lets the site reach staff's sessions and follows them as they connect and
-# disconnect; the network leaves the VPN only once its egress is on; and a
-# user an admin puts in staff on the VPN users page keeps their password and
-# is reached by the site from their next connection.
+# sites_post <path> <field=value>... posts a form as smoke_sites' signed-in
+# admin, with its web client, base address and csrf token, and prints the
+# answer's status and the address it leads to.
+sites_post() {
+    local path=$1 field
+    shift
+    local -a data=(--data-urlencode "csrf=$csrf")
+    for field in "$@"; do
+        data+=(--data-urlencode "$field")
+    done
+    "${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" \
+        "${data[@]}" "$base$path" 2>&1
+}
+
+# Site-to-site networks and the firewall policy: a user publishes
+# 10.88.0.0/24, held by the client it connects from. The policy starts with
+# client isolation, so no other client reaches the network until an admin
+# adds a rule on the Firewall page and applies it. A rule for one port opens
+# only that port and logs the connection on Live events, named for its user;
+# a rule from every client lets clients in one way only and
+# counts its hits; a rule back to the group staff lets the site reach staff's
+# sessions and follows them as they connect and disconnect; a deny rule above
+# it keeps staff out until it goes; a session the policy cannot take in is
+# refused; the cloud metadata address drops; the network leaves the VPN only
+# once its egress is on; and a user an admin puts in staff on the VPN users
+# page keeps their password and is reached by the site from their next
+# connection.
 smoke_sites() {
-    local out once csrf ip admin site_vpn alice_vpn bob_vpn i base=https://$SMOKE_ID-sites:8443
+    local out once csrf ip admin site_vpn alice_vpn bob_vpn i port devices base=https://$SMOKE_ID-sites:8443
     local new_password=smoke-sites-password-1
     admin=$(server_ip c1)
     "$ENGINE" volume create "$SMOKE_ID-sites-config" >/dev/null
@@ -2894,8 +3669,9 @@ smoke_sites() {
         [[ $out == *"panel: serving https on port 8443"* ]] && break
         sleep 1
     done
-    check "sites: the firewall checks where tunnel traffic comes from" \
-        lacks "$out" "cannot check where tunnel traffic comes from"
+    out=$(server_exec sites nft list chain inet vpn_gateway forward 2>&1)
+    check "sites: the cloud metadata addresses drop before the policy" matches "$out" \
+        'ip daddr 169\.254\.169\.254 drop.*ip6 daddr fd00:ec2::254 drop.*jump firewall_policy'
     check "sites: the site's user added" add_named_user sites site1
     check "sites: a member of staff added" add_named_user sites alice staff
     check "sites: a user outside staff added" add_named_user sites bob
@@ -2937,23 +3713,88 @@ smoke_sites() {
         --data-urlencode "repeat=$new_password" "$base/password" >/dev/null 2>&1
     out=$("${web[@]}" "$base/sites" 2>&1)
     check "sites: the Sites page lists the site's network" contains "$out" "10.88.0.0/24"
+    out=$("${web[@]}" "$base/firewall" 2>&1)
+    check "sites: the Firewall page lists the starting rule" contains "$out" \
+        "From every VPN client to anywhere, any service"
+    check "sites: the firewall checks where tunnel traffic comes from" \
+        lacks "$out" "cannot check where tunnel traffic comes from"
+    devices=$("${web[@]}" "$base/firewall?tab=devices" 2>&1)
+    check "sites: the Devices tab lists c1, which the server's neighbor table holds" \
+        contains "$devices" "<td class=\"mono\">$admin</td>"
+    check "sites: the Devices tab lists the connected VPN clients" contains "$devices" "alice"
+    check "sites: c1's row on the Devices tab has the id a search hit jumps to" \
+        contains "$devices" "id=\"neighbor:$admin\""
     csrf=${out#*name=\"csrf\" value=\"}
     csrf=${csrf%%\"*}
-    out=$("${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" \
-        --data-urlencode "csrf=$csrf" --data-urlencode from=clients \
-        --data-urlencode to=network:10.88.0.0/24 "$base/sites/rules/add" 2>&1)
-    check "sites: an admin lets every client reach the site" test "$out" == "303 $base/sites?done=1"
+    out=$(sites_post /firewall/scan/start "network=$admin/32")
+    check "sites: an owner starts a scan of c1's address" \
+        test "$out" == "303 $base/firewall?tab=devices&done=scanning"
+    check "sites: the scan finds c1, ready to add to the draft" within 30 \
+        panel_json_holds sites c1 "/firewall?tab=devices" "name=\"address\" value=\"$admin\""
+    check "sites: a search for c1's address leads to its row on the Devices tab" \
+        panel_json_holds sites c1 "/api/search?q=$admin" "\"href\":\"/firewall?tab=devices#neighbor:$admin\""
+    check "sites: a search finds the pages by name" \
+        panel_json_holds sites c1 "/api/search?q=firewall" "\"title\":\"Firewall\",\"detail\":\"Access\",\"href\":\"/firewall\""
+
+    # The starting policy holds rules 1 and 2, so the rules added here are
+    # 3 for one port, 4 for every client, 5 back to staff and 6 the deny.
+    for port in 8181 8182; do
+        "$ENGINE" exec -d "$SMOKE_ID-c2" sh -c \
+            "printf 'HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' | nc -l -p $port >/dev/null"
+    done
+    out=$(sites_post /firewall/rules/add action=allow from=clients to=network \
+        to_value=10.88.0.0/24 service=entries tcp=8181 when=always place=top log=on)
+    check "sites: an admin adds a rule for one port at the site" \
+        test "$out" == "303 $base/firewall?done=edited"
+    out=$(sites_post /firewall/apply)
+    check "sites: an admin applies the port rule" test "$out" == "303 $base/firewall?done=applied"
+    check "sites: a client reaches the port the rule opens" \
+        client_exec c1 curl -sS -m 10 -o /dev/null http://10.88.0.1:8181/
+    check_fails "sites: the port rule keeps the site's other ports closed" \
+        client_exec c1 curl -sS -m 5 -o /dev/null http://10.88.0.1:8182/
+    for i in $(seq 1 15); do
+        out=$("${web[@]}" "$base/events?kind=firewall" 2>&1)
+        [[ $out == *"TCP 8181"* ]] && break
+        sleep 1
+    done
+    check "sites: Live events shows the connection the port rule logged" contains "$out" "TCP 8181"
+    check "sites: the logged connection names its rule" contains "$out" "Rule 3"
+    check "sites: the logged connection names its user" contains "$out" "alice"
+    client_exec c2 sh -c 'nc 127.0.0.1 8182 </dev/null >/dev/null' >/dev/null 2>&1
+    out=$(sites_post /firewall/rules/add action=allow from=clients to=network \
+        to_value=10.88.0.0/24 service=any when=always place=top)
+    check "sites: an admin adds a rule letting every client reach the site" \
+        test "$out" == "303 $base/firewall?done=edited"
+    out=$(sites_post /firewall/apply)
+    check "sites: an admin applies the rule" test "$out" == "303 $base/firewall?done=applied"
     check "sites: a client reaches the site" client_exec c1 ping -c 2 -W 3 10.88.0.1
+    out=$(server_exec sites nft list counter inet vpn_gateway pol_r4 2>&1)
+    check "sites: the rule counts its hits" matches "$out" 'packets [1-9]'
     check_fails "sites: the site does not reach the client without a rule back" \
         client_exec c2 ping -c 2 -W 3 -I 10.88.0.1 "$alice_vpn"
-    out=$("${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" \
-        --data-urlencode "csrf=$csrf" --data-urlencode from=network:10.88.0.0/24 \
-        --data-urlencode to=group:staff "$base/sites/rules/add" 2>&1)
-    check "sites: an admin lets the site reach the group staff" test "$out" == "303 $base/sites?done=1"
+    out=$(sites_post /firewall/rules/add action=allow from=network from_value=10.88.0.0/24 \
+        to=group to_value=staff service=any when=always place=top)
+    check "sites: an admin adds a rule letting the site reach the group staff" \
+        test "$out" == "303 $base/firewall?done=edited"
+    out=$(sites_post /firewall/apply)
+    check "sites: an admin applies the rule back" test "$out" == "303 $base/firewall?done=applied"
     check "sites: the site reaches a member of staff" \
         client_exec c2 ping -c 2 -W 3 -I 10.88.0.1 "$alice_vpn"
     out=$(server_exec sites nft list table inet vpn_gateway 2>&1)
     check "sites: the firewall has the member's address for the group" holds_address "$out" "$alice_vpn"
+    out=$(sites_post /firewall/rules/add action=deny from=group from_value=staff to=network \
+        to_value=10.88.0.0/24 service=any when=always place=top)
+    check "sites: an admin adds a rule keeping staff from the site" \
+        test "$out" == "303 $base/firewall?done=edited"
+    out=$(sites_post /firewall/apply)
+    check "sites: an admin applies the deny rule" test "$out" == "303 $base/firewall?done=applied"
+    check_fails "sites: the deny rule keeps a member of staff from the site" \
+        client_exec c1 ping -c 2 -W 3 10.88.0.1
+    out=$(sites_post /firewall/rules/change id=6 change=remove)
+    check "sites: an admin removes the deny rule" test "$out" == "303 $base/firewall?done=edited"
+    out=$(sites_post /firewall/apply)
+    check "sites: an admin applies the removal" test "$out" == "303 $base/firewall?done=applied"
+    check "sites: the member of staff reaches the site again" client_exec c1 ping -c 2 -W 3 10.88.0.1
     disconnect c1 >/dev/null 2>&1
     for i in $(seq 1 10); do
         out=$(server_exec sites nft list table inet vpn_gateway 2>&1)
@@ -2972,6 +3813,15 @@ smoke_sites() {
         fail "sites: a user outside staff connects" "$bob_vpn"
     fi
     disconnect c1 >/dev/null 2>&1
+    server_exec sites cp /config/panel/firewall-policy.json /tmp/firewall-policy.json
+    server_exec sites sh -c 'printf "{" >/config/panel/firewall-policy.json'
+    check_fails "sites: a session the firewall policy cannot take in is refused" \
+        connect c1 sites "" "" bob
+    disconnect c1 >/dev/null 2>&1
+    out=$(server_logs sites)
+    check "sites: the log says why the session was refused" contains "$out" \
+        "the firewall policy could not take in this session, so it is refused"
+    server_exec sites cp /tmp/firewall-policy.json /config/panel/firewall-policy.json
 
     out=$(server_exec sites nft list set inet vpn_gateway site_closed4 2>&1)
     check "sites: the site's network stays inside the VPN" contains "$out" "10.88.0.0/24"
@@ -3007,9 +3857,10 @@ smoke_sites() {
     disconnect c2 >/dev/null 2>&1
     out=$(server_exec sites cat /config/panel/audit.log 2>&1)
     check "sites: the audit log records the rule from every client" contains "$out" \
-        "let every VPN client reach 10.88.0.0/24"
+        "allow every VPN client to 10.88.0.0/24, any service"
     check "sites: the audit log records the rule back to staff" contains "$out" \
-        "let 10.88.0.0/24 reach group staff"
+        "allow 10.88.0.0/24 to group staff, any service"
+    check "sites: the audit log records each apply" contains "$out" "applied the firewall policy"
     check "sites: the audit log records the egress" contains "$out" \
         "let the networks site1 publishes reach beyond the VPN"
     check "sites: the audit log records bob's new group" contains "$out" \
@@ -3018,43 +3869,57 @@ smoke_sites() {
 }
 
 # Site-to-site rules with the panel off: a rule written by hand into
-# /config/panel/site-rules.json loads at start, a client reaches the site's
-# network, and the site does not reach the client.
+# /config/panel/site-rules.json becomes the firewall policy's first rule at
+# start, a client reaches the site's network, and the site does not reach the
+# client.
 smoke_sites_by_hand() {
-    local out vpn
-    "$ENGINE" volume create "$SMOKE_ID-siteshand-config" >/dev/null
-    "$ENGINE" run --rm -v "$SMOKE_ID-siteshand-config:/config" "$CLIENT_IMAGE" sh -c '
+    sites_by_hand siteshand nftables
+}
+
+# sites_by_hand <server> <firewall> starts <server> with the panel off on
+# the firewall named, nftables or iptables, after writing a site rule by
+# hand, and checks the policy's set of the rule's destination, then that a
+# client reaches the site through it and the site does not reach the
+# client.
+sites_by_hand() {
+    local out vpn server=$1 firewall=$2 label="sites by hand ($2)"
+    "$ENGINE" volume create "$SMOKE_ID-$server-config" >/dev/null
+    "$ENGINE" run --rm -v "$SMOKE_ID-$server-config:/config" "$CLIENT_IMAGE" sh -c '
         mkdir -p /config/config-per-user /config/panel &&
         printf "iroute = 10.88.0.0/24\n" >/config/config-per-user/site1 &&
         printf "%s\n" "$0" >/config/panel/site-rules.json' \
         '{"rules":[{"id":1,"from":"clients","to":{"network":"10.88.0.0/24"},"by":"smoke","created":0}],"egress":[]}' \
         >/dev/null
-    start_server siteshand
-    check "sites by hand: server starts with the panel off" wait_ready siteshand || return 1
-    out=$(server_exec siteshand nft list chain inet vpn_gateway site_rules 2>&1)
-    check "sites by hand: the firewall loads the rule written by hand" contains "$out" "10.88.0.0/24"
-    check "sites by hand: the site's user added" add_named_user siteshand site1
-    check "sites by hand: a client's user added" add_named_user siteshand alice
-    if out=$(connect c2 siteshand "" "" site1); then
-        pass "sites by hand: the site's router connects"
+    start_server "$server" "FIREWALL_BACKEND=$firewall"
+    check "$label: server starts with the panel off" wait_ready "$server" || return 1
+    case $firewall in
+        nftables) out=$(server_exec "$server" nft list set inet vpn_gateway pol_1_d4 2>&1) ;;
+        *) out=$(server_exec "$server" ipset list pol_1_d4 2>&1) ;;
+    esac
+    check "$label: the firewall policy takes in the rule written by hand" \
+        contains "$out" "10.88.0.0/24"
+    check "$label: the site's user added" add_named_user "$server" site1
+    check "$label: a client's user added" add_named_user "$server" alice
+    if out=$(connect c2 "$server" "" "" site1); then
+        pass "$label: the site's router connects"
     else
-        fail "sites by hand: the site's router connects" "$out"
-        stop_server siteshand
+        fail "$label: the site's router connects" "$out"
+        stop_server "$server"
         return 0
     fi
-    check "sites by hand: the site has 10.88.0.1" client_exec c2 ip addr replace 10.88.0.1/32 dev lo
-    if vpn=$(connect c1 siteshand "" "" alice); then
-        pass "sites by hand: a client connects"
-        check "sites by hand: the client reaches the site" client_exec c1 ping -c 2 -W 3 10.88.0.1
-        check_fails "sites by hand: the site does not reach the client" \
+    check "$label: the site has 10.88.0.1" client_exec c2 ip addr replace 10.88.0.1/32 dev lo
+    if vpn=$(connect c1 "$server" "" "" alice); then
+        pass "$label: a client connects"
+        check "$label: the client reaches the site" client_exec c1 ping -c 2 -W 3 10.88.0.1
+        check_fails "$label: the site does not reach the client" \
             client_exec c2 ping -c 2 -W 3 -I 10.88.0.1 "$vpn"
     else
-        fail "sites by hand: a client connects" "$vpn"
+        fail "$label: a client connects" "$vpn"
     fi
     disconnect c1 >/dev/null 2>&1
     disconnect c2 >/dev/null 2>&1
     client_exec c2 ip addr del 10.88.0.1/32 dev lo >/dev/null 2>&1
-    stop_server siteshand
+    stop_server "$server"
 }
 
 # Site routes in split-tunnel mode with the panel off: a rule written by
@@ -3449,20 +4314,22 @@ smoke_panel_certificates() {
         connect_with_options "--certificate=/tmp/aes.p12 --key-password=$phrase" c1 pcerts
     disconnect c1 >/dev/null 2>&1
 
-    out=$("${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" \
+    out=$("${web[@]}" -o /tmp/pcerts-answer.html -w '%{http_code} %{redirect_url}' -H "Origin: $base" \
         --data-urlencode "csrf=$csrf" --data-urlencode change=lock --data-urlencode "name=$SMOKE_USER" \
         "$base/users/change" 2>&1)
-    check "panel certificates: the user is locked" test "$out" == "303 $base/users?done=lock"
+    check "panel certificates: the user is locked" answered c1 /tmp/pcerts-answer.html "$out" \
+        "303 $base/users?done=lock"
     check_fails "panel certificates: a locked user's certificate is refused" \
         connect_with_options "--certificate=/tmp/des.p12 --key-password=$des_phrase" c1 pcerts
     disconnect c1 >/dev/null 2>&1
     out=$(server_logs pcerts)
     check "panel certificates: the session script names the lock" contains "$out" \
         "refused user $SMOKE_USER from $admin: $SMOKE_USER is locked"
-    out=$("${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" \
+    out=$("${web[@]}" -o /tmp/pcerts-answer.html -w '%{http_code} %{redirect_url}' -H "Origin: $base" \
         --data-urlencode "csrf=$csrf" --data-urlencode change=unlock --data-urlencode "name=$SMOKE_USER" \
         "$base/users/change" 2>&1)
-    check "panel certificates: the user is unlocked" test "$out" == "303 $base/users?done=unlock"
+    check "panel certificates: the user is unlocked" answered c1 /tmp/pcerts-answer.html "$out" \
+        "303 $base/users?done=unlock"
     if out=$(connect_with_options "--certificate=/tmp/des.p12 --key-password=$des_phrase" c1 pcerts); then
         pass "panel certificates: the unlocked user signs in with the certificate again"
     else
@@ -3476,6 +4343,75 @@ smoke_panel_certificates() {
         "revoked the certificate $serial of $SMOKE_USER"
     check "panel certificates: the audit log keeps no passphrase" lacks "$out" "$phrase"
     stop_server pcerts
+}
+
+# A client CA of the admin's own, mounted read-only as the how-to shows,
+# signs VPN users' certificates. The container makes none of its own, and the
+# revocation list it writes at start and client-crl writes from the command
+# line are signed with the admin's key. The panel issues a key file from that
+# CA, a client signs in with it, and the client is refused once the panel
+# revokes it.
+smoke_own_ca() {
+    local out csrf phrase serial p12 admin ip base=https://$SMOKE_ID-ownca:8443
+    local password=smoke-ownca-password-1 ca=$SMOKE_ID-ownca-ca
+    admin=$(server_ip c1)
+    "$ENGINE" volume create "$ca" >/dev/null
+    check "own CA: the admin makes a client CA" "$ENGINE" run --rm --entrypoint sh -v "$ca:/vpn-ca" "$IMAGE" -c '
+        set -e
+        printf "cn = \"Admin VPN CA\"\nexpiration_days = 30\nca\ncert_signing_key\ncrl_signing_key\n" >/tmp/ca.tmpl
+        certtool --generate-privkey --key-type=ecdsa --curve=secp256r1 \
+            --outfile /vpn-ca/client-ca-key.pem >/dev/null 2>&1
+        certtool --generate-self-signed --load-privkey /vpn-ca/client-ca-key.pem --template /tmp/ca.tmpl \
+            --outfile /vpn-ca/client-ca.pem >/dev/null 2>&1' || return 1
+    MOUNT=$ca:/vpn-ca:ro start_server ownca PANEL_ENABLED=true AUTH_MODE=certificate \
+        "PANEL_LAN_NETWORKS=$admin/32" CLIENT_CA_CERT=/vpn-ca/client-ca.pem CLIENT_CA_KEY=/vpn-ca/client-ca-key.pem
+    check "own CA: server starts with the admin's client CA" wait_ready ownca || return 1
+    out=$(server_exec ownca ls /config/certs 2>&1)
+    check "own CA: the container makes no client CA of its own" lacks "$out" "client-ca"
+    check "own CA: the revocation list stays in /config/certs" contains "$out" "client-crl.pem"
+    out=$(server_exec ownca certtool --crl-info --infile /config/certs/client-crl.pem 2>&1)
+    check "own CA: the admin's CA signs the revocation list" contains "$out" "CN=Admin VPN CA"
+    check "own CA: client-crl signs the list with the admin's key from the command line" \
+        server_exec ownca /usr/local/libexec/ocserv-docker/client-crl /config/certs
+
+    for _ in $(seq 1 20); do
+        [[ $(server_logs ownca) == *"panel: serving https on port 8443"* ]] && break
+        sleep 1
+    done
+    check "own CA: user added" add_user ownca
+    check "own CA: the first owner sets a password" panel_sign_in ownca c1 "$password" || return 1
+    ip=$(server_ip ownca)
+    local -a web=(client_exec c1 curl -sS -m 60 --cacert /tmp/ownca-ca.pem
+        --resolve "$SMOKE_ID-ownca:8443:$ip" -b /tmp/ownca.jar -c /tmp/ownca.jar)
+    out=$("${web[@]}" "$base/certificates" 2>&1)
+    csrf=${out#*name=\"csrf\" value=\"}
+    csrf=${csrf%%\"*}
+    out=$("${web[@]}" -H "Origin: $base" --data-urlencode "csrf=$csrf" --data-urlencode "user=$SMOKE_USER" \
+        --data-urlencode how=key_file --data-urlencode cipher=aes256 "$base/certificates/issue" 2>&1)
+    check "own CA: the panel issues a key file" contains "$out" "Download $SMOKE_USER.p12"
+    phrase=${out#*id=\"key-passphrase\">}
+    phrase=${phrase%%<*}
+    serial=${out#*Serial number <span class=\"mono\">}
+    serial=${serial%%<*}
+    p12=${out#*data:application/x-pkcs12;base64,}
+    p12=${p12%%\"*}
+    printf '%s' "$p12" | "$ENGINE" exec -i "$SMOKE_ID-c1" sh -c 'base64 -d > /tmp/own.p12'
+    out=$(client_exec c1 sh -c 'openssl pkcs12 -in /tmp/own.p12 -passin "pass:$0" -nokeys -clcerts |
+        openssl x509 -noout -issuer -nameopt RFC2253' "$phrase" 2>&1)
+    check "own CA: the admin's CA issued the key file's certificate" contains "$out" "CN=Admin VPN CA"
+    if out=$(connect_with_options "--certificate=/tmp/own.p12 --key-password=$phrase" c1 ownca); then
+        pass "own CA: a client signs in with a certificate from the admin's CA"
+    else
+        fail "own CA: a client signs in with a certificate from the admin's CA" "$out"
+    fi
+    disconnect c1 >/dev/null 2>&1
+    out=$("${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" \
+        --data-urlencode "csrf=$csrf" --data-urlencode "serial=$serial" "$base/certificates/revoke" 2>&1)
+    check "own CA: the panel revokes the certificate" test "$out" == "303 $base/certificates?done=revoked"
+    check_fails "own CA: the revoked certificate is refused" \
+        connect_with_options "--certificate=/tmp/own.p12 --key-password=$phrase" c1 ownca
+    disconnect c1 >/dev/null 2>&1
+    stop_server ownca
 }
 
 # section <function> [<argument>...] runs one group of checks where -e does
@@ -3504,6 +4440,33 @@ logged() {
     out=$(server_logs "$1")
     [[ $out == *"$2"* ]] && return 0
     printf 'no "%s" in the log of %s, which ends:\n%s\n' "$2" "$1" "$(tail -n 10 <<<"$out")"
+    return 1
+}
+
+# answered <client> <file> <answer> <expected> passes when curl's answer,
+# "<status> <redirect>", is the one expected, and else prints it with the text
+# of the page the client kept in <file>.
+answered() {
+    [[ $3 == "$4" ]] && return 0
+    printf 'answered %s, not %s; the page said:\n' "$3" "$4"
+    client_exec "$1" sh -c 'sed -e "s/<[^>]*>/ /g" "$0" | tr -s " \n\t" "   " | cut -c1-2000' "$2"
+    return 1
+}
+
+# served_serial <address> <name> prints the serial number of the certificate
+# the panel at <address>:8443 serves for <name>, as c1's openssl reads it.
+served_serial() {
+    client_exec c1 sh -c 'openssl s_client -connect "$0:8443" -servername "$1" </dev/null 2>/dev/null |
+        openssl x509 -noout -serial' "$1" "$2"
+}
+
+# serves_serial <address> <name> <serial> passes when the panel at
+# <address>:8443 serves the certificate with that serial number.
+serves_serial() {
+    local out
+    out=$(served_serial "$1" "$2")
+    [[ $out == "$3" ]] && return 0
+    printf 'serves %s, not %s\n' "$out" "$3"
     return 1
 }
 
@@ -3844,15 +4807,74 @@ smoke_radius() {
     return 0
 }
 
+# oidc_cookie_sign_in <server address> <pin> <group> signs in from c1 through
+# the server's browser login as an embedded browser does: curl announces
+# single sign-on without an external browser, follows the provider's
+# redirect to the server's callback, takes the token the callback sets in
+# the acSamlv2Token cookie, and returns it as the sso-token, asking for the
+# group. It prints the session cookie ocserv answers with, as
+# webvpn=<value>; without one it prints what went wrong, never the token,
+# and fails.
+oidc_cookie_sign_in() {
+    local sip=$1 pin=$2 asked=$3 out login callback token cookie
+    local head='<?xml version="1.0" encoding="UTF-8"?><config-auth client="vpn" type="KIND" aggregate-auth-version="2"><version who="vpn">4.10.07073</version><device-id>linux-64</device-id>'
+    local -a vpn=(client_exec c1 curl -sS -k --pinnedpubkey "sha256//$pin" -H 'X-Aggregate-Auth: 1'
+        -H 'X-Transcend-Version: 1' -A 'AnyConnect Linux_64 4.10.07073')
+    out=$("${vpn[@]}" --data "${head/KIND/init}<capabilities><auth-method>single-sign-on-v2</auth-method></capabilities><group-access>https://$sip:4443/</group-access></config-auth>" \
+        "https://$sip:4443/" 2>&1)
+    if [[ $out != *"<sso-v2-login>"* ]]; then
+        printf 'ocserv did not offer the browser login:\n%s\n' "$out"
+        return 1
+    fi
+    if [[ $out == *"<sso-v2-browser-mode>"* ]]; then
+        printf 'ocserv asked for an external browser of a client that announced none\n'
+        return 1
+    fi
+    login=${out#*<sso-v2-login>}
+    login=${login%%</sso-v2-login>*}
+    callback=$(client_exec c1 curl -sS --cacert /tmp/oidc-ca.pem -o /dev/null -w '%{redirect_url}' \
+        "${login//&amp;/\&}" 2>&1)
+    if [[ $callback != https://*/sso/callback\?* ]]; then
+        printf 'the provider did not send the browser to the callback: %s\n' "${callback%%\?*}"
+        return 1
+    fi
+    out=$(client_exec c1 curl -sS -k --pinnedpubkey "sha256//$pin" --connect-to "::$sip:" \
+        -o /dev/null -D - "$callback" 2>&1)
+    token=${out#*Set-Cookie: acSamlv2Token=}
+    token=${token%%;*}
+    if [[ $out != *"Set-Cookie: acSamlv2Token="* || -z $token ]]; then
+        printf 'the callback set no token cookie; it answered %s\n' "${out%%$'\r'*}"
+        return 1
+    fi
+    out=$("${vpn[@]}" -D - --data "${head/KIND/auth-reply}<group-select>$asked</group-select><auth><sso-token>$token</sso-token></auth></config-auth>" \
+        "https://$sip:4443/" 2>&1)
+    cookie=${out#*Set-Cookie: webvpn=}
+    cookie=${cookie%%;*}
+    if [[ $out != *"Set-Cookie: webvpn="* || -z $cookie ]]; then
+        printf 'ocserv answered the token with no session cookie: %s\n' "${out%%$'\r'*}"
+        return 1
+    fi
+    printf 'webvpn=%s\n' "$cookie"
+}
+
 # Single sign-on. The default image refuses OIDC_ISSUER at start, naming the
 # -oidc tags. The image with single sign-on starts with the browser login
 # against a provider in a container, whose certificate a test CA signs that
 # OIDC_CA_FILE names; it sends a client that announces single sign-on to the
-# browser login and asks another for its password; and with the provider
-# answering 503 it starts with passwords only, waits, or leaves ocserv to
-# exit, as OIDC_UNREACHABLE says.
+# browser login and asks another for its password. The provider answers the
+# authorization code flow and signs its ID tokens with openssl. openconnect,
+# with a script standing in for its external browser, signs in at the
+# address plus staff and takes the token encrypted to its key through its
+# local listener; curl, as an embedded browser does, takes the token from
+# the callback's cookie and returns it, and openconnect brings a tunnel up
+# with the session cookie that returns. Both sessions are in staff, which
+# the token's groups claim names, the first with staff's settings, and the
+# session script is told the user signed in through oidc; a group the token
+# does not name is refused. With the provider answering 503 the server
+# starts with passwords only, waits, or leaves ocserv to exit, as
+# OIDC_UNREACHABLE says.
 smoke_oidc() {
-    local out ip sip pin base ca_line init
+    local out ip sip pin base ca_line init cookie
     if [[ ${IMAGE_OIDC:-false} != true ]]; then
         start_server oidc OIDC_ISSUER=https://id.example.com OIDC_CLIENT_ID=smoke
         check "oidc: the default image stops a start that requires single sign-on" \
@@ -3877,30 +4899,69 @@ smoke_oidc() {
         openssl genrsa -out sign.key 2048 2>/dev/null
         openssl rsa -in sign.key -noout -modulus >sign.modulus" || return 1
     printf '%s\n' \
-        'import base64, http.server, json, os, ssl, sys' \
+        'import base64, hashlib, http.server, json, os, ssl, subprocess, sys, time, urllib.parse' \
         'base = sys.argv[1]' \
         'modulus = open("/tmp/sign.modulus").read().strip().split("=", 1)[1]' \
-        'n = base64.urlsafe_b64encode(bytes.fromhex(modulus)).rstrip(b"=").decode()' \
+        'def b64(data):' \
+        '    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()' \
         'documents = {' \
         '    "/realms/smoke/.well-known/openid-configuration": {"issuer": base,' \
         '        "authorization_endpoint": base + "/auth", "token_endpoint": base + "/token",' \
         '        "jwks_uri": base + "/keys"},' \
         '    "/realms/smoke/keys": {"keys": [{"kty": "RSA", "use": "sig", "alg": "RS256",' \
-        '        "kid": "smoke", "n": n, "e": "AQAB"}]},' \
+        '        "kid": "smoke", "n": b64(bytes.fromhex(modulus)), "e": "AQAB"}]},' \
         '}' \
+        'codes = {}' \
+        'def id_token(nonce):' \
+        '    now = int(time.time())' \
+        '    claims = {"iss": base, "aud": "smoke", "sub": "sso-user-1", "iat": now,' \
+        '        "exp": now + 300, "nonce": nonce, "preferred_username": "sso-user",' \
+        '        "groups": ["staff"]}' \
+        '    header = {"alg": "RS256", "typ": "JWT", "kid": "smoke"}' \
+        '    signed = b64(json.dumps(header).encode()) + "." + b64(json.dumps(claims).encode())' \
+        '    signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", "/tmp/sign.key"],' \
+        '        input=signed.encode(), capture_output=True, check=True).stdout' \
+        '    return signed + "." + b64(signature)' \
         'class Provider(http.server.BaseHTTPRequestHandler):' \
-        '    def do_GET(self):' \
-        '        document = documents.get(self.path)' \
-        '        if document is None or os.path.exists("/tmp/down"):' \
-        '            self.send_response(404 if document is None else 503)' \
-        '            self.end_headers()' \
-        '            return' \
-        '        body = json.dumps(document).encode()' \
-        '        self.send_response(200)' \
-        '        self.send_header("Content-Type", "application/json")' \
+        '    def reply(self, status, document=None, location=None):' \
+        '        body = b"" if document is None else json.dumps(document).encode()' \
+        '        self.send_response(status)' \
+        '        if location is not None:' \
+        '            self.send_header("Location", location)' \
+        '        if document is not None:' \
+        '            self.send_header("Content-Type", "application/json")' \
         '        self.send_header("Content-Length", str(len(body)))' \
         '        self.end_headers()' \
         '        self.wfile.write(body)' \
+        '    def do_GET(self):' \
+        '        path, _, query = self.path.partition("?")' \
+        '        args = dict(urllib.parse.parse_qsl(query))' \
+        '        if os.path.exists("/tmp/down"):' \
+        '            self.reply(503)' \
+        '        elif path in documents:' \
+        '            self.reply(200, documents[path])' \
+        '        elif path != "/realms/smoke/auth":' \
+        '            self.reply(404)' \
+        '        elif args.get("client_id") != "smoke" or args.get("code_challenge_method") != "S256":' \
+        '            self.reply(400)' \
+        '        else:' \
+        '            code = os.urandom(16).hex()' \
+        '            back = args["redirect_uri"]' \
+        '            codes[code] = (back, args["code_challenge"], args["nonce"])' \
+        '            query = urllib.parse.urlencode({"code": code, "state": args["state"]})' \
+        '            self.reply(302, location=back + ("&" if "?" in back else "?") + query)' \
+        '    def do_POST(self):' \
+        '        size = int(self.headers.get("Content-Length", 0))' \
+        '        args = dict(urllib.parse.parse_qsl(self.rfile.read(size).decode()))' \
+        '        back, challenge, nonce = codes.pop(args.get("code"), (None, None, None))' \
+        '        verifier = args.get("code_verifier", "").encode()' \
+        '        if (self.path != "/realms/smoke/token" or back is None' \
+        '                or args.get("redirect_uri") != back' \
+        '                or b64(hashlib.sha256(verifier).digest()) != challenge):' \
+        '            self.reply(400, {"error": "invalid_grant"})' \
+        '        else:' \
+        '            self.reply(200, {"access_token": "unused", "token_type": "Bearer",' \
+        '                "id_token": id_token(nonce)})' \
         'server = http.server.ThreadingHTTPServer(("0.0.0.0", 8443), Provider)' \
         'context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)' \
         'context.load_cert_chain("/tmp/idp.crt", "/tmp/idp.key")' \
@@ -3912,8 +4973,11 @@ smoke_oidc() {
         return 1
     "$ENGINE" volume create "$SMOKE_ID-oidc-config" >/dev/null
     client_exec idp cat /tmp/ca.crt | "$ENGINE" run --rm -i -v "$SMOKE_ID-oidc-config:/config" \
-        "$CLIENT_IMAGE" sh -c 'mkdir -p /config/certs && cat > /config/certs/oidc-ca.pem' || return 1
-    local -a oidc=("OIDC_ISSUER=$base" OIDC_CLIENT_ID=smoke OIDC_CA_FILE=/config/certs/oidc-ca.pem)
+        "$CLIENT_IMAGE" sh -c 'mkdir -p /config/certs /config/config-per-group &&
+            printf "dns = 10.20.0.53\n" > /config/config-per-group/staff &&
+            cat > /config/certs/oidc-ca.pem' || return 1
+    local -a oidc=("OIDC_ISSUER=$base" OIDC_CLIENT_ID=smoke OIDC_CA_FILE=/config/certs/oidc-ca.pem
+        OIDC_GROUPS_CLAIM=groups 'SIGN_IN_GROUPS=staff,guests' GROUP_BY_URL=true)
     start_server oidc "${oidc[@]}"
     check "oidc: the server starts with the browser login" wait_ready oidc || return 1
     out=$(server_exec oidc cat /run/ocserv/ocserv.conf 2>&1)
@@ -3935,6 +4999,49 @@ smoke_oidc() {
         -H 'X-Transcend-Version: 1' -A 'AnyConnect Linux_64 4.10.07073' \
         --data "${init/CAPABILITIES/}" "https://$sip:4443/" 2>&1)
     check "oidc: a client that does not is asked for its password" contains "$out" 'type="password"'
+    check "oidc: a connect hook logs how each session signs in" log_sign_ins oidc
+    client_exec idp cat /tmp/ca.crt | "$ENGINE" exec -i "$SMOKE_ID-c1" sh -c 'cat > /tmp/oidc-ca.pem'
+    printf '%s\n' '#!/bin/sh' \
+        "callback=\$(curl -sS --cacert /tmp/oidc-ca.pem -o /dev/null -w '%{redirect_url}' \"\$1\")" \
+        "listener=\$(curl -sS -k --pinnedpubkey 'sha256//$pin' --connect-to '::$sip:' -o /dev/null \\" \
+        "    -w '%{redirect_url}' \"\$callback\")" \
+        "curl -sS -o /dev/null \"\$listener\"" |
+        "$ENGINE" exec -i "$SMOKE_ID-c1" sh -c 'cat > /tmp/browser.sh && chmod +x /tmp/browser.sh'
+    if out=$(connect_with_options "-v --external-browser=/tmp/browser.sh" c1 oidc staff); then
+        pass "oidc: openconnect signs in through an external browser and brings a tunnel up"
+    else
+        fail "oidc: openconnect signs in through an external browser and brings a tunnel up" \
+            "$out$(printf '\nprovider:\n')$(client_exec idp tail -n 20 /tmp/idp.log 2>&1)"
+    fi
+    check "oidc: the session script is told the user signed in through oidc" \
+        within 10 logged oidc "hook: sso-user signed in by oidc."
+    out=$(server_exec oidc occtl show user sso-user 2>&1)
+    check "oidc: the session is in staff, which the token's groups claim names" contains "$out" \
+        "Groupname: staff"
+    out=$(client_exec c1 cat /tmp/openconnect.log 2>&1)
+    check "oidc: and gets staff's settings" contains "$out" "X-CSTP-DNS: 10.20.0.53"
+    disconnect c1 >/dev/null 2>&1
+    if cookie=$(oidc_cookie_sign_in "$sip" "$pin" staff); then
+        pass "oidc: a sign-in that takes its token from the callback's cookie gets a session cookie"
+        if out=$(connect_with_cookie "$cookie" c1 oidc); then
+            pass "oidc: the session cookie brings a tunnel up"
+        else
+            fail "oidc: the session cookie brings a tunnel up" "$out"
+        fi
+        out=$(server_exec oidc occtl show user sso-user 2>&1)
+        check "oidc: that session is in staff too" contains "$out" "Groupname: staff"
+        disconnect c1 >/dev/null 2>&1
+    else
+        fail "oidc: a sign-in that takes its token from the callback's cookie gets a session cookie" \
+            "$cookie"
+    fi
+    if oidc_cookie_sign_in "$sip" "$pin" guests >/dev/null; then
+        fail "oidc: a group the token does not name is refused" "ocserv returned a session cookie"
+    else
+        pass "oidc: a group the token does not name is refused"
+    fi
+    check "oidc: and ocserv names the group" \
+        logged oidc "user 'sso-user' requested group 'guests' but is not a member"
     stop_server oidc
     client_exec idp touch /tmp/down
     start_server oidc "${oidc[@]}"
@@ -4117,6 +5224,66 @@ smoke_blue_green() {
     return 0
 }
 
+# failover_says <server> <address> <text> passes when the server's Failover
+# page, fetched from the client bgc signed in to it, holds the text.
+failover_says() {
+    local out
+    out=$(client_exec bgc curl -sS -m 20 --cacert "/tmp/$1-ca.pem" --resolve "$SMOKE_ID-$1:8443:$2" \
+        -b "/tmp/$1.jar" "https://$SMOKE_ID-$1:8443/failover" 2>&1)
+    [[ $out == *"$3"* ]] && return 0
+    printf 'the Failover page of %s lacks "%s"\n' "$1" "$3"
+    return 1
+}
+
+# An upgrade across versions, as the upgrade-without-downtime how-to runs it:
+# blue and green start on the published image of an earlier release, green
+# joins and takes blue's users, then moves to this image on its volume.
+# Syncing waits, and green's log and Failover page say blue runs an older
+# image than green's, which they name by this image's version and ocpanel's;
+# green's sidebar names this image's version too. The owner promotes green,
+# which takes the role without a handover; blue becomes its replica, and its
+# Failover page says to upgrade it. Once blue runs this image too, a change
+# made on green reaches it.
+smoke_upgrade_versions() {
+    local ON_NET=$FAILOVER_NET one=192.0.2.31 two=192.0.2.32 image
+    local password=smoke-versions-password-1
+    image=$(<"$REPO/VERSION")
+    local -a member=(PANEL_ENABLED=true FAILOVER_ENABLED=true "PANEL_LAN_NETWORKS=$FAILOVER_SUBNET"
+        "SRV_CN=$SMOKE_ID-vpn")
+    "$ENGINE" network create --subnet "$FAILOVER_SUBNET" "$FAILOVER_NET" >/dev/null || return 1
+    check "versions: the earlier release's image is pulled" \
+        "$ENGINE" pull --quiet "$PREVIOUS_IMAGE" || return 1
+    AT_IP=192.0.2.41 start_client bgc
+    IMAGE=$PREVIOUS_IMAGE blue_green_found bvo1 bvo2 "$one" "$two" "$password" || return 1
+    stop_server bvo2
+    AT_IP=$two start_server bvo2 "${member[@]}" "PANEL_HOSTNAME=$SMOKE_ID-bvo2" FAILOVER_NAME=green
+    check "versions: green starts on this image in blue's cluster" wait_ready bvo2 || return 1
+    check "versions: green's pull before start waits on blue's version" \
+        logged bvo2 "syncing waits because blue runs an image older than this server's image $image (ocpanel"
+    check "versions: the owner signs in to green's panel" panel_sign_in bvo2 bgc "$password" || return 1
+    check "versions: green's Failover page says blue runs an older image" \
+        within 30 failover_says bvo2 "$two" "Syncing waits because blue runs an image older than"
+    check "versions: and names green's image and ocpanel versions" \
+        failover_says bvo2 "$two" "image $image (ocpanel"
+    check "versions: green's sidebar names this image's version" failover_says bvo2 "$two" "Image $image:"
+    blue_green_promote bvo1 bvo2 "$two" "$password" || return 1
+    check "versions: the owner signs in to blue's panel" panel_sign_in bvo1 bgc "$password" || return 1
+    check "versions: blue's Failover page says to upgrade it" \
+        within 30 failover_says bvo1 "$one" "so syncing waits: upgrade this server"
+    server_exec bvo2 sh -c 'printf "route = 10.9.0.0/16\n" > /config/config-per-user/versions'
+    stop_server bvo1
+    AT_IP=$one start_server bvo1 "${member[@]}" "PANEL_HOSTNAME=$SMOKE_ID-bvo1" FAILOVER_NAME=blue \
+        "FAILOVER_ADDRESS=$one"
+    check "versions: blue starts on this image" wait_ready bvo1 || return 1
+    check "versions: a change made on green reaches blue once both run this image" \
+        within 30 server_exec bvo1 test -e /config/config-per-user/versions
+    for name in bgc bvo1 bvo2; do
+        "$ENGINE" rm -f "$SMOKE_ID-$name" >/dev/null 2>&1
+    done
+    "$ENGINE" network rm "$FAILOVER_NET" >/dev/null 2>&1
+    return 0
+}
+
 section() {
     local before=$FAILED
     if [[ -n ${TEST_SECTIONS:-} && " $TEST_SECTIONS " != *" $1 "* ]]; then
@@ -4147,9 +5314,13 @@ run_smoke() {
     section smoke_otp
     section smoke_panel
     section smoke_panel_codes
+    section smoke_panel_restart
     section smoke_portal
     section smoke_onboarding
     section smoke_blocklist
+    section smoke_crowdsec
+    section smoke_ids
+    section smoke_iptables
     section smoke_countries
     section smoke_alerts
     section smoke_metrics
@@ -4163,9 +5334,11 @@ run_smoke() {
     section smoke_balancer
     section smoke_certificates
     section smoke_panel_certificates
+    section smoke_own_ca
     section smoke_radius
     section smoke_failover
     section smoke_blue_green
+    section smoke_upgrade_versions
     section smoke_oidc
 }
 
@@ -4182,7 +5355,8 @@ panel_process() {
 }
 
 smoke_panel() {
-    local out uid i password admitted outside banned ip csrf key code id generated base=https://$SMOKE_ID-panel:8443
+    local out uid i password admitted outside banned ip csrf key code id generated served renewed starts
+    local base=https://$SMOKE_ID-panel:8443
     local new_password=smoke-panel-password-1
     check "panel: client c1 is running" server_ip c1 || return 1
     check "panel: client c2 is running" server_ip c2 || return 1
@@ -4226,6 +5400,24 @@ smoke_panel() {
     check "panel: own key, not the VPN server's" contains "$out" "differ"
     out=$(server_exec panel stat -c '%U %a' /config/panel/tls/key.pem 2>&1)
     check "panel: panel key is root's, mode 600" contains "$out" "root 600"
+    # The panel's certificate is issued again in place, as a renewal would,
+    # and the web process serves the new one within the sampling interval
+    # without starting again.
+    ip=$(server_ip panel)
+    served=$(served_serial "$ip" "$SMOKE_ID-panel")
+    check "panel: the certificate it serves is read" matches "$served" '^serial='
+    starts=$(server_logs panel | grep -c 'panel: serving https on port 8443')
+    server_exec panel sh -c 'certtool --generate-certificate --load-privkey /config/panel/tls/key.pem \
+        --load-ca-certificate /config/certs/ca.pem --load-ca-privkey /config/certs/ca-key.pem \
+        --template /run/ocserv/panel.tmpl --outfile /config/panel/tls/cert.new >/dev/null 2>&1 &&
+        mv /config/panel/tls/cert.new /config/panel/tls/cert.pem'
+    renewed=$(server_exec panel cat /config/panel/tls/cert.pem |
+        "$ENGINE" exec -i "$SMOKE_ID-c1" openssl x509 -noout -serial 2>&1)
+    check "panel: the certificate is issued again with a new serial number" test "$renewed" != "$served"
+    check "panel: a renewed certificate is served without a restart" \
+        within 30 serves_serial "$ip" "$SMOKE_ID-panel" "$renewed"
+    out=$(server_logs panel | grep -c 'panel: serving https on port 8443')
+    check "panel: the web process kept running through the renewal" test "$out" == "$starts"
     out=$(server_exec panel cat /config/panel/audit.log 2>&1)
     check "panel: audit log records the first admin" contains "$out" '"action":"admin.bootstrap"'
     password=$(server_logs panel)
@@ -4269,6 +5461,14 @@ smoke_panel() {
     out=$("${web[@]}" "$base/" 2>&1)
     check "panel: dashboard shown once signed in" contains "$out" '<h1 class="h1">Dashboard</h1>'
     out=$("${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" -d '' "$base/logout" 2>&1)
+    check "panel: a sign-out without the session's token is sent to the sign-in page" \
+        test "$out" == "303 $base/login"
+    out=$("${web[@]}" "$base/" 2>&1)
+    check "panel: which leaves the session open" contains "$out" '<h1 class="h1">Dashboard</h1>'
+    csrf=${out#*name=\"csrf\" value=\"}
+    csrf=${csrf%%\"*}
+    out=$("${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" \
+        --data-urlencode "csrf=$csrf" "$base/logout" 2>&1)
     check "panel: sign out" test "$out" == "303 $base/login"
     out=$("${web[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' "$base/" 2>&1)
     check "panel: signed out, the dashboard sends to the sign-in page" test "$out" == "303 $base/login"
@@ -4359,7 +5559,10 @@ smoke_panel() {
     check "panel: a code from the app turns it on" test "$out" == "303 $base/"
     out=$("${far[@]}" "$base/" 2>&1)
     check "panel: dashboard shown once the app is on" contains "$out" '<h1 class="h1">Dashboard</h1>'
-    out=$("${far[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" -d '' "$base/logout" 2>&1)
+    csrf=${out#*name=\"csrf\" value=\"}
+    csrf=${csrf%%\"*}
+    out=$("${far[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" \
+        --data-urlencode "csrf=$csrf" "$base/logout" 2>&1)
     check "panel: sign out off the trusted networks" test "$out" == "303 $base/login"
     out=$("${far[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' -H "Origin: $base" \
         --data-urlencode name=admin --data-urlencode "password=$new_password" "$base/login" 2>&1)
@@ -4547,7 +5750,7 @@ smoke_panel() {
     check "panel: the Bans page locks the setting LOCATION_CHECKS makes" contains "$out" \
         "LOCATION_CHECKS</span> in the container's environment."
     out=$("${web[@]}" "$base/" 2>&1)
-    check "panel: the dashboard lists recent events" contains "$out" '<li class="ev" data-kind="ban">'
+    check "panel: the dashboard lists recent events" contains "$out" 'data-kind="ban">'
     out=$(server_logs panel)
     check "panel: ocserv's log still reaches the container log" contains "$out" \
         "failed authentication for '$SMOKE_USER'"
@@ -4601,13 +5804,107 @@ run_emulated() {
     check "emulated: ocserv accepts the rendered configuration" "$ENGINE" run --rm "${platform[@]}" \
         -e CONFIG_DIR=/tmp/config -e RUNTIME_DIR=/tmp/run --entrypoint bash "$IMAGE" -c '
         set -Eeuo pipefail
-        for module in common settings legacy certs config system firewall; do
+        for module in common settings legacy certs config system firewall ids; do
             source /usr/local/lib/ocserv-docker/$module.sh
         done
         load_settings; prepare_dirs; ensure_certificates; ensure_passwd_file
         IPV6_ENABLED=true RESTRICT_ENABLED=false
         conf_build; conf_write "$RUNTIME_DIR/ocserv.conf" test
         ocserv --test-config --config "$RUNTIME_DIR/ocserv.conf"'
+}
+
+# The image's packages and files: no vulnerability and no secret, as trivy
+# finds them, but those tests/trivyignore waives. trivy.json in the reports
+# lists every finding, the waived ones included.
+security_image() {
+    "$ENGINE" save -o "$T/image.tar" "$IMAGE" || return 1
+    cp "$REPO/tests/trivyignore" "$T/trivyignore" || return 1
+    chmod 0755 "$T"
+    chmod 0644 "$T/image.tar" "$T/trivyignore"
+    check "security: trivy writes its report of the image" \
+        "$ENGINE" run --rm -v "$T:/work:ro" -v "$SECURITY_REPORTS:/out" "$TRIVY_IMAGE" image --quiet \
+        --input /work/image.tar --scanners vuln,secret --format json --output /out/trivy.json
+    check "security: trivy finds no vulnerability and no secret that tests/trivyignore does not waive" \
+        "$ENGINE" run --rm -v "$T:/work:ro" "$TRIVY_IMAGE" image --quiet --input /work/image.tar \
+        --scanners vuln,secret --ignorefile /work/trivyignore --exit-code 1 --format table
+}
+
+# zap_port <host> <address> <url> <label>: ZAP's baseline scan of one port,
+# which fails on any warning tests/zap-baseline.conf does not accept.
+zap_port() {
+    cp "$REPO/tests/zap-baseline.conf" "$SECURITY_REPORTS/zap-baseline.conf"
+    "$ENGINE" run --rm --network "$SECURITY_NET" --add-host "$1:$2" -v "$SECURITY_REPORTS:/zap/wrk:rw" \
+        "$ZAP_IMAGE" zap-baseline.py -t "$3" -c zap-baseline.conf -J "zap-$4.json" -r "zap-$4.html"
+}
+
+# testssl_port <host> <address> <port>: testssl.sh's findings on one port,
+# which fail at MEDIUM and above unless TESTSSL_ACCEPTED names them.
+testssl_port() {
+    "$ENGINE" run --rm --network "$SECURITY_NET" --add-host "$1:$2" -v "$SECURITY_REPORTS:/out" \
+        "$TESTSSL_IMAGE" --warnings batch --quiet --color 0 --ip "$2" \
+        --jsonfile "/out/testssl-$3.json" "$1:$3" >"$SECURITY_REPORTS/testssl-$3.txt" 2>&1
+    python3 -I - "$SECURITY_REPORTS/testssl-$3.json" "$TESTSSL_ACCEPTED" <<'EOF'
+import json
+import sys
+
+accepted = set(sys.argv[2].split())
+with open(sys.argv[1]) as report:
+    findings = [item for item in json.load(report)
+                if item.get("severity") in ("MEDIUM", "HIGH", "CRITICAL") and item["id"] not in accepted]
+for item in findings:
+    print(item["severity"], item["id"], item.get("finding", ""))
+sys.exit(1 if findings else 0)
+EOF
+}
+
+# The ports a server exposes with the panel, the portal and the metrics
+# port on, reached by the host name they answer to, as from the internet.
+security_web() {
+    local host ip port
+    "$ENGINE" network create --subnet "$SECURITY_SUBNET" "$SECURITY_NET" >/dev/null || return 1
+    ON_NET=$SECURITY_NET start_server security PANEL_ENABLED=true PANEL_PORTAL_ENABLED=true \
+        "PANEL_ALLOWED_NETWORKS=$SECURITY_SUBNET" METRICS_PORT=8447 "METRICS_NETWORKS=$SECURITY_SUBNET"
+    check "security: the server starts with the panel, the portal and the metrics port" \
+        wait_ready security || return 1
+    for _ in $(seq 1 30); do
+        [[ $(server_logs security) == *"serving the VPN user portal on port 8444"* ]] && break
+        sleep 1
+    done
+    host=$SMOKE_ID-security
+    ip=$(ON_NET=$SECURITY_NET server_ip security)
+    for port in 4443 8443 8444; do
+        check "security: ZAP's baseline accepts every answer on port $port" \
+            zap_port "$host" "$ip" "https://$host:$port/" "$port"
+        check "security: testssl.sh finds no weakness on port $port" testssl_port "$host" "$ip" "$port"
+    done
+    check "security: ZAP's baseline accepts every answer on the metrics port" \
+        zap_port "$host" "$ip" "http://$host:8447/" 8447
+    stop_server security
+}
+
+# Removes what the security mode made, and hands its reports back to the
+# user who ran it, as rootless podman leaves the scanners' files owned by
+# their own mapped users.
+security_cleanup() {
+    smoke_cleanup
+    "$ENGINE" network inspect "$SECURITY_NET" >/dev/null 2>&1 && "$ENGINE" network rm "$SECURITY_NET" >/dev/null 2>&1
+    if [[ $ENGINE == podman ]]; then
+        podman unshare chown -R 0:0 "$SECURITY_REPORTS" >/dev/null 2>&1
+    fi
+    return 0
+}
+
+run_security() {
+    IMAGE=${1:?usage: tests/run.sh security <image>}
+    select_engine
+    server_flags
+    SECURITY_REPORTS=${SECURITY_REPORTS:-$PWD/security-reports}
+    mkdir -p "$SECURITY_REPORTS"
+    chmod 0777 "$SECURITY_REPORTS"
+    SMOKE_CLEANUP=security_cleanup
+    note "security scans of $IMAGE with $ENGINE, reports in $SECURITY_REPORTS"
+    section security_image
+    section security_web
 }
 
 summary() {
@@ -4628,8 +5925,12 @@ case ${1:-} in
         section run_emulated "${2:-}"
         summary
         ;;
+    security)
+        run_security "${2:-}"
+        summary
+        ;;
     *)
-        printf 'usage: %s unit | smoke <image> | emulated <image>\n' "$0" >&2
+        printf 'usage: %s unit | smoke <image> | emulated <image> | security <image>\n' "$0" >&2
         exit 2
         ;;
 esac

@@ -23,6 +23,12 @@ The build applies every file in `patches/` to the ocserv source before compiling
 
 `ocserv-oidc-browser-login-beside.patch` lets the single sign-on browser login sit beside the password. ocserv starts every sign-in on its first method and switches only for a certificate or Kerberos, so a browser login in `enable-auth` was never offered. With the patch, a client that announces single sign-on, or returns the token of a finished browser login, without a bearer token or a certificate, is switched to the browser login; other clients keep the password.
 
+`ocserv-sso-form-action.patch` keeps the group a user picks by address, such as the server's address plus `/staff`, through a browser login. ocserv settles the group when the client returns the login's token, and its form names no address to return it to, so a client such as openconnect returns it to `/` and the group is lost. With the patch, the form names the address the client came to, and the token goes back there.
+
+`ocserv-error-page-headers.patch` sends the headers `SECURITY_HEADERS` sets with every answer. ocserv adds its `included-http-headers` to its sign-in pages and a few other answers only, so its not-found page, its refusals of a sign-in or a cookie, its service-unavailable answers and the single sign-on redirect and final page went out without HSTS, the content security policy and the rest, and the not-found and unauthorized pages named no content type. With the patch every answer carries the headers, and those two pages name `text/html`. The smoke test checks a not-found answer for them.
+
+`ocserv-dtls-priority-buffer.patch` gives room to the priority string of the UDP channel a client like GnuTLS's openconnect negotiates with a pre-shared key. ocserv builds it from `TLS_PRIORITIES` in a 256-byte buffer and cut a longer one short, so the channel's setup failed and the server ended the session; the image's own default became long enough to hit it. With the patch the buffer holds 1024 bytes. The smoke test connects such a client.
+
 ## Single sign-on
 
 The default image is built without ocserv's OIDC module. That module's cjose and libcurl link against OpenSSL, so the default image has no OpenSSL. `OIDC=true` builds the image with the module, which the `-oidc` tags publish:

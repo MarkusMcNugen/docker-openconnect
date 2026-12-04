@@ -1,0 +1,44 @@
+--- a/src/worker-auth.c
++++ b/src/worker-auth.c
+@@ -390,6 +390,7 @@
+ 		char *secret_param = NULL;
+ 		char *login_url;
+ 		char *escaped_url;
++		char *escaped_action;
+ 		const char *browser_mode = "";
+ 		unsigned int external_browser = 0;
+ 
+@@ -447,6 +448,19 @@
+ 			return -1;
+ 		}
+ 
++		/*
++		 * The token comes back to the address the client came to, so
++		 * the group that address picks with select-group-by-url
++		 * applies to the login. A client posts a form without an
++		 * action to /.
++		 */
++		escaped_action = xml_escape(ws, ws->req.url);
++		if (escaped_action == NULL) {
++			talloc_free(escaped_url);
++			talloc_free(secret_param);
++			return -1;
++		}
++
+ 		str_init(&str, ws);
+ 		ret = str_append_printf(
+ 			&str,
+@@ -460,10 +474,11 @@
+ 			"<sso-v2-login-final>https://%s/+CSCOE+/saml_ac_login.html%s</sso-v2-login-final>\n"
+ 			"<sso-v2-token-cookie-name>acSamlv2Token</sso-v2-token-cookie-name>\n"
+ 			"<sso-v2-error-cookie-name>acSamlv2Error</sso-v2-error-cookie-name>\n"
+-			"<form><input type=\"sso\" name=\"sso-token\"/></form>\n"
++			"<form method=\"post\" action=\"%s\"><input type=\"sso\" name=\"sso-token\"/></form>\n"
+ 			"</auth></config-auth>",
+-			browser_mode, escaped_url, host, secret);
++			browser_mode, escaped_url, host, secret, escaped_action);
+ 		talloc_free(escaped_url);
++		talloc_free(escaped_action);
+ 		talloc_free(secret_param);
+ 
+ 		if (ret < 0) {

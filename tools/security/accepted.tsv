@@ -1,0 +1,40 @@
+# The findings of assess.sh's scanners accepted in the image, one a line:
+# the tool, the finding's id, where it may occur and the reason, separated
+# by tabs. Where is a regular expression searched in the finding's address,
+# or for semgrep in its path and line. judge.py fails the assessment on any
+# other finding.
+zap	2	.*	The panel shows the networks and addresses an admin manages, and only to signed-in admins.
+zap	10015	.*	Every answer sends Cache-Control: no-store, which forbids storing it; the rule also asks for no-cache and must-revalidate beside it.
+zap	10027	/assets/app\.js	The comments of app.js use plain words the rule looks for, such as where, from, user and admin; none holds a secret.
+zap	10031	.*	Informational: a form's values are written back into the page, escaped by askama; ZAP's cross-site scripting rules found nothing.
+zap	10058	/groups/[^/?]+$|/settings$	These addresses are a page as well as a form: a GET shows the page and changes nothing.
+zap	10104	.*	Informational: the dashboard's answer differs between requests, as its live figures do; no page depends on the user agent.
+zap	10109	.*	Informational: it names the kind of application and finds nothing.
+zap	10111	.*	Informational: a form that takes a password, the mail server's.
+zap	40018	^POST https://[^/]+:8443/firewall/	ocpanel keeps its data in files and has no SQL; each post to the firewall's forms changes the draft, the scan settings or the running scan, so ZAP's paired requests got different pages.
+zap	40018	^POST https://[^/]+:8443/(groups|users)/	ocpanel keeps its data in files and locks no SQL crate; ZAP strips its own typed value from each page before comparing them, and that value, ZAP, is also the name it gave the group or user, so the original page loses the name throughout and the paired pages differ.
+nuclei	tls-version	.*	Informational: the TLS versions offered, 1.2 and 1.3.
+nuclei	ssl-issuer	.*	Informational: the certificate's issuer, here the test instance's own CA.
+nuclei	ssl-dns-names	.*	Informational: the names the certificate holds.
+nuclei	form-detection	.*	Informational: the sign-in forms of the panel and the portal.
+nuclei	options-method	.*	Informational: the methods the panel and the portal allow, GET and HEAD.
+nuclei	untrusted-root-certificate	.*	The test instance's certificates come from the image's own CA, which no client trusts unaided.
+nuclei	cisco-asa-detect	:4443	ocserv answers as a Cisco ASA so that AnyConnect clients connect; that is the VPN port's purpose.
+nuclei	missing-cookie-samesite-strict	:4443	ocserv's own cookies, which the owner chose to leave without SameSite: VPN clients ignore it, and a Strict cookie could break the single sign-on return.
+nuclei	http-missing-security-headers:strict-transport-security	:8447	The metrics port is plain HTTP for the networks METRICS_NETWORKS lists, so HSTS cannot apply to it.
+nikto	999100	:4443/$	ocserv's X-Transcend-Version header, which AnyConnect clients need.
+nikto	001191	:4443/_vti_bin/	ocserv answers any post with its sign-in XML, which nikto takes for a FrontPage server; there is none.
+nikto	001192	:4443/_vti_bin/	ocserv answers any post with its sign-in XML, which nikto takes for a FrontPage server; there is none.
+nikto	001193	:4443/_vti_bin/	ocserv answers any post with its sign-in XML, which nikto takes for a FrontPage server; there is none.
+nikto	001194	:4443/_vti_bin/	ocserv answers any post with its sign-in XML, which nikto takes for a FrontPage server; there is none.
+nikto	001574	:4443/auth/$	ocserv's sign-in address for AnyConnect clients.
+nikto	999990	:844[34]/$	Informational: the methods the panel and the portal allow, GET and HEAD.
+nikto	013587	:8447/$	The metrics port is plain HTTP for the networks METRICS_NETWORKS lists, so HSTS cannot apply to it.
+semgrep	generic.html-templates.security.var-in-href.var-in-href	/templates/	Each link starts with a path or a scheme the server writes (/, otpauth: or data:), so no request can make it a javascript: link, and askama escapes the rest.
+semgrep	python.flask.security.xss.audit.template-unescaped-with-safe.template-unescaped-with-safe	/templates/(enroll|kit|portal_key)\.html:	The QR code of an authenticator key: an SVG of shapes and numbers that qr.rs draws, in which the key's text never appears.
+semgrep	generic.html-templates.security.unquoted-attribute-var.unquoted-attribute-var	/templates/sites\.html:	The attribute is quoted; the rule misreads the template tags inside the quotes.
+semgrep	rust.lang.security.temp-dir.temp-dir	/src/(dev|testdir)\.rs:	The development server and the tests, which a release build leaves out.
+semgrep	rust.lang.security.temp-dir.temp-dir	/src/files\.rs:	WorkDir names its directory with 64 random bits and creates it private, failing when it exists.
+semgrep	rust.lang.security.current-exe.current-exe	/src/helper\.rs:	The helper starts its own program again as the web process; on Linux that is the root-owned binary /proc/self/exe names.
+semgrep	rust.lang.security.args-os.args-os	/src/main\.rs:	Informational: it reads the command line.
+semgrep	python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected	/scripts/check-crate-age\.py:	A CI script that asks crates.io when each locked crate was published; it is not in the image.

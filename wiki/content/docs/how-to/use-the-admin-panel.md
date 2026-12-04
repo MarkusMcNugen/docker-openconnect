@@ -53,13 +53,20 @@ At a sign-in from outside, choose **Use a passkey**, or enter the code from the 
 
 ![The second-factor page: a Use a passkey button, and below it a field for the code from the authenticator app](/images/panel/second-factor.png)
 
+## Search the panel
+
+The search box at the top of every page finds the panel's pages and sections, the firewall's objects and rules, VPN users, groups, sites, client certificates, connected sessions, the neighbor table, the last scan's hosts and what Live events names. Type a name, an address, a network such as `10.20.0.0/24`, a hardware address or a rule number. An address also finds the networks and groups that hold it and the rules that name them. Owners also find each setting and admin; the audit log is not searched.
+
+`Ctrl+K` or `/` puts the cursor in the box. The arrow keys pick a result and `Enter` follows it: its page opens with the row lit for half a second.
+
 ## Where each task is
 
 - **Dashboard**: the server's state, the connected sessions and traffic over the last `PANEL_HISTORY_HOURS`, the newest events, and the container the panel runs in, which tells [several servers behind a load balancer](../run-several-servers-behind-a-load-balancer/) apart.
 - **Sessions**, **VPN users** and **Groups**: [Manage Users](../manage-users/), and for authenticator keys [Add Two-Factor Login](../add-two-factor-login/).
-- **Live events**, **Bans** and **Audit log**: [Troubleshoot](../troubleshoot/#watch-the-server), with the country rules in [Block Or Allow Countries](../block-countries/) and the location checks, their refusals and vacations in [Check Where Sign-ins Come From](../check-where-sign-ins-come-from/).
+- **Live events**, **Bans** and **Audit log**: [Troubleshoot](../troubleshoot/#watch-the-server), with the country rules in [Block Or Allow Countries](../block-countries/), the CrowdSec bouncer in [Block Attackers With CrowdSec](../block-attackers-with-crowdsec/), and the location checks, their refusals and vacations in [Check Where Sign-ins Come From](../check-where-sign-ins-come-from/).
 - **Alerts**: [Get Alerts](../get-alerts/), what alerts each admin and where: ntfy, Telegram, a webhook or email.
 - **Sites**: [Connect Sites Through The VPN](../connect-sites-through-the-vpn/).
+- **Firewall**: [Control What VPN Clients Reach](../control-what-vpn-clients-reach/).
 - **Settings**: [Customize ocserv](../customize-ocserv/#the-settings-page), with its tunnel section in [Tunnel Only Some Networks](../tunnel-only-some-networks/).
 - **Certificates**: [Use Your Own Certificate](../use-your-own-certificate/) and [Sign In With Certificates](../sign-in-with-certificates/).
 

@@ -20,14 +20,15 @@ A VPN leaks when a client's traffic reaches the internet without passing through
 The container loads its own firewall into its network namespace before ocserv starts (`rootfs/usr/local/lib/ocserv-docker/firewall.sh`). With nftables it is one table, loaded atomically, so a half-applied rule set never exists:
 
 - **Forwarding is denied by default.** Only traffic from a client, and the replies to it, is forwarded. A connection from outside to a client's VPN address is dropped, so clients are not reachable from the networks the server sits on.
-- **Clients are isolated.** Traffic from one VPN client to another is dropped, so a compromised device cannot scan or attack the others. [Site-to-site rules](../../how-to/connect-sites-through-the-vpn/) open only the paths they name, between clients and the networks behind sites, and a site's networks reach past the VPN only when the admin panel lets them. `CLIENT_TO_CLIENT=true` allows all traffic between clients.
+- **Clients are isolated.** The [firewall policy](../../how-to/control-what-vpn-clients-reach/) starts with a rule dropping traffic from one VPN client to another, so a compromised device cannot scan or attack the others. Rules above it open only the paths they name, between clients and the networks behind sites, and a site's networks reach past the VPN only when the admin panel lets them. `CLIENT_TO_CLIENT=true` turns the isolation rule off.
+- **The firewall policy decides the rest.** Every packet a VPN client sends meets protected rules first, among them a drop for the cloud metadata addresses, then the policy's rules in order, then a deny no admin can remove.
 - **A tunnel speaks only for its own addresses.** A packet from a tunnel must come from an address that tunnel owns: the client's VPN address, or a network published behind it. Anything else is dropped before any rule sees it, so a client cannot send as another client or as a site. On a kernel that cannot make this check, the container warns at start and no site-to-site rule opens anything.
 - **The container is closed to clients.** A client can ping the server's tunnel address and nothing else on the container.
 - **TCP MSS clamping** keeps TCP segments within the tunnel's MTU, so large downloads do not stall on dropped oversized packets.
 - **Source NAT** translates client addresses to the container's own address on the way out. `NAT=false` leaves it off for a network that routes the VPN pool instead.
-- **Route restriction** (split-include mode) is applied per client by ocserv's own nftables helper, which allows the client's routes and DNS servers and rejects everything else.
+- **Route restriction** (split-include mode) is applied per client by ocserv's own nftables helper, or on legacy iptables by the container's route-restriction script, which pass the client's routes and DNS servers on to the firewall policy and reject everything else.
 
-Hosts without nf_tables get the same rules through legacy iptables, without route restriction and without site-to-site rules that name a group.
+Hosts without nf_tables get the same rules through legacy iptables, with ipset sets holding the addresses each rule names.
 
 ## The TLS channel
 
@@ -68,3 +69,4 @@ The panel's blocklist drops a blocked address at the firewall on every port. Beh
 - The binaries are built with stack protection, fortified string functions, full RELRO and position-independent code.
 - The runtime image contains only the libraries the binaries link against, the firewall tools, `certtool`, bash and tini. Compilers stay in the build stages.
 - Every published image has an SBOM and build provenance attached in the registry.
+- Every build is scanned before it is published, and each release is assessed first, signed in, as the internet would reach it; [Security Checks](../../reference/security-checks/) lists what runs.
