@@ -2961,7 +2961,8 @@ smoke_iptables() {
     local out tried module admin banned lapi far_ip=203.0.113.32 password=smoke-ipt-password-1
     local signature="GPL ATTACK_RESPONSE id check returned root"
     out=$(client_exec c1 cat /proc/modules 2>&1)
-    for module in iptable_mangle iptable_raw xt_TCPMSS xt_NFLOG xt_multiport xt_set ip_set_hash_net; do
+    for module in iptable_mangle iptable_raw ip6table_filter ip6table_nat ip6table_mangle ip6table_raw \
+        xt_TCPMSS xt_NFLOG xt_multiport xt_set ip_set_hash_net; do
         check "iptables: the host has loaded $module" contains "$out" "$module " || return 1
     done
     admin=$(server_ip c1)

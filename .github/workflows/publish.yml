@@ -209,8 +209,11 @@ jobs:
       - name: Load the kernel modules legacy iptables uses
         if: matrix.tests == 'smoke'
         run: |
-          sudo modprobe -a iptable_mangle iptable_raw xt_TCPMSS xt_NFLOG xt_multiport xt_set ip_set_hash_net
-          lsmod | grep -E '^(iptable_mangle|iptable_raw|xt_TCPMSS|xt_NFLOG|xt_multiport|xt_set|ip_set_hash_net) '
+          sudo modprobe -a iptable_filter iptable_nat iptable_mangle iptable_raw \
+            ip6table_filter ip6table_nat ip6table_mangle ip6table_raw ipt_REJECT ip6t_REJECT \
+            xt_conntrack xt_comment xt_mark xt_MASQUERADE xt_multiport xt_NFLOG xt_set xt_TCPMSS xt_time \
+            nfnetlink_log ip_set_hash_ip ip_set_hash_net
+          lsmod | grep -cE '^(ip6?table_|ip6?t_REJECT|xt_|nfnetlink_log|ip_set_hash)'
       - name: Smoke test
         if: matrix.tests == 'smoke'
         env:

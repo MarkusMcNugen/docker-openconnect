@@ -59,7 +59,7 @@ The image works with Docker's default capabilities plus `NET_ADMIN`. The compose
 | Feature | Use |
 |---|---|
 | nf_tables, with NAT and masquerade | The firewall, and ocserv's route restriction. |
-| legacy iptables (`ip_tables`, `iptable_nat`, `xt_TCPMSS`; for route restriction also `ipt_REJECT` and `ip6t_REJECT`) | Used when nf_tables is missing. |
+| legacy iptables: the IPv4 and IPv6 `filter`, `nat`, `mangle` and `raw` tables (`iptable_*`, `ip6table_*`), `xt_TCPMSS`, `xt_NFLOG`, `xt_multiport`, `xt_set`, `xt_conntrack` and `ip_set_hash_net`; for route restriction also `ipt_REJECT` and `ip6t_REJECT` | Used when nf_tables is missing. The container cannot load modules, so the host must have these loaded. |
 | NFLOG (`nfnetlink_log`; with legacy iptables also `xt_NFLOG`, `xt_mark` and `iptable_raw`) | Suricata, with `IDS_ENABLED`. |
 | ipset (`ip_set`, `ip_set_hash_net`, `xt_set`), with legacy iptables only | The sets of the CrowdSec bouncer, the country rules and the firewall policy rules that name addresses; the country rules also need `xt_multiport`. |
 | tun | The tunnels. |
