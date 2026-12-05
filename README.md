@@ -51,31 +51,15 @@
 <summary><b>What you get</b></summary>
 
 - The newest ocserv release, compiled from its signed tarball; a new upstream release is [published within a day](https://wiki.variablyconstant.com/docker-openconnect/explanation/how-the-image-stays-current/).
-- [No leaks](https://wiki.variablyconstant.com/docker-openconnect/explanation/security-model/#leak-protection): full-tunnel clients get an IPv6 address and route through the VPN, so native IPv6 cannot bypass it, and DNS goes through the tunnel.
-- TLS 1.3 and 1.2 with forward secrecy and AEAD ciphers only.
-- A default-drop firewall inside the container, with VPN clients isolated from each other and route restriction in split-tunnel mode.
-- No `--privileged`: a read-only container with only the capabilities it uses, and no package manager or OpenSSL inside.
-- [Every ocserv option as an environment variable](https://wiki.variablyconstant.com/docker-openconnect/reference/environment-variables/), with moderate defaults for each limit.
-- [Two-factor login](https://wiki.variablyconstant.com/docker-openconnect/how-to/add-two-factor-login/) with time-based one-time codes.
-- [Certificate sign-in](https://wiki.variablyconstant.com/docker-openconnect/how-to/sign-in-with-certificates/), alone or with the password, from a client CA that signs nothing else or [a CA of your own](https://wiki.variablyconstant.com/docker-openconnect/how-to/sign-in-with-certificates/#use-your-own-ca).
-- [Camouflage](https://wiki.variablyconstant.com/docker-openconnect/how-to/hide-the-server-with-camouflage/): the server looks like an empty web site without a secret in the URL.
-- A private CA and server certificate created on first start and renewed with the same key, or [your own certificate](https://wiki.variablyconstant.com/docker-openconnect/how-to/use-your-own-certificate/), reloaded when it changes.
-- [PROXY protocol](https://wiki.variablyconstant.com/docker-openconnect/how-to/run-behind-a-reverse-proxy/) for running behind Traefik or HAProxy on a shared port 443.
-- [Several servers behind one load balancer](https://wiki.variablyconstant.com/docker-openconnect/how-to/run-several-servers-behind-a-load-balancer/), each draining its sessions when it stops.
-- [Failover to a second server](https://wiki.variablyconstant.com/docker-openconnect/how-to/set-up-failover/) that keeps the users, codes, certificates and panel settings in step and takes the VPN's address within seconds, with a small witness that makes it the primary.
-- Images for `linux/amd64`, `linux/arm64` and `linux/arm/v7`, each with an SBOM and build provenance.
-- Every image [scanned with Trivy, ZAP and testssl.sh](https://wiki.variablyconstant.com/docker-openconnect/reference/security-checks/) before it is published, and assessed signed in before each release.
-- [Upgrades in place](https://wiki.variablyconstant.com/docker-openconnect/how-to/upgrade-from-1x/) from the 1.x image, keeping users, certificates and hand-edited settings.
-- An optional [web admin panel](https://wiki.variablyconstant.com/docker-openconnect/reference/environment-variables/#admin-panel), off by default: sessions, VPN users with a printable onboarding kit, groups, bans, live events and an audit log, behind passkeys or authenticator codes.
-- An ordered [firewall policy](https://wiki.variablyconstant.com/docker-openconnect/how-to/control-what-vpn-clients-reach/) for what VPN clients reach, by user, group, network and service.
-- A [CrowdSec bouncer](https://wiki.variablyconstant.com/docker-openconnect/how-to/block-attackers-with-crowdsec/) that drops the addresses your CrowdSec bans.
-- [Intrusion detection](https://wiki.variablyconstant.com/docker-openconnect/how-to/detect-intrusions-with-suricata/) with Suricata and the free ET Open rules, alerting without blocking.
-- A [search box](https://wiki.variablyconstant.com/docker-openconnect/how-to/use-the-admin-panel/#search-the-panel) in the admin panel for pages, firewall rules, users, sessions and addresses.
-- A firewall blocklist that drops an address on every port, by hand or after repeated bans.
-- [Country rules](https://wiki.variablyconstant.com/docker-openconnect/how-to/block-countries/) that block listed countries, or allow only them, at the firewall, with DB-IP Lite in the image or MaxMind GeoLite2 with your own key.
-- [Location checks](https://wiki.variablyconstant.com/docker-openconnect/how-to/check-where-sign-ins-come-from/) that score each VPN and panel sign-in by where it comes from against the account's habits, alert on an unusual one and refuse an implausible one, with vacations and Allow this place.
-- [Alerts](https://wiki.variablyconstant.com/docker-openconnect/how-to/get-alerts/) to each admin's phone, chat or inbox through ntfy, Telegram, a webhook or email: automatic blocks, panel sign-ins from outside your networks, location check refusals, and a daily count of country rule drops.
-- An optional user portal where VPN users see how to connect, change their password and set up their authenticator app.
+- [No leaks](https://wiki.variablyconstant.com/docker-openconnect/explanation/security-model/#leak-protection): IPv6 and DNS go through the tunnel.
+- A read-only container without `--privileged`, TLS 1.3 and 1.2 with AEAD ciphers only, and a default-drop firewall.
+- [Every ocserv option as an environment variable](https://wiki.variablyconstant.com/docker-openconnect/reference/environment-variables/).
+- [Two-factor login](https://wiki.variablyconstant.com/docker-openconnect/how-to/add-two-factor-login/) and [certificate sign-in](https://wiki.variablyconstant.com/docker-openconnect/how-to/sign-in-with-certificates/), from the image's client CA or [your own](https://wiki.variablyconstant.com/docker-openconnect/how-to/sign-in-with-certificates/#use-your-own-ca).
+- [Failover](https://wiki.variablyconstant.com/docker-openconnect/how-to/set-up-failover/) to a second server, or [several servers behind a load balancer](https://wiki.variablyconstant.com/docker-openconnect/how-to/run-several-servers-behind-a-load-balancer/).
+- Images for `linux/amd64`, `linux/arm64` and `linux/arm/v7`, [scanned with Trivy, ZAP and testssl.sh](https://wiki.variablyconstant.com/docker-openconnect/reference/security-checks/) before they are published.
+- An optional [admin panel](https://wiki.variablyconstant.com/docker-openconnect/reference/environment-variables/#admin-panel) and user portal, with an ordered [firewall policy](https://wiki.variablyconstant.com/docker-openconnect/how-to/control-what-vpn-clients-reach/), bans, live events and a [search box](https://wiki.variablyconstant.com/docker-openconnect/how-to/use-the-admin-panel/#search-the-panel).
+- [CrowdSec](https://wiki.variablyconstant.com/docker-openconnect/how-to/block-attackers-with-crowdsec/), [intrusion detection with Suricata](https://wiki.variablyconstant.com/docker-openconnect/how-to/detect-intrusions-with-suricata/) and [country rules](https://wiki.variablyconstant.com/docker-openconnect/how-to/block-countries/) at the firewall.
+- [Location checks](https://wiki.variablyconstant.com/docker-openconnect/how-to/check-where-sign-ins-come-from/) on every sign-in, and [alerts](https://wiki.variablyconstant.com/docker-openconnect/how-to/get-alerts/) by ntfy, Telegram, a webhook or email.
 
 </details>
 
