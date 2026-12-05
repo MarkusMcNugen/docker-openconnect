@@ -16,16 +16,16 @@
 # Publishing happens on a push to main, on a manual run, every week (for Alpine
 # package updates) and on the daily check when ocserv has released a version
 # that has no image yet. Pull requests build and test without pushing. A push
-# or pull request that changes only README.md, CHANGELOG.md or the wiki, none
-# of which the image holds, builds nothing.
+# or pull request that changes only README.md, CHANGELOG.md, the wiki or
+# Dependabot's settings, none of which the image holds, builds nothing.
 name: Publish image
 
 on:
   push:
     branches: [main]
-    paths-ignore: ["README.md", "CHANGELOG.md", "wiki/**"]
+    paths-ignore: ["README.md", "CHANGELOG.md", "wiki/**", ".github/dependabot.yml"]
   pull_request:
-    paths-ignore: ["README.md", "CHANGELOG.md", "wiki/**"]
+    paths-ignore: ["README.md", "CHANGELOG.md", "wiki/**", ".github/dependabot.yml"]
   schedule:
     - cron: "17 5 * * *"
     - cron: "41 4 * * 0"

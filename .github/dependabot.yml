@@ -1,14 +1,25 @@
 version: 2
+# Each ecosystem's updates arrive grouped, one pull request a week, which
+# the next version takes in rather than merging.
 updates:
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+    groups:
+      base-images:
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
   - package-ecosystem: gomod
     directory: /wiki
     schedule:
       interval: weekly
+    groups:
+      wiki-modules:
+        patterns: ["*"]
