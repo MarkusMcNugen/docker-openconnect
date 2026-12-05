@@ -204,6 +204,13 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo || echo 'no model name in /proc/cpuinfo'
           grep -m1 -ow -E 'avx512f|amx_tile' /proc/cpuinfo || echo 'no avx512f or amx_tile flag'
           LD_SHOW_AUXV=1 /bin/true | grep AT_MINSIGSTKSZ || echo 'no AT_MINSIGSTKSZ in the auxiliary vector'
+      # A container cannot load kernel modules, and the legacy iptables
+      # fallback that smoke_iptables drives needs these in the runner's kernel.
+      - name: Load the kernel modules legacy iptables uses
+        if: matrix.tests == 'smoke'
+        run: |
+          sudo modprobe -a iptable_mangle iptable_raw xt_TCPMSS xt_NFLOG xt_multiport xt_set ip_set_hash_net
+          lsmod | grep -E '^(iptable_mangle|iptable_raw|xt_TCPMSS|xt_NFLOG|xt_multiport|xt_set|ip_set_hash_net) '
       - name: Smoke test
         if: matrix.tests == 'smoke'
         env:

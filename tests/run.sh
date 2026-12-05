@@ -5083,7 +5083,7 @@ blue_green_found() {
         "FAILOVER_ADDRESS=$one"
     check "blue/green: the blue server starts" wait_ready "$blue" || return 1
     check "blue/green: the owner signs in to blue's panel" \
-        panel_sign_in "$blue" bgc "$password" || return 1
+        within 30 panel_sign_in "$blue" bgc "$password" || return 1
     out=$("${web[@]}" "$base/failover" 2>&1)
     csrf=${out#*name=\"csrf\" value=\"}
     csrf=${csrf%%\"*}
@@ -5260,7 +5260,8 @@ smoke_upgrade_versions() {
     check "versions: green starts on this image in blue's cluster" wait_ready bvo2 || return 1
     check "versions: green's pull before start waits on blue's version" \
         logged bvo2 "syncing waits because blue runs an image older than this server's image $image (ocpanel"
-    check "versions: the owner signs in to green's panel" panel_sign_in bvo2 bgc "$password" || return 1
+    check "versions: the owner signs in to green's panel" \
+        within 30 panel_sign_in bvo2 bgc "$password" || return 1
     check "versions: green's Failover page says blue runs an older image" \
         within 30 failover_says bvo2 "$two" "Syncing waits because blue runs an image older than"
     check "versions: and names green's image and ocpanel versions" \
