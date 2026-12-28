@@ -48,7 +48,7 @@ This image runs [ocserv](https://ocserv.openconnect-vpn.net/), the VPN server of
 <details open>
 <summary><b>What you get</b></summary>
 
-- Always the newest version of ocserv. A new version is [published within a day](https://wiki.variablyconstant.com/docker-openconnect/guide/how-the-image-stays-current/), after it has passed [more than 2,000 checks](https://wiki.variablyconstant.com/docker-openconnect/guide/tests/).
+- Use an image that is [tested as a real server](https://wiki.variablyconstant.com/docker-openconnect/guide/tests/) before it is published. If one of the more than 2,000 checks fails, the image is not published.
 - Send all IPv4 and IPv6 traffic and all DNS queries of your users through the VPN, or only the traffic for [some networks](https://docs.ocpanel.app/docs/network-and-firewall/tunnel-only-some-networks/).
 - Use only modern encryption. With VPN clients that support it, not even [a quantum computer](https://docs.ocpanel.app/docs/protection/move-to-post-quantum-keys/) can read the recorded traffic later. If you need it, turn on [FIPS mode](https://docs.ocpanel.app/docs/server/turn-on-fips-mode/).
 - Let users sign in with a password, [a code from an authenticator app](https://docs.ocpanel.app/docs/sign-in/add-two-factor-login/), [a certificate](https://docs.ocpanel.app/docs/sign-in/sign-in-with-certificates/), or [their company account](https://docs.ocpanel.app/docs/sign-in/sign-in-with-radius-or-oidc/).
@@ -152,7 +152,7 @@ You can use your data folder from version 1 with the current version. Your users
 ## Documentation
 
 - The [manual of ocpanel](https://docs.ocpanel.app/) describes how to install, use and maintain the server. The steps for this image are on the tab **Docker** of each page.
-- The [wiki of this image](https://wiki.variablyconstant.com/docker-openconnect/) describes only the image itself: Unraid, the upgrade from version 1, the updates and the tests. Its pages are in the folder [`wiki/`](https://github.com/MarkusMcNugen/docker-openconnect/tree/main/wiki).
+- The [wiki of this image](https://wiki.variablyconstant.com/docker-openconnect/) describes only the image itself: Unraid, the upgrade from version 1, the programs in the image and the tests. Its pages are in the folder [`wiki/`](https://github.com/MarkusMcNugen/docker-openconnect/tree/main/wiki).
 
 ## Build and test the image
 
@@ -164,7 +164,7 @@ bash tests/run.sh unit
 bash tests/run.sh smoke openconnect
 ```
 
-The first command builds the image with the newest versions of all programs. The second one checks the scripts of the image. The third one starts the image, connects VPN clients to it, and checks all functions, which takes a few hours. [How The Image Is Tested](https://wiki.variablyconstant.com/docker-openconnect/guide/tests/) describes all tests, and [How The Image Stays Current](https://wiki.variablyconstant.com/docker-openconnect/guide/how-the-image-stays-current/#build-the-image-yourself) describes the options for the build.
+The first command builds the image with the newest versions of all programs. The second one checks the scripts of the image. The third one starts the image, connects VPN clients to it, and checks all functions, which takes a few hours. [How The Image Is Tested](https://wiki.variablyconstant.com/docker-openconnect/guide/tests/) describes all tests, and [What The Image Contains](https://wiki.variablyconstant.com/docker-openconnect/guide/how-the-image-stays-current/#build-the-image-yourself) describes the options for the build.
 
 The admin panel comes from the project [ocpanel](https://github.com/Variably-Constant/ocpanel). The `Dockerfile` contains the version of ocpanel and the checksum of its source code. To build the image with your own copy of ocpanel, add `--build-context ocpanel=<folder>`.
 

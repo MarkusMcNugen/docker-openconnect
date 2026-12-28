@@ -1,22 +1,22 @@
 ---
-title: How The Image Stays Current
+title: What The Image Contains
 weight: 4
 aliases: [/docs/explanation/how-the-image-stays-current/]
 ---
 
-GitHub builds, tests and publishes the image automatically. If a program in the image has a new version, a new image is published within a day. To use it, download the image again and restart the container, as described in [Update And Remove](https://docs.ocpanel.app/docs/get-started/update-and-remove/).
+This page describes the programs in the image, the tags, our changes to ocserv, and how you build the image yourself.
 
-## When a new image is published
+GitHub builds, tests and publishes the image. If a test fails, nothing is published, and the last good image stays available. [How The Image Is Tested](../tests/) describes the tests, and [the changelog](https://github.com/MarkusMcNugen/docker-openconnect/blob/main/CHANGELOG.md) describes what we have changed in the image.
 
-| When | Why |
-|---|---|
-| **Every day, if there is a new version** | GitHub looks for new versions of ocserv, GnuTLS, leancrypto, strongSwan and Suricata once a day. If one of them has a new version, for example with a security fix, GitHub builds a new image. |
-| **Every week** | The new image gets the latest security fixes for the other packages of Alpine Linux, on which the image is based. |
-| **After each change of ours** | We have changed something in the image itself. [The changelog](https://github.com/MarkusMcNugen/docker-openconnect/blob/main/CHANGELOG.md) describes these changes. |
+To update your server, download the image again and restart the container, as described in [Update And Remove](https://docs.ocpanel.app/docs/get-started/update-and-remove/). This command shows which version of ocserv your container runs:
 
-Each image is tested before it is published. If a test fails, nothing is published, and the last good image stays available. [How The Image Is Tested](../tests/) describes the tests.
+```bash
+docker exec openconnect ocserv --version
+```
 
-## What is in the image
+## The programs in the image
+
+Each build uses the versions that this table names:
 
 | Program | What it does | Where it comes from |
 |---|---|---|
@@ -29,7 +29,7 @@ Each image is tested before it is published. If a test fails, nothing is publish
 
 If a signature or a checksum is not correct, the build stops.
 
-The images of Alpine Linux and Rust that the build uses are also fixed with a checksum. If there is a new version of them, the service Dependabot suggests the change to us.
+The images of Alpine Linux and Rust that the build uses are also fixed with a checksum.
 
 ## Which tag to use
 
@@ -37,9 +37,9 @@ The part of the image name after the colon is called the tag. With the tag, you 
 
 | Tag | What you get |
 |---|---|
-| `latest` | Always the newest image. |
-| `1.6` | The newest image that contains ocserv 1.6. |
-| `1.6.1` | The newest image that contains exactly this version of ocserv. |
+| `latest` | The newest image that has been published. |
+| `1.6` | The newest published image that contains ocserv 1.6. |
+| `1.6.1` | The newest published image that contains exactly this version of ocserv. |
 | `sha-<commit>` | Always the same image, built from one commit of the repository. You do not get updates, and no security updates either. |
 
 Each tag also exists with `-oidc` at the end, such as `latest-oidc`. In these images, VPN users can also [sign in at an identity provider](https://docs.ocpanel.app/docs/sign-in/sign-in-with-radius-or-oidc/) in their VPN client. For this, they contain more programs, such as cURL and OpenSSL. If you do not need this function, use an image without `-oidc`.

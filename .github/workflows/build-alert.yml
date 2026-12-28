@@ -1,0 +1,108 @@
+# Tells the owner when a build that starts by itself fails. The first failure
+# opens an issue and assigns it to the owner, which GitHub emails, each further
+# failure adds a comment, and the next build that works closes the issue. A
+# daily check that finds nothing to build closes it too, unless the failure
+# came while the image was built or tested. A run by hand opens an issue as a
+# test of the email.
+#
+# GitHub turns the schedules of a public repository off after 60 days without
+# activity in it, so each run turns the schedule of the build on again.
+name: Build alert
+
+on:
+  workflow_run:
+    workflows: [Publish image]
+    types: [completed]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: build-alert-${{ github.event.workflow.name }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  issue:
+    # A pull request shows the result of its build itself.
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      issues: write
+    env:
+      OWNER: MarkusMcNugen
+      # The jobs that build, and the one that publishes what they built.
+      BUILDS: "^(ocserv|test)"
+      PUBLISHES: "^release"
+      LEFT_OUT: Until a build works, there is no new image.
+    steps:
+      - name: Open, continue or close the issue about the build
+        env:
+          CONCLUSION: ${{ github.event_name == 'workflow_dispatch' && 'test' || github.event.workflow_run.conclusion }}
+          WORKFLOW: ${{ github.event.workflow.name }}
+          RUN: ${{ github.event.workflow_run.id }}
+          LINK: ${{ github.event.workflow_run.html_url }}
+        run: |
+          if [[ $CONCLUSION == test ]]; then
+            gh issue create --title "Test of the build alert" --assignee "$OWNER" --body \
+              "This is only a test. If GitHub has sent you an email about this issue, it also tells you when a build fails. You can close this issue."
+            exit
+          fi
+          # How many jobs whose name matches $1 the run had, without those it
+          # skipped, or with $2 only those that worked.
+          jobs() {
+            gh api --paginate "repos/$GH_REPO/actions/runs/$RUN/jobs" --jq '.jobs[] | [.name, .conclusion] | @tsv' |
+              awk -F '\t' -v name="$1" -v only="${2:-}" \
+                '$1 ~ name && $2 != "skipped" && (only == "" || $2 == only) { count++ } END { print count + 0 }'
+          }
+          title="The build $WORKFLOW fails"
+          marker="It failed while it was building."
+          # Anyone can open an issue with this title, so only the workflow's own
+          # counts.
+          issue=$(TITLE=$title gh issue list --state open --limit 1000 --json number,title,author --jq \
+            'map(select(.title == env.TITLE and .author.login == "app/github-actions")) | .[0].number // empty')
+          case $CONCLUSION in
+            success)
+              if [[ -z $issue ]]; then
+                echo "$WORKFLOW works, and there is no issue about it"
+              elif [[ $(jobs "$PUBLISHES" success) != 0 ]] ||
+                [[ $(MARKER=$marker gh issue view "$issue" --json body,comments --jq \
+                  '[.body, (.comments[] | select(.author.login == "github-actions") | .body)] | any(contains(env.MARKER))') == false ]]; then
+                gh issue close "$issue" --comment "The build works again: $LINK"
+              else
+                echo "$WORKFLOW had nothing to build, so issue $issue about a failed build stays open"
+              fi
+              ;;
+            failure | timed_out | startup_failure)
+              if [[ $(jobs "$BUILDS") != 0 ]]; then
+                when=$marker
+              else
+                when="It failed before it built anything."
+              fi
+              if [[ -z $issue ]]; then
+                gh issue create --title "$title" --assignee "$OWNER" --body \
+                  "@$OWNER, the build $WORKFLOW has failed: $LINK"$'\n\n'"$when $LEFT_OUT"$'\n\n'"Each further failure adds a comment here. The next build that works closes this issue."
+              else
+                gh issue comment "$issue" --body "@$OWNER, the build has failed again: $LINK"$'\n\n'"$when"
+              fi
+              ;;
+            *) echo "$WORKFLOW ended with $CONCLUSION, which is no failure" ;;
+          esac
+
+  schedule:
+    if: github.event_name == 'workflow_run'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Turn the schedule of the build on again
+        env:
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+        run: gh api --method PUT "repos/$GH_REPO/actions/workflows/$WORKFLOW_ID/enable"

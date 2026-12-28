@@ -144,8 +144,6 @@ Each line that Suricata writes to the log now has the time and the level, like a
 
 The image now contains ocserv 1.6.1, which corrects a memory fault in the reading of the configuration, and Suricata 8.0.9, which corrects 33 security problems. strongSwan, which is new for IPsec, comes from its newest signed release. It adds 7 MB to the image.
 
-A check runs every day. If there is a new release of ocserv, GnuTLS, leancrypto, strongSwan or Suricata, a new image is published automatically.
-
 Every build now also runs the tests of the ocserv project on the source with our changes. If one of them fails, the image is not published.
 
 The security checks before each release now also cover everything that the user portal opens: the web apps, the terminals, the desktops and the sign-in to other apps. They also cover the tokens of the REST API and of the directories. How The Security Is Checked lists all checks.
@@ -214,4 +212,4 @@ From the panel, admins manage VPN users with a printable onboarding kit, groups 
 
 Two servers can run as a primary and a replica, off unless `FAILOVER_ENABLED=true`. The replica keeps the VPN users, their codes, the certificates and the panel's data in step with the primary over mutual TLS on port 8445, signs VPN users in itself and sends what those sign-ins change to the primary; its panel shows everything, changes nothing and names the primary. An owner adds a server, or the witness, with a one-time join token from the panel's Failover page. keepalived beside each server takes a floating address by the role the server reports, and a primary reports itself as one only while it accepts changes: when the primary is lost the address moves within seconds, a small witness container without capabilities makes the replica the primary after 30 seconds, and the first server takes the role back once it has been in step for 5 minutes. An owner can also promote a replica by hand. `FAILOVER_PROMOTE_SECONDS`, `FAILOVER_FAILBACK_MINUTES`, `FAILOVER_TOKEN_MINUTES` and `FAILOVER_MAX_CONNECTIONS` change the promotion delay, the failback delay, the join token's lifetime and the failover port's connection limit.
 
-Images are published for linux/amd64, linux/arm64 and linux/arm/v7 to Docker Hub and GitHub Container Registry, with an SBOM and provenance, whenever ocserv releases a new version and every week. `tests/run.sh` checks the entrypoint modules and the running image, and the documentation is a new wiki.
+Images are published for linux/amd64, linux/arm64 and linux/arm/v7 to Docker Hub and GitHub Container Registry, with an SBOM and provenance. `tests/run.sh` checks the entrypoint modules and the running image, and the documentation is a new wiki.
