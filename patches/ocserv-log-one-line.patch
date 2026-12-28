@@ -1,0 +1,70 @@
+--- a/src/log.c
++++ b/src/log.c
+@@ -36,6 +36,14 @@
+ 
+ int syslog_open;
+ 
++void log_one_line(char *msg)
++{
++	for (; *msg != 0; msg++) {
++		if ((unsigned char)*msg < ' ' || *msg == 0x7f)
++			*msg = ' ';
++	}
++}
++
+ void __attribute__((format(printf, 2, 3))) oc_syslog(int priority,
+ 						     const char *fmt, ...)
+ {
+@@ -49,6 +57,7 @@
+ 	va_start(args, fmt);
+ 	vsnprintf(buf, sizeof(buf), fmt, args);
+ 	va_end(args);
++	log_one_line(buf);
+ 
+ 	_oc_syslog(syslog_prio, "%s", buf);
+ }
+--- a/src/log.h
++++ b/src/log.h
+@@ -94,6 +94,10 @@
+ void __attribute__((format(printf, 2, 3))) oc_syslog(int priority,
+ 						     const char *fmt, ...);
+ 
++/* Puts a message on one line. A client chooses the user name it sends, which
++ * can have line breaks and terminal codes in it. */
++void log_one_line(char *msg);
++
+ #ifdef __GNUC__
+ #define mslog(s, proc, prio, fmt, ...)                                     \
+ 	(prio == LOG_ERR) ? _mslog(s, proc, prio, "%s:%d: " fmt, __FILE__, \
+--- a/src/main-log.c
++++ b/src/main-log.c
+@@ -77,6 +77,9 @@
+ 	} else
+ 		name[0] = 0;
+ 
++	log_one_line(name);
++	log_one_line(buf);
++
+ 	_oc_syslog(syslog_prio, "main%s:%s %s", name, ip ? ip : "[unknown]",
+ 		   buf);
+ }
+@@ -154,6 +157,7 @@
+ 	va_start(args, fmt);
+ 	vsnprintf(buf, sizeof(buf), fmt, args);
+ 	va_end(args);
++	log_one_line(buf);
+ 
+ 	_oc_syslog(syslog_prio, "sec-mod: %s", buf);
+ }
+--- a/src/worker-log.c
++++ b/src/worker-log.c
+@@ -70,6 +70,9 @@
+ 	} else
+ 		name[0] = 0;
+ 
++	log_one_line(name);
++	log_one_line(buf);
++
+ 	_oc_syslog(syslog_prio, "worker%s: %s %s", name, ip ? ip : "[unknown]",
+ 		   buf);
+ }

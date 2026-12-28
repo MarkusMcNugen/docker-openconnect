@@ -23,9 +23,14 @@ ensure_sysctl() {
     [[ $(sysctl_read "$name") == "$wanted" ]]
 }
 
+# Makes the directories the server needs, and removes the sessions of an
+# earlier start when sessions are not saved now.
 prepare_dirs() {
     mkdir -p "$RUNTIME_DIR" "$CONFIG_DIR"
     chmod 0755 "$RUNTIME_DIR"
+    if [[ $SAVE_SESSIONS == false ]]; then
+        rm -rf -- "${CONFIG_DIR:?}/$SESSIONS_DIR"
+    fi
 }
 
 ensure_tun_device() {
@@ -41,12 +46,38 @@ ensure_tun_device() {
     fi
 }
 
-ensure_ip_forwarding() {
-    ensure_sysctl net.ipv4.ip_forward 1 \
-        || die "IPv4 forwarding is off, so VPN clients cannot reach any network. Run the container with --sysctl net.ipv4.ip_forward=1"
+# Stops the start when root cannot signal a process of ocserv's account in the
+# container: ocserv ends a session with a signal to its worker process, and
+# would report a session as ended that goes on.
+ensure_signals() {
+    local from pid refused
+    exec {from}< <(exec setpriv --reuid=ocserv --regid=ocserv --clear-groups \
+        sh -c 'echo ready; exec sleep 5')
+    pid=$!
+    read -r _ <&"$from" ||
+        die "no process could be started as ocserv's account. Run the container with --cap-add SETUID --cap-add SETGID"
+    exec {from}<&-
+    if refused=$(kill -TERM "$pid" 2>&1); then
+        # Its status is the signal's.
+        wait "$pid" || true
+        return 0
+    fi
+    case $refused in
+        *"not permitted"*)
+            die "no VPN session could be ended, because ocserv cannot signal its worker processes. Run the container with --cap-add KILL"
+            ;;
+        *)
+            die "no VPN session could be ended, because this host keeps the container's processes from signaling each other (${refused##* - }). On Ubuntu 24.04, AppArmor does this to a container that Podman runs with no-new-privileges: run the container without that option"
+            ;;
+    esac
 }
 
-# Sets IPV6_ENABLED. IPv6 is enabled when the tunnel device can carry it,
+ensure_ip_forwarding() {
+    ensure_sysctl net.ipv4.ip_forward 1 \
+        || die "IPv4 forwarding is off, so VPN clients cannot connect to any network. Run the container with --sysctl net.ipv4.ip_forward=1"
+}
+
+# Sets IPV6_ENABLED. IPv6 is enabled when the tunnel device supports it,
 # which is what keeps a full-tunnel client's native IPv6 inside the VPN.
 detect_ipv6() {
     local disabled reason=""
@@ -108,7 +139,7 @@ secure_config_dir() {
         chmod 0700 "$CONFIG_DIR/certs" || warn "could not restrict $CONFIG_DIR/certs to its owner"
     fi
     for file in "$SERVER_KEY" "$CONFIG_DIR/certs/ca-key.pem" "$CONFIG_DIR/certs/client-ca-key.pem" \
-        "$PASSWD_FILE" "$OTP_FILE"; do
+        "$PASSWD_FILE" "$OTP_FILE" "$CONFIG_DIR/$CAMOUFLAGE_FILE"; do
         [[ -f $file && $file == "$CONFIG_DIR"/* ]] || continue
         chmod 0600 "$file" || warn "could not restrict $file to its owner"
     done

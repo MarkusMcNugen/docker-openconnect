@@ -1,0 +1,2291 @@
+--- a/doc/sample.config
++++ b/doc/sample.config
+@@ -355,6 +355,24 @@
+ # [scope: global]
+ #server-drain-ms = 15000
+ 
++# A directory in which the open sessions are saved, so that clients stay
++# connected when the server restarts or crashes. Without it every client has
++# to sign in again. With it a client that tries to connect again within
++# 'cookie-timeout' goes on with its session and its addresses. The directory
++# is made when it is missing; only root may be able to write to it. No cookie
++# is saved in it, but a digest of each.
++# [scope: global]
++#session-dir = /var/lib/ocserv/sessions
++
++# A directory for servers that take over an address from each other. It has one
++# directory for each other server, with a copy of that server's 'session-dir'.
++# A client whose server has stopped then goes on with its session here. A
++# connection here ends when its client has gone to another server. ocserv only
++# reads this directory. Something else has to copy the files, with their
++# modification times, and has to remove the copies of files that are gone.
++# [scope: global]
++#session-peer-dir = /run/ocserv/peer-sessions
++
+ # If you have a certificate from a CA that provides an OCSP
+ # service you may provide a fresh OCSP status response within
+ # the TLS handshake. That will prevent the client from connecting
+--- a/src/cfg.proto
++++ b/src/cfg.proto
+@@ -166,6 +166,8 @@
+   optional string camouflage_secret  = 122; /* [scope: vhost] */
+   optional string camouflage_realm   = 123; /* [scope: vhost] */
+   optional string device_ca          = 190; /* [scope: vhost] file with the CAs of devices */
++  optional string session_dir        = 191; /* [scope: global] directory of saved sessions */
++  optional string session_peer_dir   = 192; /* [scope: global] sessions copied from other servers */
+ 
+   /* ------------------------------------------------------------------ */
+   /* String arrays                                                        */
+--- a/src/common/common.c
++++ b/src/common/common.c
+@@ -188,6 +188,8 @@
+ 		return "sm: session close";
+ 	case CMD_SECM_SESSION_OPEN:
+ 		return "sm: session open";
++	case CMD_SECM_SESSION_READY:
++		return "sm: session ready";
+ 	case CMD_SECM_SESSION_REPLY:
+ 		return "sm: session reply";
+ 	case CMD_SECM_BAN_IP:
+--- a/src/config.c
++++ b/src/config.c
+@@ -1342,6 +1342,14 @@
+ 		if (error_on_vhost(vhost->name, "server-drain-ms"))
+ 			return 0;
+ 		READ_NUMERIC_VC(server_drain_ms);
++	} else if (strcmp(name, "session-dir") == 0) {
++		if (error_on_vhost(vhost->name, "session-dir"))
++			return 0;
++		READ_STRING(config->session_dir);
++	} else if (strcmp(name, "session-peer-dir") == 0) {
++		if (error_on_vhost(vhost->name, "session-peer-dir"))
++			return 0;
++		READ_STRING(config->session_peer_dir);
+ 	} else if (strcmp(name, "ocsp-response") == 0) {
+ 		READ_STRING(config->ocsp_response);
+ #ifdef ANYCONNECT_CLIENT_COMPAT
+--- a/src/defs.h
++++ b/src/defs.h
+@@ -93,7 +93,8 @@
+ 	CMD_SEC_OIDC_FINISH_REPLY,
+ 
+ 	/* from main to sec-mod and vice versa */
+-	MIN_SECM_CMD = 239,
++	MIN_SECM_CMD = 238,
++	CMD_SECM_SESSION_READY, /* no reply */
+ 	CMD_SECM_SESSION_OPEN, /* sync: reply is CMD_SECM_SESSION_REPLY */
+ 	CMD_SECM_SESSION_CLOSE, /* sync: reply is CMD_SECM_CLI_STATS */
+ 	CMD_SECM_SESSION_REPLY,
+--- a/src/ip-lease.c
++++ b/src/ip-lease.c
+@@ -23,6 +23,7 @@
+ #include "ip-lease.h"
+ #include "main.h"
+ #include "ip-util.h"
++#include "session-store.h"
+ #include <gnutls/crypto.h>
+ #include "icmp-ping.h"
+ #include <arpa/inet.h>
+@@ -87,19 +88,60 @@
+ 	return 0;
+ }
+ 
++/* Takes an address back from a client whose session has gone on, or has
++ * ended, at another server. Returns whether it has. */
++static bool take_back_lease(main_server_st *s, const struct ip_lease_st *lease)
++{
++	struct proc_st *ctmp = NULL, *cpos;
++
++	list_for_each_safe(&s->proc_list.head, ctmp, cpos, list)
++	{
++		if (ctmp->ipv4 == lease || ctmp->ipv6 == lease)
++			return end_moved_session(s, ctmp);
++	}
++
++	return false;
++}
++
+ static int ip_lease_exists(main_server_st *s, struct sockaddr_storage *ip,
+ 			   size_t sockaddrlen)
+ {
++	const struct ip_lease_st *lease;
+ 	struct ip_lease_st t;
+ 
+ 	t.sig_len = sockaddrlen;
+ 	memcpy(&t.sig, ip, sizeof(*ip));
+ 
+-	if (htable_get(&s->ip_leases.ht, rehash(&t, NULL), ip_lease_cmp, &t) !=
+-	    0)
+-		return 1;
++	lease = htable_get(&s->ip_leases.ht, rehash(&t, NULL), ip_lease_cmp,
++			   &t);
++	if (lease == NULL)
++		return 0;
+ 
+-	return 0;
++	return GETRCONFIG(s)->session_peer_dir == NULL ||
++	       !take_back_lease(s, lease);
++}
++
++static void free_lease(struct proc_st *proc, struct ip_lease_st **lease)
++{
++	struct ip_lease_st *copy;
++
++	if (*lease == NULL)
++		return;
++
++	copy = talloc_memdup(proc, *lease, sizeof(**lease));
++	if (copy != NULL)
++		copy->db = NULL;
++	talloc_free(*lease);
++	*lease = copy;
++}
++
++/* Frees the addresses of a client. The proc keeps a copy of them for the
++ * disconnect script. */
++void free_ip_leases(struct proc_st *proc)
++{
++	reset_tun(proc);
++	free_lease(proc, &proc->ipv4);
++	free_lease(proc, &proc->ipv6);
+ }
+ 
+ void steal_ip_leases(struct proc_st *proc, struct proc_st *thief)
+@@ -197,6 +239,17 @@
+ 
+ #define MAX_IP_TRIES 16
+ #define FIXED_IPS 5
++/* the last tries, which take even an address that a saved session keeps */
++#define KEPT_IPS 4
++
++/* Whether an address, or a network, is kept for the client of another
++ * session, which has not come back yet */
++static bool is_kept(main_server_st *s, struct proc_st *proc,
++		    unsigned int tries_left, const uint8_t *address, size_t size)
++{
++	return tries_left >= KEPT_IPS &&
++	       session_store_keeps(s->vconfig, proc->sid, address, size);
++}
+ 
+ static int get_ipv4_lease(main_server_st *s, struct proc_st *proc)
+ {
+@@ -204,6 +257,7 @@
+ 	unsigned int i;
+ 	unsigned int max_loops = MAX_IP_TRIES;
+ 	int ret;
++	bool had;
+ 	const char *c_network, *c_netmask;
+ 	char buf[64];
+ 
+@@ -303,6 +357,10 @@
+ 	((struct sockaddr_in *)&rnd)->sin_family = AF_INET;
+ 	((struct sockaddr_in *)&rnd)->sin_port = 0;
+ 
++	/* the address the session had before is one try more, the first */
++	had = proc->saved_ipv4[0] != 0 &&
++	      inet_pton(AF_INET, proc->saved_ipv4, SA_IN_P(&rnd)) == 1;
++
+ 	do {
+ 		if (max_loops == 0) {
+ 			mslog(s, proc, LOG_ERR,
+@@ -310,7 +368,10 @@
+ 			ret = ERR_NO_IP;
+ 			goto fail;
+ 		}
+-		if (max_loops == MAX_IP_TRIES) {
++		if (had) {
++			had = false;
++			max_loops++;
++		} else if (max_loops == MAX_IP_TRIES) {
+ 			memcpy(SA_IN_U8_P(&rnd), proc->ipv4_seed, 4);
+ 		} else {
+ 			if (max_loops < MAX_IP_TRIES - FIXED_IPS) {
+@@ -343,7 +404,9 @@
+ 			SA_IN_U8_P(&rnd)[i] |= (SA_IN_U8_P(&network)[i]);
+ 
+ 		/* check if it exists in the hash table */
+-		if (is_ipv4_ok(s, &rnd, &network, &mask) == 0) {
++		if (is_ipv4_ok(s, &rnd, &network, &mask) == 0 ||
++		    is_kept(s, proc, max_loops, SA_IN_U8_P(&rnd),
++			    sizeof(struct in_addr))) {
+ 			mslog(s, proc, LOG_DEBUG,
+ 			      "cannot assign remote IP %s; it is in use or invalid",
+ 			      human_addr((void *)&rnd,
+@@ -389,7 +452,9 @@
+ static int get_ipv6_lease(main_server_st *s, struct proc_st *proc)
+ {
+ 	struct sockaddr_storage tmp, mask, network, rnd, subnet_mask;
++	struct in6_addr before;
+ 	unsigned int i, max_loops = MAX_IP_TRIES;
++	bool had;
+ 	const char *c_network = NULL;
+ 	unsigned int prefix, subnet_prefix;
+ 	int ret;
+@@ -487,6 +552,10 @@
+ 	((struct sockaddr_in6 *)&tmp)->sin6_family = AF_INET6;
+ 	((struct sockaddr_in6 *)&tmp)->sin6_port = 0;
+ 
++	/* the address the session had before is one try more, the first */
++	had = proc->saved_ipv6[0] != 0 &&
++	      inet_pton(AF_INET6, proc->saved_ipv6, &before) == 1;
++
+ 	do {
+ 		if (max_loops == 0) {
+ 			mslog(s, NULL, LOG_ERR,
+@@ -498,7 +567,11 @@
+ 		memset(&rnd, 0, sizeof(rnd));
+ 		((struct sockaddr_in6 *)&rnd)->sin6_family = AF_INET6;
+ 
+-		if (max_loops == MAX_IP_TRIES) {
++		if (had) {
++			had = false;
++			max_loops++;
++			memcpy(SA_IN6_P(&rnd), &before, sizeof(before));
++		} else if (max_loops == MAX_IP_TRIES) {
+ 			ip_from_seed(proc->ipv4_seed, 4, SA_IN6_U8_P(&rnd),
+ 				     sizeof(struct in6_addr));
+ 		} else {
+@@ -542,7 +615,9 @@
+ 
+ 		/* check if it exists in the hash table */
+ 		if (is_ipv6_ok(s, &rnd, &proc->ipv6->lip, &proc->ipv6->sig) ==
+-		    0) {
++			    0 ||
++		    is_kept(s, proc, max_loops, SA_IN6_U8_P(&proc->ipv6->sig),
++			    sizeof(struct in6_addr))) {
+ 			mslog(s, proc, LOG_DEBUG,
+ 			      "cannot assign IP %s; it is in use or invalid",
+ 			      human_addr((void *)&rnd,
+--- a/src/ip-lease.h
++++ b/src/ip-lease.h
+@@ -47,6 +47,7 @@
+ void ip_lease_init(struct ip_lease_db_st *db);
+ 
+ void steal_ip_leases(struct proc_st *proc, struct proc_st *thief);
++void free_ip_leases(struct proc_st *proc);
+ 
+ int get_ip_leases(struct main_server_st *s, struct proc_st *proc);
+ void remove_ip_leases(struct main_server_st *s, struct proc_st *proc);
+--- a/src/ipc.proto
++++ b/src/ipc.proto
+@@ -369,6 +369,55 @@
+ 	optional string ipv6 = 7;
+ }
+ 
++/* SECM_SESSION_READY: sent from main to sec-mod, without a reply, once the
++ * client of an open session has its addresses */
++message secm_session_ready_msg
++{
++	required bytes sid = 1; /* cookie */
++	optional string ipv4 = 2;
++	optional string ipv6 = 3;
++	/* the address and the network that come from the server's pools; unset
++	 * when they are set for the user or for the group */
++	optional bytes lease4 = 4;
++	optional bytes lease6 = 5;
++}
++
++/* A session in the directory of saved sessions; it is in no message between
++ * the processes */
++message saved_session_msg
++{
++	required uint32 format = 1;
++	required string safe_id = 2;
++	required string username = 3;
++	required string groupname = 4;
++	optional string vhost = 5; /* unset for the default one */
++	required uint32 auth_type = 6;
++	required bool tls_auth_ok = 7;
++	required int64 created = 8;
++	/* when it ends if its client does not come back; zero while its client
++	 * is connected */
++	required int64 expires = 9;
++	/* nobody else gets its addresses until then */
++	required bool keeps_address = 10;
++	required uint64 bytes_in = 11;
++	required uint64 bytes_out = 12;
++	required string remote_ip = 13;
++	required string our_ip = 14;
++	required string user_agent = 15;
++	required string device_type = 16;
++	required string device_platform = 17;
++	required string ipv4 = 18;
++	required string ipv6 = 19;
++	optional bytes lease4 = 20;
++	optional bytes lease6 = 21;
++	optional bytes device_cert = 22; /* DER */
++	/* what a RADIUS server gave with the sign-in */
++	optional group_cfg_st config = 23;
++	/* how often a client has connected with the cookie, to any server; the
++	 * copy with the highest number is the latest */
++	optional uint32 connects = 24;
++}
++
+ /* SECM_SESSION_CLOSE */
+ message secm_session_close_msg
+ {
+@@ -415,6 +464,11 @@
+ 	optional string auth_method = 16;
+ 	/* the certificate of the client's device, DER */
+ 	optional bytes device_cert = 90;
++	/* the addresses the session had before the server stopped */
++	optional string saved_ipv4 = 91;
++	optional string saved_ipv6 = 92;
++	/* how often a client has connected with the cookie, to any server */
++	optional uint32 connects = 93;
+ }
+ 
+ /* internal struct */
+--- a/src/main-auth.c
++++ b/src/main-auth.c
+@@ -160,6 +160,11 @@
+ 		return -1;
+ 	}
+ 
++	/* they would keep the user's addresses and count for the limit; the
++	 * one with this sid may be among them */
++	end_moved_sessions(s, proc->username);
++	old_proc = proc_search_sid(s, req->cookie.data);
++
+ 	/* disconnect and reuse previous session's IPs*/
+ 	if (old_proc != NULL) {
+ 		if (strcmp(proc->username, old_proc->username) != 0) {
+--- a/src/main-proc.c
++++ b/src/main-proc.c
+@@ -42,6 +42,7 @@
+ #include "str.h"
+ #include "setproctitle.h"
+ #include "sec-mod.h"
++#include "session-store.h"
+ #include "route-add.h"
+ #include "ip-lease.h"
+ #include "proc-search.h"
+@@ -80,6 +81,8 @@
+ 	memcpy(&ctmp->our_addr, our_addr, our_addr_len);
+ 	ctmp->our_addr_len = our_addr_len;
+ 
++	ctmp->saves_session = GETRCONFIG(s)->session_dir != NULL;
++
+ 	list_add(&s->proc_list.head, &(ctmp->list));
+ 
+ 	s->stats.active_clients++;
+@@ -99,8 +102,15 @@
+ 	list_del(&proc->list);
+ 	s->stats.active_clients--;
+ 
+-	if ((flags & RPROC_KILL) && proc->pid != -1 && proc->pid != 0)
+-		kill(proc->pid, SIGTERM);
++	if ((flags & RPROC_KILL) && proc->pid != -1 && proc->pid != 0) {
++		int signo = end_signal(proc);
++
++		/* the client of a saved session is to come back by itself */
++		if ((flags & RPROC_QUIT) && proc->status == PS_AUTH_COMPLETED &&
++		    GETRCONFIG(s)->session_dir != NULL)
++			signo = SIG_LEAVE;
++		kill(proc->pid, signo);
++	}
+ 
+ 	/* close any pending sessions */
+ 	if (proc->active_sid && !(flags & RPROC_QUIT)) {
+@@ -157,3 +167,34 @@
+ 	safe_memset(proc->sid, 0, sizeof(proc->sid));
+ 	talloc_free(proc);
+ }
++
++bool end_moved_session(main_server_st *s, struct proc_st *proc)
++{
++	if (proc->pid <= 0 || proc->pid_killed || !proc->active_sid ||
++	    !session_store_has_moved(s->vconfig, proc->sid, proc->connects))
++		return false;
++
++	mslog(s, proc, LOG_INFO,
++	      "disconnecting a session that has gone on or ended at another server");
++
++	/* the client can come back before the worker is gone */
++	proc_table_del(s, proc);
++	free_ip_leases(proc);
++	kill(proc->pid, SIG_LEAVE);
++	proc->pid_killed = 1;
++	return true;
++}
++
++void end_moved_sessions(main_server_st *s, const char *username)
++{
++	struct proc_st *ctmp = NULL, *cpos;
++
++	if (GETRCONFIG(s)->session_peer_dir == NULL)
++		return;
++
++	list_for_each_safe(&s->proc_list.head, ctmp, cpos, list)
++	{
++		if (username == NULL || strcmp(username, ctmp->username) == 0)
++			end_moved_session(s, ctmp);
++	}
++}
+--- a/src/main-sec-mod-cmd.c
++++ b/src/main-sec-mod-cmd.c
+@@ -609,6 +609,13 @@
+ 	}
+ 
+ 	memcpy(proc->ipv4_seed, &msg->ipv4_seed, sizeof(proc->ipv4_seed));
++	if (msg->saved_ipv4 != NULL)
++		strlcpy(proc->saved_ipv4, msg->saved_ipv4,
++			sizeof(proc->saved_ipv4));
++	if (msg->saved_ipv6 != NULL)
++		strlcpy(proc->saved_ipv6, msg->saved_ipv6,
++			sizeof(proc->saved_ipv6));
++	proc->connects = msg->connects;
+ 
+ 	proc->config = msg->config;
+ 	proc->vhost = find_vhost(s->vconfig, msg->vhost);
+@@ -639,6 +646,53 @@
+ 	return 0;
+ }
+ 
++/* Tells sec-mod which addresses the client of an open session has got */
++void session_ready(sec_mod_instance_st *sec_mod_instance, struct proc_st *proc)
++{
++	main_server_st *s = sec_mod_instance->server;
++	SecmSessionReadyMsg ireq = SECM_SESSION_READY_MSG__INIT;
++	char str_ipv4[MAX_IP_STR];
++	char str_ipv6[MAX_IP_STR];
++	int ret;
++
++	ireq.sid.data = proc->sid;
++	ireq.sid.len = sizeof(proc->sid);
++
++	/* db is unset for an address set for the user */
++	if (proc->ipv4 != NULL) {
++		ireq.ipv4 = human_addr2((struct sockaddr *)&proc->ipv4->rip,
++					proc->ipv4->rip_len, str_ipv4,
++					sizeof(str_ipv4), 0);
++		if (proc->ipv4->db != NULL) {
++			ireq.has_lease4 = 1;
++			ireq.lease4.data = SA_IN_U8_P(&proc->ipv4->sig);
++			ireq.lease4.len = sizeof(struct in_addr);
++		}
++	}
++
++	if (proc->ipv6 != NULL) {
++		ireq.ipv6 = human_addr2((struct sockaddr *)&proc->ipv6->rip,
++					proc->ipv6->rip_len, str_ipv6,
++					sizeof(str_ipv6), 0);
++		if (proc->ipv6->db != NULL) {
++			ireq.has_lease6 = 1;
++			ireq.lease6.data = SA_IN6_U8_P(&proc->ipv6->sig);
++			ireq.lease6.len = sizeof(struct in6_addr);
++		}
++	}
++
++	mslog(s, proc, LOG_DEBUG, "sending msg %s to sec-mod",
++	      cmd_request_to_str(CMD_SECM_SESSION_READY));
++
++	ret = send_msg(proc, sec_mod_instance->sec_mod_fd_sync,
++		       CMD_SECM_SESSION_READY, &ireq,
++		       (pack_size_func)secm_session_ready_msg__get_packed_size,
++		       (pack_func)secm_session_ready_msg__pack);
++	if (ret < 0)
++		mslog(s, proc, LOG_ERR,
++		      "error sending message to sec-mod cmd socket");
++}
++
+ static void reset_stats(main_server_st *s, time_t now)
+ {
+ 	unsigned int i;
+--- a/src/main-worker-cmd.c
++++ b/src/main-worker-cmd.c
+@@ -114,6 +114,9 @@
+ 		}
+ 
+ 		proc->status = PS_AUTH_COMPLETED;
++		session_ready(
++			&s->sec_mod_instances[proc->sec_mod_instance_index],
++			proc);
+ 		mslog(s, proc, LOG_INFO, "user logged in");
+ 	} else {
+ 		mslog(s, proc, LOG_INFO,
+@@ -452,6 +455,10 @@
+ 		 * instance is refused, not wrapped onto another */
+ 		sec_mod_instance_index = sec_mod_instance_index_get(
+ 			auth_cookie_req->cookie.data);
++		/* but a saved session can be from a server with more instances,
++		 * all of which find it in 'session-dir' */
++		if (GETRCONFIG(s)->session_dir != NULL)
++			sec_mod_instance_index %= s->sec_mod_instance_count;
+ 		if (sec_mod_instance_index >= s->sec_mod_instance_count) {
+ 			mslog(s, proc, LOG_INFO,
+ 			      "cookie names no sec-mod instance (%u)",
+--- a/src/main.c
++++ b/src/main.c
+@@ -66,6 +66,7 @@
+ #include "main-limits.h"
+ #include "common/sockdiag.h"
+ #include "namespace.h"
++#include "session-store.h"
+ 
+ #ifdef HAVE_GSSAPI
+ #include <libtasn1.h>
+@@ -96,6 +97,7 @@
+ ev_io ctl_watcher;
+ sec_mod_watcher_st *sec_mod_watchers;
+ ev_timer maintenance_watcher;
++ev_timer session_store_watcher;
+ ev_timer graceful_shutdown_watcher;
+ ev_signal maintenance_sig_watcher;
+ ev_signal term_sig_watcher;
+@@ -1482,6 +1484,14 @@
+ 	perform_maintenance(s);
+ }
+ 
++static void session_store_watcher_cb(EV_P_ ev_timer *w, int revents)
++{
++	main_server_st *s = ev_userdata(loop);
++
++	end_moved_sessions(s, NULL);
++	session_store_tick(s->vconfig, s->stats.active_clients > 0);
++}
++
+ #if defined(CAPTURE_LATENCY_SUPPORT)
+ static void latency_watcher_cb(EV_P_ ev_timer *w, int revents)
+ {
+@@ -1722,6 +1732,8 @@
+ 	sec_mod_watchers = talloc_zero_array(s, sec_mod_watcher_st,
+ 					     s->sec_mod_instance_count);
+ 
++	session_store_start(s->vconfig);
++
+ 	mslog(s, NULL, LOG_INFO, "Starting %d instances of ocserv-sm",
+ 	      s->sec_mod_instance_count);
+ 	for (i = 0; i < s->sec_mod_instance_count; i++) {
+@@ -1853,6 +1865,10 @@
+ 		     MAIN_MAINTENANCE_TIME);
+ 	ev_timer_start(main_loop, &maintenance_watcher);
+ 
++	ev_timer_init(&session_store_watcher, session_store_watcher_cb,
++		      SESSION_ALIVE_INTERVAL, SESSION_ALIVE_INTERVAL);
++	ev_timer_start(main_loop, &session_store_watcher);
++
+ 	ev_init(&graceful_shutdown_watcher, graceful_shutdown_watcher_cb);
+ 
+ #if defined(CAPTURE_LATENCY_SUPPORT)
+--- a/src/main.h
++++ b/src/main.h
+@@ -169,6 +169,17 @@
+ 	 */
+ 	uint8_t ipv4_seed[4];
+ 
++	/* the addresses from the pools which the session had before; empty
++	 * for none */
++	char saved_ipv4[MAX_IP_STR];
++	char saved_ipv6[MAX_IP_STR];
++
++	/* whether 'session-dir' was set when the worker started */
++	bool saves_session;
++
++	/* how often a client has connected with the cookie, to any server */
++	uint32_t connects;
++
+ 	unsigned int status; /* PS_AUTH_ */
+ 
+ 	/* these are filled in after the worker process dies, using the
+@@ -190,9 +201,18 @@
+ 	vhost_cfg_st *vhost;
+ } proc_st;
+ 
++/* Returns the signal that has a worker tell its client that the session is
++ * over */
++inline static int end_signal(const proc_st *proc)
++{
++	return (proc->saves_session && proc->status == PS_AUTH_COMPLETED) ?
++		       SIG_END :
++		       SIGTERM;
++}
++
+ inline static void kill_proc(proc_st *proc)
+ {
+-	kill(proc->pid, SIGTERM);
++	kill(proc->pid, end_signal(proc));
+ 	proc->pid_killed = 1;
+ }
+ 
+@@ -346,6 +366,7 @@
+ 
+ int session_open(sec_mod_instance_st *sec_mod_instance, struct proc_st *proc,
+ 		 const uint8_t *cookie, unsigned int cookie_size);
++void session_ready(sec_mod_instance_st *sec_mod_instance, struct proc_st *proc);
+ int session_close(sec_mod_instance_st *sec_mod_instance, struct proc_st *proc);
+ 
+ int open_tun(main_server_st *s, struct proc_st *proc);
+@@ -378,6 +399,13 @@
+ 
+ void remove_proc(main_server_st *s, struct proc_st *proc, unsigned int flags);
+ 
++/* Ends a connection whose session has gone on, or has ended, at another
++ * server, and frees its addresses. Returns whether it has. */
++bool end_moved_session(main_server_st *s, struct proc_st *proc);
++
++/* Does so with the connections of a user, or with all when username is NULL */
++void end_moved_sessions(main_server_st *s, const char *username);
++
+ inline static void disconnect_proc(main_server_st *s, proc_st *proc)
+ {
+ 	/* make sure that the SID cannot be reused */
+@@ -386,7 +414,7 @@
+ 	/* if it has a PID, send a signal so that we cleanup
+ 	 * and sec-mod gets stats orderly */
+ 	if (proc->pid != -1 && proc->pid != 0) {
+-		kill(proc->pid, SIGTERM);
++		kill(proc->pid, end_signal(proc));
+ 	} else {
+ 		remove_proc(s, proc, RPROC_KILL);
+ 	}
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -241,6 +241,7 @@
+   'sec-mod-db.c',
+   'sec-mod-resume.c',
+   'sec-mod-sup-config.c',
++  'session-store.c',
+   'common/sockdiag.c',
+   'namespace.c',
+   'main-log.c',
+--- a/src/sec-mod-auth.c
++++ b/src/sec-mod-auth.c
+@@ -50,6 +50,7 @@
+ #include "common/base64-helper.h"
+ #include "sec-mod-sup-config.h"
+ #include "sec-mod-acct.h"
++#include "session-store.h"
+ #include "common/hmac.h"
+ 
+ #ifdef HAVE_GSSAPI
+@@ -533,14 +534,35 @@
+ 		return send_failed_session_open_reply(sec, fd);
+ 	}
+ 
+-	if (sec_mod_instance_index_get(req->sid.data) !=
+-	    sec->sec_mod_instance_index) {
++	/* a saved session can be from a server with more instances, and main
++	 * then wraps the index */
++	if (GETRCONFIG(sec)->session_dir == NULL &&
++	    sec_mod_instance_index_get(req->sid.data) !=
++		    sec->sec_mod_instance_index) {
+ 		seclog(sec, LOG_INFO,
+ 		       "session open but with SID of another instance!");
+ 		return send_failed_session_open_reply(sec, fd);
+ 	}
+ 
++	if (session_store_has_ended(sec, req->sid.data)) {
++		seclog(sec, LOG_INFO,
++		       "session open but with the SID of a session that has ended!");
++		return send_failed_session_open_reply(sec, fd);
++	}
++
+ 	e = find_client_entry(sec, req->sid.data);
++
++	/* one without a client here may have gone on at another server */
++	if (e != NULL && e->in_use == 0 &&
++	    GETRCONFIG(sec)->session_peer_dir != NULL &&
++	    (IS_CLIENT_ENTRY_EXPIRED(sec, e, time(NULL)) ||
++	     session_store_has_moved(sec->vconfig, e->sid, e->connects))) {
++		forget_client_entry(sec, e);
++		e = NULL;
++	}
++
++	if (e == NULL)
++		e = session_store_load(sec, req->sid.data);
+ 	if (e == NULL) {
+ 		seclog(sec, LOG_INFO,
+ 		       "session open but with non-existing SID!");
+@@ -601,6 +623,17 @@
+ 		rep.device_cert.len = e->device_cert_size;
+ 	}
+ 
++	/* a client ends when it comes back and gets other addresses */
++	if (GETRCONFIG(sec)->session_dir != NULL) {
++		session_store_count(sec, e);
++		rep.has_connects = 1;
++		rep.connects = e->connects;
++		if (e->lease4_len > 0)
++			rep.saved_ipv4 = e->acct_info.ipv4;
++		if (e->lease6_len > 0)
++			rep.saved_ipv6 = e->acct_info.ipv6;
++	}
++
+ 	/* Fixme: possibly we should allow for completely random seeds */
+ 	if (e->vhost->config->predictable_ips != 0) {
+ 		rep.ipv4_seed = hash_any(e->acct_info.username,
+@@ -623,8 +656,10 @@
+ 		return ERR_BAD_COMMAND; /* we desync */
+ 	}
+ 
+-	if (e->vhost->config_module &&
+-	    e->vhost->config_module->get_sup_config) {
++	if (e->saved_config != NULL) {
++		rep.config = e->saved_config;
++	} else if (e->vhost->config_module &&
++		   e->vhost->config_module->get_sup_config) {
+ 		ret = e->vhost->config_module->get_sup_config(e->vhost->config,
+ 							      e, &rep, lpool);
+ 		if (ret < 0) {
+@@ -657,6 +692,33 @@
+ 	return 0;
+ }
+ 
++void handle_secm_session_ready_cmd(sec_mod_st *sec,
++				   const SecmSessionReadyMsg *req)
++{
++	client_entry_st *e;
++
++	if (req->sid.len != SID_SIZE) {
++		seclog(sec, LOG_ERR,
++		       "session ready but with illegal sid size (%d)!",
++		       (int)req->sid.len);
++		return;
++	}
++
++	/* a session can end while its client connects */
++	e = find_client_entry(sec, req->sid.data);
++	if (e == NULL || e->in_use == 0)
++		return;
++
++	if (req->ipv4)
++		strlcpy(e->acct_info.ipv4, req->ipv4,
++			sizeof(e->acct_info.ipv4));
++	if (req->ipv6)
++		strlcpy(e->acct_info.ipv6, req->ipv6,
++			sizeof(e->acct_info.ipv6));
++
++	session_store_ready(sec, e, &req->lease4, &req->lease6);
++}
++
+ int handle_secm_session_close_cmd(sec_mod_st *sec, int fd,
+ 				  const SecmSessionCloseMsg *req)
+ {
+--- a/src/sec-mod-db.c
++++ b/src/sec-mod-db.c
+@@ -42,6 +42,7 @@
+ #include "common/base64-helper.h"
+ #include "tlslib.h"
+ #include "sec-mod.h"
++#include "session-store.h"
+ #include "ccan/hash/hash.h"
+ #include "ccan/htable/htable.h"
+ 
+@@ -76,6 +77,9 @@
+ 
+ 	t = htable_first(db, &iter);
+ 	while (t != NULL) {
++		if (t->in_use != 0)
++			session_store_save(sec, t, SESSION_STOPPED);
++
+ 		/* Prepare final accounting totals without extending the uptime
+ 		 * snapshot of a retained session with no attached worker. */
+ 		if (t->session_is_open != 0) {
+@@ -165,6 +169,19 @@
+ 	return NULL;
+ }
+ 
++/* Adds an entry with the SID, and the values, of a session that began
++ * earlier */
++int add_client_entry(sec_mod_st *sec, client_entry_st *e)
++{
++	if (htable_add(sec->client_db, rehash(e, NULL), e) == 0) {
++		seclog(sec, LOG_ERR,
++		       "could not add client entry to hash table");
++		return ERR_MEM;
++	}
++
++	return 0;
++}
++
+ static bool client_entry_cmp(const void *_c1, void *_c2)
+ {
+ 	const struct client_entry_st *c1 = _c1;
+@@ -231,17 +248,30 @@
+ 	while (t != NULL) {
+ 		if IS_CLIENT_ENTRY_EXPIRED_FULL (sec, t, now, 1) {
+ 			htable_delval(db, &iter);
++			/* its client may be connected to another server */
++			session_store_end(sec, t, false);
+ 			clean_entry(sec, t);
+ 		}
+ 		t = htable_next(db, &iter);
+ 	}
+ }
+ 
++/* Removes an entry whose session may go on at another server */
++void forget_client_entry(sec_mod_st *sec, client_entry_st *e)
++{
++	struct htable *db = sec->client_db;
++
++	htable_del(db, rehash(e, NULL), e);
++	session_store_end(sec, e, false);
++	clean_entry(sec, e);
++}
++
+ void del_client_entry(sec_mod_st *sec, client_entry_st *e)
+ {
+ 	struct htable *db = sec->client_db;
+ 
+ 	htable_del(db, rehash(e, NULL), e);
++	session_store_end(sec, e, true);
+ 	clean_entry(sec, e);
+ }
+ 
+@@ -262,6 +292,9 @@
+ 			       e->acct_info.username, e->acct_info.safe_id);
+ 			/* immediately disconnect the user */
+ 			del_client_entry(sec, e);
++		} else if (session_store_has_moved(sec->vconfig, e->sid,
++						   e->connects)) {
++			forget_client_entry(sec, e);
+ 		} else {
+ 			now = time(NULL);
+ 			/* We intentionally don't close the session immediately on
+@@ -285,6 +318,9 @@
+ 			 * the pid so a later, unrelated worker that inherits the
+ 			 * same OS pid never matches this lingering entry. */
+ 			e->acct_info.id = 0;
++
++			if (e->saved)
++				session_store_save(sec, e, SESSION_CLOSED);
+ 		}
+ 	}
+ }
+@@ -317,12 +353,17 @@
+ 			       "force terminating session of user '%s' " SESSION_STR,
+ 			       t->acct_info.username, t->acct_info.safe_id);
+ 			htable_delval(db, &iter);
++			session_store_end(sec, t, true);
+ 			clean_entry(sec, t);
+ 			terminated = 1;
+ 		}
+ 		t = htable_next(db, &iter);
+ 	}
+ 
++	/* and those whose client has not come back since a stop */
++	if (session_store_end_all(sec, username, NULL))
++		terminated = 1;
++
+ 	return terminated;
+ }
+ 
+@@ -335,6 +376,7 @@
+ 	struct htable *db = sec->client_db;
+ 	client_entry_st *t;
+ 	struct htable_iter iter;
++	char id[SAFE_ID_SIZE];
+ 	int terminated = 0;
+ 
+ 	if (db == NULL)
+@@ -363,6 +405,7 @@
+ 			       "force terminating session of user '%s' " SESSION_STR,
+ 			       t->acct_info.username, t->acct_info.safe_id);
+ 			htable_delval(db, &iter);
++			session_store_end(sec, t, true);
+ 			clean_entry(sec, t);
+ 			terminated = 1;
+ 			break; /* Session IDs should be unique */
+@@ -370,5 +413,11 @@
+ 		t = htable_next(db, &iter);
+ 	}
+ 
++	/* or one whose client has not come back since a stop */
++	memcpy(id, safe_id, safe_id_len);
++	id[safe_id_len] = 0;
++	if (session_store_end_all(sec, NULL, id))
++		terminated = 1;
++
+ 	return terminated;
+ }
+--- a/src/sec-mod.c
++++ b/src/sec-mod.c
+@@ -41,6 +41,7 @@
+ #include "ipc.pb-c.h"
+ #include "sec-mod-sup-config.h"
+ #include "sec-mod-resume.h"
++#include "session-store.h"
+ #include "gnulib/cloexec.h"
+ #include <assert.h>
+ 
+@@ -560,6 +561,20 @@
+ 
+ 		return ret;
+ 	}
++	case CMD_SECM_SESSION_READY: {
++		SecmSessionReadyMsg *msg;
++
++		msg = secm_session_ready_msg__unpack(&pa, data.size, data.data);
++		if (msg == NULL) {
++			seclog(sec, LOG_INFO, "error unpacking session ready");
++			return ERR_BAD_COMMAND;
++		}
++
++		handle_secm_session_ready_cmd(sec, msg);
++		secm_session_ready_msg__free_unpacked(msg, &pa);
++
++		return 0;
++	}
+ 	case CMD_SECM_SESSION_CLOSE: {
+ 		SecmSessionCloseMsg *msg;
+ 
+@@ -714,6 +729,7 @@
+ 		sec_auth_init(vhost);
+ 	}
+ 	sup_config_init(sec);
++	session_store_reload(sec);
+ 
+ 	need_reload = 0;
+ }
+@@ -1090,6 +1106,7 @@
+ 		seclog(sec, LOG_ERR, "error in client db initialization");
+ 		exit(EXIT_FAILURE);
+ 	}
++	session_store_reload(sec);
+ 
+ 	sd = socket(AF_UNIX, SOCK_STREAM, 0);
+ 	if (sd == -1) {
+--- a/src/sec-mod.h
++++ b/src/sec-mod.h
+@@ -62,6 +62,7 @@
+ 	const uint8_t hmac_key[HMAC_DIGEST_SIZE];
+ 	unsigned int sec_mod_instance_index;
+ 	sso_key_data_st sso_key;
++	char *session_dir; /* where the open sessions are saved */
+ } sec_mod_st;
+ 
+ typedef struct stats_st {
+@@ -157,6 +158,21 @@
+ 
+ 	/* the vhost this user is associated with */
+ 	vhost_cfg_st *vhost;
++
++	/* the address, and the network, which the client has from the
++	 * server's pools; none when the length is zero */
++	uint8_t lease4[sizeof(struct in_addr)];
++	size_t lease4_len;
++	uint8_t lease6[sizeof(struct in6_addr)];
++	size_t lease6_len;
++
++	/* what a RADIUS server gave with the sign-in, for a session that
++	 * session_store_load() got back */
++	GroupCfgSt *saved_config;
++	unsigned int saved; /* whether it is in 'session-dir' */
++
++	/* how often a client has connected with the cookie, to any server */
++	uint32_t connects;
+ } client_entry_st;
+ 
+ void *sec_mod_client_db_init(sec_mod_st *sec);
+@@ -164,8 +180,10 @@
+ unsigned int sec_mod_client_db_elems(sec_mod_st *sec);
+ client_entry_st *new_client_entry(sec_mod_st *sec, struct vhost_cfg_st *,
+ 				  const char *ip, unsigned int pid);
++int add_client_entry(sec_mod_st *sec, client_entry_st *e);
+ client_entry_st *find_client_entry(sec_mod_st *sec, uint8_t sid[SID_SIZE]);
+ client_entry_st *find_client_entry_by_pid(sec_mod_st *sec, unsigned int pid);
++void forget_client_entry(sec_mod_st *sec, client_entry_st *e);
+ void del_client_entry(sec_mod_st *sec, client_entry_st *e);
+ void expire_client_entry(sec_mod_st *sec, client_entry_st *e);
+ void cleanup_client_entries(sec_mod_st *sec);
+@@ -182,6 +200,8 @@
+ int handle_sec_auth_cont(int cfd, sec_mod_st *sec, const SecAuthContMsg *req);
+ int handle_secm_session_open_cmd(sec_mod_st *sec, int fd,
+ 				 const SecmSessionOpenMsg *req);
++void handle_secm_session_ready_cmd(sec_mod_st *sec,
++				   const SecmSessionReadyMsg *req);
+ int handle_secm_session_close_cmd(sec_mod_st *sec, int fd,
+ 				  const SecmSessionCloseMsg *req);
+ int handle_sec_auth_stats_cmd(sec_mod_st *sec, const CliStatsMsg *req,
+--- /dev/null
++++ b/src/session-store.c
+@@ -0,0 +1,1100 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include <config.h>
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <string.h>
++#include <strings.h>
++#include <sys/stat.h>
++#include <syslog.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <gnutls/gnutls.h>
++#include <gnutls/crypto.h>
++#include <talloc.h>
++
++#include "ccan/htable/htable.h"
++#include "ccan/str/hex/hex.h"
++#include "common/common.h"
++#include "log.h"
++#include "sec-mod.h"
++#include "sec-mod-sup-config.h"
++#include "session-store.h"
++
++/* The layout of saved_session_msg; a session of another layout is not read */
++#define SESSION_FORMAT 1
++
++#define ALIVE "alive"
++#define MARK ".ended"
++#define PASSING ".new" /* of a file on its way to replacing another */
++
++#define NAME_LENGTH (2 * 32)
++#define NAME_SIZE (NAME_LENGTH + sizeof(MARK))
++
++/* A device's certificate and the settings of a RADIUS server, each of which
++ * a message between the processes has room for, and the rest of a session */
++#define MAX_SESSION_SIZE (4 * MAX_MSG_SIZE)
++
++/* How many times session_store_tick() is called between two of its searches
++ * for sessions that have expired */
++#define TICKS_PER_SWEEP 10
++
++/* What a walk over a directory does with each session */
++typedef struct {
++	struct list_head *vconfig;
++	int own; /* 'session-dir' */
++	const char *username; /* end the sessions of this user, */
++	const char *safe_id; /* or the one with this ID */
++	time_t alive; /* when the server that wrote them last ran */
++	time_t now;
++	bool found;
++} walk_st;
++
++typedef void (*visit_func)(walk_st *walk, int dir, const char *name,
++			   SavedSessionMsg *msg);
++
++/* Does something with the directory of another server; true ends the search */
++typedef bool (*peer_func)(void *arg, int dir);
++
++/* The search for the latest copy of a session, which the server has that its
++ * client connected to last */
++typedef struct {
++	struct list_head *vconfig;
++	void *pool; /* what the copies are allocated under */
++	const char *name;
++	int own; /* 'session-dir' */
++	SavedSessionMsg *msg; /* with its end; NULL for none */
++	bool from_peer;
++} latest_st;
++
++/* The search for how often a client has connected to other servers with the
++ * cookie of a session */
++typedef struct {
++	const char *name;
++	uint32_t connects;
++} count_st;
++
++/* The search for a session that keeps an address */
++typedef struct {
++	struct list_head *vconfig;
++	const ReloadableConfig *config;
++	int own; /* 'session-dir' */
++	const char *but; /* the session which asks */
++	const uint8_t *address;
++	size_t size;
++} lease_st;
++
++/* Opens a directory of saved sessions, under the directory at. One which
++ * another account can write to is refused, since a session in it signs its
++ * user in. */
++static int open_dir(int at, const char *path)
++{
++	struct stat st;
++	int fd;
++
++	if (path == NULL) {
++		errno = ENOENT;
++		return -1;
++	}
++
++	fd = openat(at, path,
++		    O_RDONLY | O_DIRECTORY | O_CLOEXEC |
++			    (at == AT_FDCWD ? 0 : O_NOFOLLOW));
++	if (fd < 0)
++		return -1;
++
++	if (fstat(fd, &st) < 0 || st.st_uid != geteuid() ||
++	    (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
++		close(fd);
++		errno = EPERM;
++		return -1;
++	}
++
++	return fd;
++}
++
++/* What errno says about a directory or a file in it */
++static const char *problem(void)
++{
++	return errno == EPERM ? "it has another owner, or others can write to it" :
++				strerror(errno);
++}
++
++/* Opens 'session-dir', which it makes when it is missing */
++static int open_own_dir(const char *path)
++{
++	int fd = open_dir(AT_FDCWD, path);
++
++	if (fd < 0 && path != NULL && errno == ENOENT &&
++	    mkdir(path, S_IRWXU) == 0)
++		fd = open_dir(AT_FDCWD, path);
++
++	return fd;
++}
++
++/* Opens a second handle on dir, whose position a walk may move */
++static DIR *list_dir(int dir)
++{
++	int fd = openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++	DIR *list;
++
++	if (fd < 0)
++		return NULL;
++
++	list = fdopendir(fd);
++	if (list == NULL)
++		close(fd);
++
++	return list;
++}
++
++/* Calls func with the directory of each server in 'session-peer-dir', until
++ * it returns true. Returns whether it did. */
++static bool any_peer(const ReloadableConfig *config, peer_func func, void *arg)
++{
++	int peers = open_dir(AT_FDCWD, config->session_peer_dir);
++	const struct dirent *entry;
++	bool found = false;
++	DIR *list;
++	int dir;
++
++	if (peers < 0)
++		return false;
++
++	list = list_dir(peers);
++	while (list != NULL && !found && (entry = readdir(list)) != NULL) {
++		if (entry->d_name[0] == '.')
++			continue;
++
++		dir = open_dir(peers, entry->d_name);
++		if (dir < 0)
++			continue;
++
++		found = func(arg, dir);
++		close(dir);
++	}
++
++	if (list != NULL)
++		closedir(list);
++	close(peers);
++	return found;
++}
++
++/* The name of the session whose cookie is sid */
++static int name_of(const uint8_t *sid, char name[NAME_SIZE])
++{
++	uint8_t digest[NAME_LENGTH / 2];
++
++	if (gnutls_hash_fast(GNUTLS_DIG_SHA256, sid, SID_SIZE, digest) < 0)
++		return -1;
++
++	return hex_encode(digest, sizeof(digest), name, NAME_SIZE) ? 0 : -1;
++}
++
++static bool is_session_name(const char *name)
++{
++	return strlen(name) == NAME_LENGTH &&
++	       strspn(name, "0123456789abcdef") == NAME_LENGTH;
++}
++
++static bool ends_with(const char *name, const char *ending)
++{
++	size_t length = strlen(name), size = strlen(ending);
++
++	return length >= size && strcmp(name + length - size, ending) == 0;
++}
++
++/* The name of the mark which says that a session has ended */
++static void mark_name(const char *name, char mark[NAME_SIZE])
++{
++	memcpy(mark, name, NAME_LENGTH);
++	memcpy(mark + NAME_LENGTH, MARK, sizeof(MARK));
++}
++
++/* The name of the file which has the session that keeps an address */
++static void address_name(const uint8_t *address, size_t size,
++			 char name[NAME_SIZE])
++{
++	memcpy(name, size == sizeof(struct in_addr) ? "ip4-" : "ip6-", 4);
++	if (!hex_encode(address, size, name + 4, NAME_SIZE - 4))
++		name[0] = 0;
++}
++
++static bool is_in(int dir, const char *name)
++{
++	struct stat st;
++
++	return fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) == 0;
++}
++
++/* When a file was written; zero when it is missing */
++static time_t time_of(int dir, const char *name)
++{
++	struct stat st;
++
++	if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) < 0)
++		return 0;
++
++	return st.st_mtime;
++}
++
++/* Replaces a file, or makes it */
++static int write_file(int dir, const char *name, const void *data, size_t size)
++{
++	char passing[NAME_SIZE + sizeof(PASSING)];
++	int fd, ret, e;
++
++	snprintf(passing, sizeof(passing), "%s" PASSING, name);
++	fd = openat(dir, passing,
++		    O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
++		    S_IRUSR | S_IWUSR);
++	if (fd < 0)
++		return -1;
++
++	ret = size == 0 || force_write(fd, data, size) == (ssize_t)size ? 0 :
++									  -1;
++	e = errno;
++	if (close(fd) < 0 && ret == 0) {
++		ret = -1;
++		e = errno;
++	}
++
++	if (ret == 0) {
++		ret = renameat(dir, passing, dir, name);
++		e = errno;
++	}
++
++	if (ret < 0)
++		unlinkat(dir, passing, 0);
++
++	errno = e;
++	return ret;
++}
++
++/* Reads a file of at most size bytes, allocated under pool */
++static uint8_t *read_file(void *pool, int dir, const char *name, size_t *size)
++{
++	struct stat st;
++	uint8_t *data = NULL;
++	int fd;
++
++	fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
++	if (fd < 0)
++		return NULL;
++
++	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
++	    (size_t)st.st_size <= *size) {
++		*size = st.st_size;
++		data = talloc_size(pool, *size);
++		if (data != NULL &&
++		    force_read(fd, data, *size) != (ssize_t)*size) {
++			talloc_free(data);
++			data = NULL;
++		}
++	}
++
++	close(fd);
++	return data;
++}
++
++/* Reads a session, allocated under pool; NULL for one that is missing, cut
++ * short or of another layout */
++static SavedSessionMsg *read_session(void *pool, int dir, const char *name)
++{
++	size_t size = MAX_SESSION_SIZE;
++	uint8_t *data = read_file(pool, dir, name, &size);
++	SavedSessionMsg *msg;
++
++	PROTOBUF_ALLOCATOR(pa, pool);
++
++	if (data == NULL)
++		return NULL;
++
++	msg = saved_session_msg__unpack(&pa, size, data);
++	safe_memset(data, 0, size);
++	talloc_free(data);
++
++	if (msg != NULL && msg->format != SESSION_FORMAT) {
++		saved_session_msg__free_unpacked(msg, &pa);
++		msg = NULL;
++	}
++
++	return msg;
++}
++
++static int write_session(void *pool, int dir, const char *name,
++			 const SavedSessionMsg *msg)
++{
++	size_t size = saved_session_msg__get_packed_size(msg);
++	uint8_t *data = talloc_size(pool, size);
++	int ret;
++
++	if (data == NULL) {
++		errno = ENOMEM;
++		return -1;
++	}
++
++	saved_session_msg__pack(msg, data);
++	ret = write_file(dir, name, data, size);
++	safe_memset(data, 0, size);
++	talloc_free(data);
++	return ret;
++}
++
++/* Has the session name keep an address for its client */
++static int keep_address(int dir, const char *name,
++			const ProtobufCBinaryData *address)
++{
++	char file[NAME_SIZE];
++
++	if (address->len == 0)
++		return 0;
++
++	address_name(address->data, address->len, file);
++	return write_file(dir, file, name, NAME_LENGTH);
++}
++
++/* Frees an address, unless another session has got it since */
++static void free_address(int dir, const char *name,
++			 const ProtobufCBinaryData *address)
++{
++	char file[NAME_SIZE];
++	size_t size = NAME_LENGTH;
++	uint8_t *kept;
++
++	if (address->len == 0)
++		return;
++
++	address_name(address->data, address->len, file);
++	kept = read_file(NULL, dir, file, &size);
++	if (kept != NULL && size == NAME_LENGTH &&
++	    memcmp(kept, name, NAME_LENGTH) == 0)
++		unlinkat(dir, file, 0);
++	talloc_free(kept);
++}
++
++static void remove_session(int dir, const char *name,
++			   const SavedSessionMsg *msg)
++{
++	free_address(dir, name, &msg->lease4);
++	free_address(dir, name, &msg->lease6);
++	unlinkat(dir, name, 0);
++}
++
++/* Says in 'session-dir' that a session has ended, for the other servers
++ * which may have it */
++static void mark_ended(const ReloadableConfig *config, int own,
++		       const char *name)
++{
++	char mark[NAME_SIZE];
++
++	if (config->session_peer_dir == NULL)
++		return;
++
++	mark_name(name, mark);
++	if (write_file(own, mark, NULL, 0) < 0)
++		oc_syslog(LOG_ERR, "cannot mark a session as ended: %s",
++			  strerror(errno));
++}
++
++/* The virtual host of a session, or NULL when it is gone */
++static vhost_cfg_st *vhost_of(struct list_head *vconfig,
++			      const SavedSessionMsg *msg)
++{
++	vhost_cfg_st *vhost = find_vhost(vconfig, msg->vhost);
++
++	if (msg->vhost != NULL &&
++	    (vhost->name == NULL || strcasecmp(vhost->name, msg->vhost) != 0))
++		return NULL;
++
++	return vhost;
++}
++
++/* When a session ends if its client does not come back. The client of one
++ * that was connected was there until about when its server last ran, which
++ * alive is, and has 'cookie-timeout' from then. */
++static time_t end_of(struct list_head *vconfig, const SavedSessionMsg *msg,
++		     time_t alive)
++{
++	const vhost_cfg_st *vhost = vhost_of(vconfig, msg);
++
++	if (vhost == NULL)
++		return 0;
++
++	if (msg->expires != 0)
++		return msg->expires;
++
++	return alive + SESSION_ALIVE_INTERVAL + vhost->config->cookie_timeout +
++	       AUTH_SLACK_TIME;
++}
++
++/* Calls visit for each session in dir */
++static void walk_dir(walk_st *walk, int dir, visit_func visit)
++{
++	DIR *list = list_dir(dir);
++	const struct dirent *entry;
++	SavedSessionMsg *msg;
++	void *pool;
++
++	if (list == NULL)
++		return;
++
++	while ((entry = readdir(list)) != NULL) {
++		if (!is_session_name(entry->d_name))
++			continue;
++
++		pool = talloc_new(NULL);
++		if (pool == NULL)
++			break;
++
++		msg = read_session(pool, dir, entry->d_name);
++		if (msg != NULL)
++			visit(walk, dir, entry->d_name, msg);
++		talloc_free(pool);
++	}
++
++	closedir(list);
++}
++
++/* Gives a session whose client was connected when the server ended without
++ * stopping its end, and removes one that has expired */
++static void settle(walk_st *walk, int dir, const char *name,
++		   SavedSessionMsg *msg)
++{
++	time_t end = end_of(walk->vconfig, msg, walk->alive);
++
++	if (walk->now >= end) {
++		remove_session(dir, name, msg);
++	} else if (msg->expires == 0) {
++		msg->expires = end;
++		if (write_session(NULL, dir, name, msg) < 0)
++			oc_syslog(LOG_ERR, "cannot save a session: %s",
++				  strerror(errno));
++	}
++}
++
++/* Removes a session that has expired and that sec-mod, which removes those
++ * it has, never got back */
++static void sweep(walk_st *walk, int dir, const char *name,
++		  SavedSessionMsg *msg)
++{
++	if (msg->expires != 0 &&
++	    walk->now >= msg->expires + SESSION_ALIVE_INTERVAL)
++		remove_session(dir, name, msg);
++}
++
++/* Ends the sessions of a user, or one. A copy of another server's session is
++ * that server's to remove, and is only marked here. */
++static void end_matching(walk_st *walk, int dir, const char *name,
++			 SavedSessionMsg *msg)
++{
++	if (walk->username != NULL &&
++	    strcmp(msg->username, walk->username) != 0)
++		return;
++	if (walk->safe_id != NULL && strcmp(msg->safe_id, walk->safe_id) != 0)
++		return;
++
++	if (dir == walk->own)
++		remove_session(dir, name, msg);
++	mark_ended(default_vhost(walk->vconfig)->config, walk->own, name);
++	walk->found = true;
++}
++
++static bool end_matching_in_peer(void *arg, int dir)
++{
++	walk_dir(arg, dir, end_matching);
++	return false;
++}
++
++/* Removes the marks whose time is over */
++static void sweep_marks(int dir, time_t now)
++{
++	DIR *list = list_dir(dir);
++	const struct dirent *entry;
++
++	if (list == NULL)
++		return;
++
++	while ((entry = readdir(list)) != NULL) {
++		if (ends_with(entry->d_name, MARK) &&
++		    now >= time_of(dir, entry->d_name) + SESSION_MARK_TIME)
++			unlinkat(dir, entry->d_name, 0);
++	}
++
++	closedir(list);
++}
++
++/* Removes every file of this module from a directory */
++static void clear_dir(int dir)
++{
++	DIR *list = list_dir(dir);
++	const struct dirent *entry;
++
++	if (list == NULL)
++		return;
++
++	while ((entry = readdir(list)) != NULL) {
++		if (is_session_name(entry->d_name) ||
++		    ends_with(entry->d_name, MARK) ||
++		    ends_with(entry->d_name, PASSING) ||
++		    strncmp(entry->d_name, "ip4-", 4) == 0 ||
++		    strncmp(entry->d_name, "ip6-", 4) == 0 ||
++		    strcmp(entry->d_name, ALIVE) == 0)
++			unlinkat(dir, entry->d_name, 0);
++	}
++
++	closedir(list);
++}
++
++void session_store_start(struct list_head *vconfig)
++{
++	const char *path = default_vhost(vconfig)->config->session_dir;
++	walk_st walk = { .vconfig = vconfig, .now = time(NULL) };
++	int dir;
++
++	if (path == NULL)
++		return;
++
++	dir = open_own_dir(path);
++	if (dir < 0) {
++		oc_syslog(LOG_ERR, "cannot save sessions in '%s': %s", path,
++			  problem());
++		return;
++	}
++
++	walk.alive = time_of(dir, ALIVE);
++	walk_dir(&walk, dir, settle);
++	sweep_marks(dir, walk.now);
++	close(dir);
++}
++
++void session_store_tick(struct list_head *vconfig, bool clients)
++{
++	static unsigned int ticks;
++	walk_st walk = { .vconfig = vconfig, .now = time(NULL) };
++	int dir;
++
++	dir = open_dir(AT_FDCWD, default_vhost(vconfig)->config->session_dir);
++	if (dir < 0)
++		return;
++
++	if (clients)
++		write_file(dir, ALIVE, NULL, 0);
++
++	if (++ticks % TICKS_PER_SWEEP == 0) {
++		walk_dir(&walk, dir, sweep);
++		sweep_marks(dir, walk.now);
++	}
++
++	close(dir);
++}
++
++static bool is_in_peer(void *arg, int dir)
++{
++	return is_in(dir, arg);
++}
++
++/* Whether this server or another one has marked a session as ended */
++static bool has_ended(const ReloadableConfig *config, int own, const char *name)
++{
++	char mark[NAME_SIZE];
++
++	mark_name(name, mark);
++	return is_in(own, mark) || any_peer(config, is_in_peer, mark);
++}
++
++/* Looks at the copy of a session in dir, and keeps it if it is the latest */
++static bool look_at_copy(void *arg, int dir)
++{
++	latest_st *latest = arg;
++	SavedSessionMsg *before = latest->msg;
++	SavedSessionMsg *msg = read_session(latest->pool, dir, latest->name);
++
++	PROTOBUF_ALLOCATOR(pa, latest->pool);
++
++	if (msg == NULL)
++		return false;
++
++	msg->expires = end_of(latest->vconfig, msg, time_of(dir, ALIVE));
++	if (before == NULL || msg->connects > before->connects ||
++	    (msg->connects == before->connects &&
++	     msg->expires > before->expires)) {
++		latest->msg = msg;
++		latest->from_peer = dir != latest->own;
++		msg = before;
++	}
++
++	if (msg != NULL)
++		saved_session_msg__free_unpacked(msg, &pa);
++	return false;
++}
++
++/* Returns the latest of the servers' copies of a session */
++static SavedSessionMsg *find_latest(latest_st *latest,
++				    const ReloadableConfig *config)
++{
++	look_at_copy(latest, latest->own);
++	any_peer(config, look_at_copy, latest);
++	return latest->msg;
++}
++
++/* Counts the connections of a session's client up to those that the copy in
++ * dir has */
++static bool count_in_peer(void *arg, int dir)
++{
++	count_st *count = arg;
++	const SavedSessionMsg *msg;
++	void *pool = talloc_new(NULL);
++
++	if (pool == NULL)
++		return false;
++
++	msg = read_session(pool, dir, count->name);
++	if (msg != NULL && msg->connects > count->connects)
++		count->connects = msg->connects;
++
++	talloc_free(pool);
++	return false;
++}
++
++bool session_store_has_moved(struct list_head *vconfig, const uint8_t *sid,
++			     uint32_t connects)
++{
++	const ReloadableConfig *config = default_vhost(vconfig)->config;
++	char name[NAME_SIZE], mark[NAME_SIZE];
++	count_st count = { .name = name, .connects = connects };
++
++	if (config->session_dir == NULL || config->session_peer_dir == NULL ||
++	    name_of(sid, name) < 0)
++		return false;
++
++	any_peer(config, count_in_peer, &count);
++	if (count.connects > connects)
++		return true;
++
++	mark_name(name, mark);
++	return any_peer(config, is_in_peer, mark);
++}
++
++/* Whether the session which dir names for an address, other than the one
++ * which asks, keeps it */
++static bool keeps_in(void *arg, int dir)
++{
++	const lease_st *lease = arg;
++	char file[NAME_SIZE], name[NAME_SIZE] = { 0 };
++	latest_st latest = { .vconfig = lease->vconfig,
++			     .name = name,
++			     .own = lease->own };
++	const ProtobufCBinaryData *kept;
++	const SavedSessionMsg *msg;
++	size_t length = NAME_LENGTH;
++	uint8_t *data;
++	bool keeps = false;
++
++	address_name(lease->address, lease->size, file);
++	data = read_file(NULL, dir, file, &length);
++	if (data != NULL && length == NAME_LENGTH)
++		memcpy(name, data, NAME_LENGTH);
++	talloc_free(data);
++
++	if (!is_session_name(name) || strcmp(name, lease->but) == 0 ||
++	    has_ended(lease->config, lease->own, name))
++		return false;
++
++	latest.pool = talloc_new(NULL);
++	if (latest.pool == NULL)
++		return false;
++
++	msg = find_latest(&latest, lease->config);
++	if (msg != NULL) {
++		kept = lease->size == sizeof(struct in_addr) ? &msg->lease4 :
++							       &msg->lease6;
++		keeps = msg->keeps_address && time(NULL) < msg->expires &&
++			kept->len == lease->size &&
++			memcmp(kept->data, lease->address, lease->size) == 0;
++	}
++
++	talloc_free(latest.pool);
++	return keeps;
++}
++
++bool session_store_keeps(struct list_head *vconfig, const uint8_t *sid,
++			 const uint8_t *address, size_t size)
++{
++	const ReloadableConfig *config = default_vhost(vconfig)->config;
++	char but[NAME_SIZE];
++	lease_st lease = { .vconfig = vconfig,
++			   .config = config,
++			   .but = but,
++			   .address = address,
++			   .size = size };
++	bool keeps;
++
++	if (config->session_dir == NULL || name_of(sid, but) < 0)
++		return false;
++
++	lease.own = open_dir(AT_FDCWD, config->session_dir);
++	if (lease.own < 0)
++		return false;
++
++	keeps = keeps_in(&lease, lease.own) ||
++		any_peer(config, keeps_in, &lease);
++	close(lease.own);
++	return keeps;
++}
++
++/* The settings a RADIUS server gave with the sign-in, which are nowhere
++ * else, allocated under pool; NULL for none. Those in files are read again. */
++static GroupCfgSt *settings_of(client_entry_st *e, void *pool)
++{
++	SecmSessionReplyMsg rep = SECM_SESSION_REPLY_MSG__INIT;
++	vhost_cfg_st *vhost = e->vhost;
++	GroupCfgSt *config;
++
++	if (e->saved_config != NULL)
++		return e->saved_config;
++
++	if (vhost->static_config.sup_config_type != SUP_CONFIG_RADIUS ||
++	    vhost->config_module == NULL || e->auth_ctx == NULL)
++		return NULL;
++
++	config = talloc(pool, GroupCfgSt);
++	if (config == NULL)
++		return NULL;
++
++	group_cfg_st__init(config);
++	rep.config = config;
++	if (vhost->config_module->get_sup_config(vhost->config, e, &rep,
++						 pool) < 0)
++		return NULL;
++
++	return config;
++}
++
++/* Saves a session as it is now */
++void session_store_save(sec_mod_st *sec, client_entry_st *e,
++			session_state_t state)
++{
++	const char *path = GETRCONFIG(sec)->session_dir;
++	common_acct_info_st *info = &e->acct_info;
++	SavedSessionMsg msg = SAVED_SESSION_MSG__INIT;
++	char name[NAME_SIZE];
++	void *pool;
++	int dir, ret = -1;
++
++	if (path == NULL || e->status != PS_AUTH_COMPLETED ||
++	    name_of(e->sid, name) < 0)
++		return;
++
++	pool = talloc_new(e);
++	dir = open_own_dir(path);
++	if (dir < 0 || pool == NULL)
++		goto finish;
++
++	msg.format = SESSION_FORMAT;
++	msg.safe_id = info->safe_id;
++	msg.username = info->username;
++	msg.groupname = info->groupname;
++	msg.vhost = e->vhost->name;
++	msg.auth_type = e->auth_type;
++	msg.tls_auth_ok = e->tls_auth_ok;
++	msg.created = e->created;
++	msg.expires = 0;
++	if (state == SESSION_CLOSED)
++		msg.expires = e->exptime;
++	else if (state == SESSION_STOPPED)
++		msg.expires = time(NULL) + e->vhost->config->cookie_timeout +
++			      AUTH_SLACK_TIME;
++	msg.keeps_address = state != SESSION_CLOSED;
++	msg.bytes_in = e->saved_stats.bytes_in + e->stats.bytes_in;
++	msg.bytes_out = e->saved_stats.bytes_out + e->stats.bytes_out;
++	msg.remote_ip = info->remote_ip;
++	msg.our_ip = info->our_ip;
++	msg.user_agent = info->user_agent;
++	msg.device_type = info->device_type;
++	msg.device_platform = info->device_platform;
++	msg.ipv4 = info->ipv4;
++	msg.ipv6 = info->ipv6;
++	msg.lease4.data = e->lease4;
++	msg.lease4.len = e->lease4_len;
++	msg.has_lease4 = e->lease4_len > 0;
++	msg.lease6.data = e->lease6;
++	msg.lease6.len = e->lease6_len;
++	msg.has_lease6 = e->lease6_len > 0;
++	msg.device_cert.data = e->device_cert;
++	msg.device_cert.len = e->device_cert_size;
++	msg.has_device_cert = e->device_cert_size > 0;
++	msg.config = settings_of(e, pool);
++	msg.has_connects = 1;
++	msg.connects = e->connects;
++
++	ret = write_session(pool, dir, name, &msg);
++	if (ret < 0)
++		goto finish;
++	e->saved = 1;
++
++	if (state == SESSION_CLOSED) {
++		free_address(dir, name, &msg.lease4);
++		free_address(dir, name, &msg.lease6);
++	} else if (keep_address(dir, name, &msg.lease4) < 0 ||
++		   keep_address(dir, name, &msg.lease6) < 0) {
++		ret = -1;
++	}
++
++	/* The server has to be known to run at least until now */
++	if (state == SESSION_CONNECTED && write_file(dir, ALIVE, NULL, 0) < 0)
++		ret = -1;
++
++finish:
++	if (ret < 0)
++		seclog(sec, LOG_ERR,
++		       "cannot save the session of user '%s' " SESSION_STR
++		       " in '%s': %s",
++		       info->username, info->safe_id, path, problem());
++	if (dir >= 0)
++		close(dir);
++	talloc_free(pool);
++}
++
++/* Takes the address, or the network, of size bytes which a client has from
++ * the server's pools; now is empty for none */
++static void set_lease(uint8_t *lease, size_t *length, size_t size,
++		      const ProtobufCBinaryData *now)
++{
++	*length = 0;
++	if (now->len == size) {
++		memcpy(lease, now->data, size);
++		*length = size;
++	}
++}
++
++/* Saves a session whose client has got its addresses */
++void session_store_ready(sec_mod_st *sec, client_entry_st *e,
++			 const ProtobufCBinaryData *lease4,
++			 const ProtobufCBinaryData *lease6)
++{
++	const ProtobufCBinaryData before4 = { .len = e->lease4_len,
++					      .data = e->lease4 };
++	const ProtobufCBinaryData before6 = { .len = e->lease6_len,
++					      .data = e->lease6 };
++	char name[NAME_SIZE];
++	int dir;
++
++	/* those it had before, when the server could not give them again */
++	dir = open_dir(AT_FDCWD, GETRCONFIG(sec)->session_dir);
++	if (dir >= 0) {
++		if (name_of(e->sid, name) == 0) {
++			free_address(dir, name, &before4);
++			free_address(dir, name, &before6);
++		}
++		close(dir);
++	}
++
++	set_lease(e->lease4, &e->lease4_len, sizeof(e->lease4), lease4);
++	set_lease(e->lease6, &e->lease6_len, sizeof(e->lease6), lease6);
++	session_store_save(sec, e, SESSION_CONNECTED);
++}
++
++/* Counts a connection of a session's client, which makes the copy of this
++ * server the latest once it is saved */
++void session_store_count(sec_mod_st *sec, client_entry_st *e)
++{
++	char name[NAME_SIZE];
++	count_st count = { .name = name, .connects = e->connects };
++
++	if (name_of(e->sid, name) == 0)
++		any_peer(GETRCONFIG(sec), count_in_peer, &count);
++	e->connects = count.connects + 1;
++}
++
++/* Gets a session back whose client comes with the cookie sid. NULL when
++ * there is none, or one that has ended. */
++client_entry_st *session_store_load(sec_mod_st *sec, const uint8_t *sid)
++{
++	const ReloadableConfig *config = GETRCONFIG(sec);
++	latest_st latest = { .vconfig = sec->vconfig };
++	const SavedSessionMsg *msg;
++	char name[NAME_SIZE];
++	client_entry_st *e;
++
++	if (config->session_dir == NULL || name_of(sid, name) < 0)
++		return NULL;
++
++	e = talloc_zero(sec->client_db, client_entry_st);
++	if (e == NULL)
++		return NULL;
++
++	memcpy(e->sid, sid, SID_SIZE);
++	calc_safe_id(e->sid, SID_SIZE, e->acct_info.safe_id,
++		     sizeof(e->acct_info.safe_id));
++
++	latest.pool = e;
++	latest.name = name;
++	latest.own = open_dir(AT_FDCWD, config->session_dir);
++	msg = find_latest(&latest, config);
++	if (latest.own >= 0)
++		close(latest.own);
++	if (msg == NULL || time(NULL) >= msg->expires ||
++	    strcmp(msg->safe_id, e->acct_info.safe_id) != 0)
++		goto fail;
++
++	strlcpy(e->acct_info.username, msg->username,
++		sizeof(e->acct_info.username));
++	strlcpy(e->acct_info.groupname, msg->groupname,
++		sizeof(e->acct_info.groupname));
++	strlcpy(e->acct_info.remote_ip, msg->remote_ip,
++		sizeof(e->acct_info.remote_ip));
++	strlcpy(e->acct_info.our_ip, msg->our_ip, sizeof(e->acct_info.our_ip));
++	strlcpy(e->acct_info.user_agent, msg->user_agent,
++		sizeof(e->acct_info.user_agent));
++	strlcpy(e->acct_info.device_type, msg->device_type,
++		sizeof(e->acct_info.device_type));
++	strlcpy(e->acct_info.device_platform, msg->device_platform,
++		sizeof(e->acct_info.device_platform));
++	strlcpy(e->acct_info.ipv4, msg->ipv4, sizeof(e->acct_info.ipv4));
++	strlcpy(e->acct_info.ipv6, msg->ipv6, sizeof(e->acct_info.ipv6));
++
++	set_lease(e->lease4, &e->lease4_len, sizeof(e->lease4), &msg->lease4);
++	set_lease(e->lease6, &e->lease6_len, sizeof(e->lease6), &msg->lease6);
++	if (msg->has_device_cert) {
++		e->device_cert = msg->device_cert.data;
++		e->device_cert_size = msg->device_cert.len;
++	}
++
++	/* A session without its virtual host has expired. The settings of one
++	 * whose sign-in gave none are unknown when they are now to come from a
++	 * sign-in. */
++	e->vhost = vhost_of(sec->vconfig, msg);
++	if (e->vhost->static_config.sup_config_type == SUP_CONFIG_RADIUS) {
++		if (msg->config == NULL)
++			goto fail;
++		e->saved_config = msg->config;
++	}
++	e->vhost_acct_ctx = e->vhost->static_config.acct.acct_ctx;
++	e->auth_type = msg->auth_type;
++	e->tls_auth_ok = msg->tls_auth_ok;
++	e->created = msg->created;
++	e->exptime = msg->expires;
++	e->saved_stats.bytes_in = msg->bytes_in;
++	e->saved_stats.bytes_out = msg->bytes_out;
++	e->connects = msg->connects;
++	e->status = PS_AUTH_COMPLETED;
++	e->saved = 1;
++
++	if (add_client_entry(sec, e) < 0)
++		goto fail;
++
++	seclog(sec, LOG_INFO,
++	       "going on with the saved session of user '%s' " SESSION_STR "%s",
++	       e->acct_info.username, e->acct_info.safe_id,
++	       latest.from_peer ? " from another server" : "");
++	return e;
++
++fail:
++	talloc_free(e);
++	return NULL;
++}
++
++/* Whether this server or another one has ended the session of a cookie */
++bool session_store_has_ended(sec_mod_st *sec, const uint8_t *sid)
++{
++	const ReloadableConfig *config = GETRCONFIG(sec);
++	char name[NAME_SIZE];
++	bool ended;
++	int own;
++
++	if (config->session_dir == NULL || name_of(sid, name) < 0)
++		return false;
++
++	own = open_dir(AT_FDCWD, config->session_dir);
++	if (own < 0)
++		return false;
++
++	ended = has_ended(config, own, name);
++	close(own);
++	return ended;
++}
++
++/* Forgets a session. for_all is whether it has ended for every server, not
++ * only here, where its client may just be gone to another one. */
++void session_store_end(sec_mod_st *sec, client_entry_st *e, bool for_all)
++{
++	const ReloadableConfig *config = GETRCONFIG(sec);
++	SavedSessionMsg msg = SAVED_SESSION_MSG__INIT;
++	char name[NAME_SIZE];
++	int dir;
++
++	if (!e->saved || name_of(e->sid, name) < 0)
++		return;
++
++	dir = open_dir(AT_FDCWD, config->session_dir);
++	if (dir < 0)
++		return;
++
++	msg.lease4.data = e->lease4;
++	msg.lease4.len = e->lease4_len;
++	msg.lease6.data = e->lease6;
++	msg.lease6.len = e->lease6_len;
++	remove_session(dir, name, &msg);
++	if (for_all)
++		mark_ended(config, dir, name);
++
++	close(dir);
++}
++
++/* Ends the saved sessions of a user, or the one with an ID, which no client
++ * has come back to. Returns whether there was one. */
++bool session_store_end_all(sec_mod_st *sec, const char *username,
++			   const char *safe_id)
++{
++	const ReloadableConfig *config = GETRCONFIG(sec);
++	walk_st walk = { .vconfig = sec->vconfig,
++			 .username = username,
++			 .safe_id = safe_id };
++
++	walk.own = open_dir(AT_FDCWD, config->session_dir);
++	if (walk.own < 0)
++		return false;
++
++	walk_dir(&walk, walk.own, end_matching);
++	any_peer(config, end_matching_in_peer, &walk);
++
++	close(walk.own);
++	return walk.found;
++}
++
++/* Follows a change of 'session-dir': what is in the directory it named
++ * before no longer counts, and the sessions sec-mod has go into the new one */
++void session_store_reload(sec_mod_st *sec)
++{
++	const char *path = GETRCONFIG(sec)->session_dir;
++	struct htable_iter iter;
++	client_entry_st *e;
++	int dir;
++
++	if (path == NULL ? sec->session_dir == NULL :
++			   sec->session_dir != NULL &&
++				   strcmp(path, sec->session_dir) == 0)
++		return;
++
++	dir = open_dir(AT_FDCWD, sec->session_dir);
++	if (dir >= 0) {
++		clear_dir(dir);
++		close(dir);
++	}
++
++	talloc_free(sec->session_dir);
++	sec->session_dir = path == NULL ? NULL : talloc_strdup(sec, path);
++
++	for (e = htable_first(sec->client_db, &iter); e != NULL;
++	     e = htable_next(sec->client_db, &iter)) {
++		e->saved = 0;
++		if (e->in_use > 0)
++			session_store_save(sec, e, SESSION_CONNECTED);
++		else if (e->session_is_open)
++			session_store_save(sec, e, SESSION_CLOSED);
++	}
++}
+--- /dev/null
++++ b/src/session-store.h
+@@ -0,0 +1,74 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * The sessions in 'session-dir', so that a client goes on with its cookie
++ * after the server has started again, and in 'session-peer-dir', which has a
++ * directory for each other server behind the same address, with a copy of what
++ * is in that server's 'session-dir'.
++ *
++ * A directory of sessions has these files, which only the server's account
++ * reads:
++ *   <name>        a session, a saved_session_msg; its name is the SHA-256
++ *                 digest of the session's cookie, which is in no file
++ *   <name>.ended  that session has ended for every server; there are none
++ *                 without 'session-peer-dir'
++ *   ip4-<address> the name of the session which keeps that address
++ *   ip6-<network> the same with an IPv6 network
++ *   alive         its modification time is when the server last ran
++ */
++#ifndef OC_SESSION_STORE_H
++#define OC_SESSION_STORE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "sec-mod.h"
++#include "vhost.h"
++#include "vpn.h"
++
++/* How often the server says in 'alive' that it runs, in seconds */
++#define SESSION_ALIVE_INTERVAL 60
++
++/* How long the mark of an ended session stays, in seconds. A server which has
++ * lost sight of its clients can keep their sessions for as long as its dead
++ * peer detection takes. */
++#define SESSION_MARK_TIME (24 * 60 * 60)
++
++typedef enum {
++	SESSION_CONNECTED, /* its client is connected */
++	SESSION_CLOSED, /* its client is gone, and may come back */
++	SESSION_STOPPED, /* the server stops with its client connected */
++} session_state_t;
++
++/* main calls this before it starts sec-mod */
++void session_store_start(struct list_head *vconfig);
++
++/* main calls this every SESSION_ALIVE_INTERVAL seconds; clients is whether
++ * any is connected */
++void session_store_tick(struct list_head *vconfig, bool clients);
++
++/* Whether a saved session, other than the one with the cookie sid, keeps the
++ * address, or the IPv6 network, of size bytes for its client */
++bool session_store_keeps(struct list_head *vconfig, const uint8_t *sid,
++			 const uint8_t *address, size_t size);
++
++/* Whether another server has ended the session with the cookie sid, or has
++ * gone on with it since its client connected here for a total of connects */
++bool session_store_has_moved(struct list_head *vconfig, const uint8_t *sid,
++			     uint32_t connects);
++
++/* These are for sec-mod */
++void session_store_count(sec_mod_st *sec, client_entry_st *e);
++void session_store_ready(sec_mod_st *sec, client_entry_st *e,
++			 const ProtobufCBinaryData *lease4,
++			 const ProtobufCBinaryData *lease6);
++void session_store_save(sec_mod_st *sec, client_entry_st *e,
++			session_state_t state);
++client_entry_st *session_store_load(sec_mod_st *sec, const uint8_t *sid);
++bool session_store_has_ended(sec_mod_st *sec, const uint8_t *sid);
++void session_store_end(sec_mod_st *sec, client_entry_st *e, bool for_all);
++bool session_store_end_all(sec_mod_st *sec, const char *username,
++			   const char *safe_id);
++void session_store_reload(sec_mod_st *sec);
++
++#endif
+--- a/src/vpn.h
++++ b/src/vpn.h
+@@ -160,6 +160,13 @@
+ #define MAX_CIPHERSUITE_NAME 64
+ #define SID_SIZE 32
+ 
++/* What main sends in place of SIGTERM to a worker whose session is saved: to
++ * leave without telling its client that the session is over, and to tell it.
++ * SIGTERM is then the stop of the whole server, from a service manager that
++ * sends it to every process, and has the worker leave too. */
++#define SIG_LEAVE SIGUSR1
++#define SIG_END SIGUSR2
++
+ struct vpn_st {
+ 	char name[IFNAMSIZ];
+ 	char *ipv4_netmask;
+--- a/src/worker-vpn.c
++++ b/src/worker-vpn.c
+@@ -110,6 +110,10 @@
+ 
+ #define WORKER_MAINTENANCE_TIME (10.)
+ 
++/* How long a worker waits for a signal from main, in seconds, once its channel
++ * to main has ended */
++#define SIGNAL_WAIT_TIME (0.2)
++
+ /* Packets that one wakeup reads at most, from the TUN device or as CSTP or
+  * DTLS records: avoids one epoll_wait() per packet, and bounds the latency
+  * added to the other paths (REQ-WORKER-NET-004). */
+@@ -129,6 +133,9 @@
+ ev_signal term_sig_watcher;
+ ev_signal int_sig_watcher;
+ ev_signal alarm_sig_watcher;
++ev_signal leave_sig_watcher;
++ev_signal end_sig_watcher;
++ev_timer leave_watcher;
+ 
+ static void term_sig_watcher_cb(struct ev_loop *loop, ev_signal *w,
+ 				int revents);
+@@ -3253,6 +3260,14 @@
+ 	ret = handle_commands_from_main(ws);
+ 
+ 	if (ret == ERR_NO_CMD_FD) {
++		/* main sends a signal before it closes the channel; without
++		 * one it has died, and the session is saved */
++		if (GETRCONFIG(ws)->session_dir != NULL) {
++			ev_io_stop(loop, w);
++			ev_timer_start(loop, &leave_watcher);
++			return;
++		}
++
+ 		terminate_reason = REASON_ERROR;
+ 		cstp_send_terminate(ws);
+ 	}
+@@ -3392,6 +3407,30 @@
+ 	cstp_send_terminate(ws);
+ }
+ 
++/* These leave without a word to the client, which then tries to connect again
++ * and goes on with its saved session. For any reason of the server's own
++ * sec-mod would end the session. */
++static void leave_sig_watcher_cb(struct ev_loop *loop, ev_signal *w,
++				 int revents)
++{
++	exit_worker_reason(ev_userdata(loop), REASON_TEMP_DISCONNECT);
++}
++
++static void stop_sig_watcher_cb(struct ev_loop *loop, ev_signal *w, int revents)
++{
++	struct worker_st *ws = ev_userdata(loop);
++
++	if (GETRCONFIG(ws)->session_dir != NULL)
++		leave_sig_watcher_cb(loop, w, revents);
++	else
++		term_sig_watcher_cb(loop, w, revents);
++}
++
++static void leave_watcher_cb(EV_P_ ev_timer *w, int revents)
++{
++	exit_worker_reason(ev_userdata(loop), REASON_TEMP_DISCONNECT);
++}
++
+ static void invoke_dtls_if_needed(struct dtls_st *dtls)
+ {
+ 	if ((dtls->udp_state > UP_WAIT_FD) && (dtls->dtls_session != NULL) &&
+@@ -3445,14 +3484,23 @@
+ 	ev_signal_set(&alarm_sig_watcher, SIGALRM);
+ 	ev_signal_start(worker_loop, &alarm_sig_watcher);
+ 
+-	ev_init(&int_sig_watcher, term_sig_watcher_cb);
++	ev_init(&int_sig_watcher, stop_sig_watcher_cb);
+ 	ev_signal_set(&int_sig_watcher, SIGINT);
+ 	ev_signal_start(worker_loop, &int_sig_watcher);
+ 
+-	ev_init(&term_sig_watcher, term_sig_watcher_cb);
++	ev_init(&term_sig_watcher, stop_sig_watcher_cb);
+ 	ev_signal_set(&term_sig_watcher, SIGTERM);
+ 	ev_signal_start(worker_loop, &term_sig_watcher);
+ 
++	ev_init(&end_sig_watcher, term_sig_watcher_cb);
++	ev_signal_set(&end_sig_watcher, SIG_END);
++	ev_signal_start(worker_loop, &end_sig_watcher);
++
++	ev_init(&leave_sig_watcher, leave_sig_watcher_cb);
++	ev_signal_set(&leave_sig_watcher, SIG_LEAVE);
++	ev_signal_start(worker_loop, &leave_sig_watcher);
++	ev_timer_init(&leave_watcher, leave_watcher_cb, SIGNAL_WAIT_TIME, 0.);
++
+ 	ev_set_userdata(worker_loop, ws);
+ 	ev_set_syserr_cb(syserr_cb);
+ 

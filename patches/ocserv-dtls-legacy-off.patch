@@ -1,0 +1,26 @@
+--- a/doc/sample.config
++++ b/doc/sample.config
+@@ -933,7 +933,8 @@
+ # This option will enable the pre-draft-DTLS version of DTLS, and
+ # will not require clients to present their certificate on every TLS
+ # connection. It must be set to true to support legacy CISCO clients
+-# and openconnect clients < 7.08. When set to true, it implies dtls-legacy = true.
++# and openconnect clients < 7.08. With dtls-legacy = false, these clients
++# connect without UDP.
+ # [scope: vhost]
+ cisco-client-compat = true
+ 
+--- a/src/config.c
++++ b/src/config.c
+@@ -2303,10 +2303,9 @@
+ 		if (!config->dtls_legacy && !silent) {
+ 			fprintf(stderr,
+ 				NOTESTR
+-				"%sthe cisco-client-compat option implies dtls-legacy = true; enabling\n",
++				"%sdtls-legacy is off; Cisco clients connect without UDP\n",
+ 				PREFIX_VHOST(vhost));
+ 		}
+-		config->dtls_legacy = 1;
+ 
+ 		if (!config->select_group_by_url && !silent) {
+ 			fprintf(stderr,

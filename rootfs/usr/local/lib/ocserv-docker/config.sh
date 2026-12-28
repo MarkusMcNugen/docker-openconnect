@@ -212,7 +212,7 @@ conf_auth() {
         conf_add enable-auth "\"oidc[config=$(oidc_config),mode=browser]\""
     fi
     [[ $AUTH_MODE != password ]] || return 0
-    conf_set ca-cert "$(client_ca_cert "$certs")"
+    conf_set ca-cert "$(client_ca_trust "$certs")"
     conf_set crl "$certs/client-crl.pem"
     conf_set cert-user-oid 0.9.2342.19200300.100.1.1
     if [[ $AUTH_MODE != both ]]; then
@@ -220,22 +220,29 @@ conf_auth() {
     fi
 }
 
-# The AnyConnect profile BACKUP_SERVERS makes, named after the server's
-# certificate name: clients store a profile under its file name, and the
-# servers of a cluster share that name.
+# The AnyConnect profile, named after the server's certificate name: clients
+# store a profile under its file name, and the servers of a cluster share
+# that name.
 profile_path() {
     printf '%s/%s.xml\n' "$RUNTIME_DIR" "$SRV_CN"
 }
 
-# Writes the profile that user-profile names when BACKUP_SERVERS is set.
-# ocserv stops at a configuration whose profile it cannot open, so this runs
-# before every ocserv --test-config. ocpanel checks BACKUP_SERVERS and finds
-# this server's own address in VPN_ADDRESS, else SRV_CN and LISTEN_PORT.
+# Whether ocserv sends Cisco clients a profile: one that lists BACKUP_SERVERS,
+# or, with camouflage on, one that turns their captive portal detection off.
+wants_profile() {
+    [[ -n ${BACKUP_SERVERS:-} || $CAMOUFLAGE_ENABLED == true ]]
+}
+
+# Writes the profile that user-profile names. ocserv stops at a
+# configuration whose profile it cannot open, so this runs before every
+# ocserv --test-config. ocpanel checks BACKUP_SERVERS, finds this server's own
+# address in VPN_ADDRESS, else SRV_CN and LISTEN_PORT, and with
+# CAMOUFLAGE_SECRET adds the secret to every address.
 write_profile() {
-    [[ -n ${BACKUP_SERVERS:-} ]] || return 0
-    BACKUP_SERVERS=$BACKUP_SERVERS SRV_CN=$SRV_CN LISTEN_PORT=$LISTEN_PORT \
-        ocpanel anyconnect-profile "$(profile_path)" \
-        || die "BACKUP_SERVERS: the AnyConnect profile could not be written"
+    wants_profile || return 0
+    BACKUP_SERVERS=${BACKUP_SERVERS:-} CAMOUFLAGE_SECRET=${CAMOUFLAGE_SECRET:-} SRV_CN=$SRV_CN \
+        LISTEN_PORT=$LISTEN_PORT ocpanel anyconnect-profile "$(profile_path)" ||
+        die "the AnyConnect profile could not be written"
 }
 
 # The configuration of the OIDC browser login, which write_oidc_config makes.
@@ -265,6 +272,8 @@ write_oidc_config() {
 write_ca_bundle() {
     local alpine=$1 out=$2
     [[ ${OIDC_BUILT:-false} == true ]] || return 0
+    # The start ends when any of these commands fails.
+    # shellcheck disable=SC2015
     mkdir -p -- "${out%/*}" && {
         cat -- "$alpine" &&
             if [[ -n ${OIDC_CA_FILE:-} ]]; then
@@ -290,7 +299,7 @@ check_oidc_provider() {
     [[ $OIDC_UNREACHABLE != stop ]] || return 0
     while ! problem=$(OIDC_ISSUER=$OIDC_ISSUER ocpanel oidc-check 2>&1); do
         if [[ $OIDC_UNREACHABLE == passwords ]]; then
-            warn "single sign-on is off until the next start, since the OIDC provider could not be reached: $problem"
+            warn "single sign-on is off until the next start, since the OIDC provider did not respond: $problem"
             printf '%s\n' "$problem" >"$RUNTIME_DIR/oidc-unreachable"
             OIDC_STARTED=false
             return 0
@@ -300,7 +309,7 @@ check_oidc_provider() {
         last=$problem
         sleep 10
     done
-    [[ -z $last ]] || info "the OIDC provider answers"
+    [[ -z $last ]] || info "the OIDC provider responds"
 }
 
 # Populates the option store from the settings. Reads the filesystem only to
@@ -333,7 +342,13 @@ conf_build() {
     conf_set server-key "$SERVER_KEY"
     conf_set tls-priorities "\"$TLS_PRIORITIES\""
     conf_set cisco-client-compat "$CISCO_COMPAT"
-    conf_set dtls-legacy "$CISCO_COMPAT"
+    # Cisco's older UDP channel uses AES-CBC with SHA-1 for some clients, also
+    # while GnuTLS is in strict FIPS mode, so FIPS_MODE turns it off.
+    if [[ $FIPS_MODE == true ]]; then
+        conf_set dtls-legacy false
+    else
+        conf_set dtls-legacy "$CISCO_COMPAT"
+    fi
     if [[ $CISCO_COMPAT == false ]]; then
         conf_set match-tls-dtls-ciphers true
     fi
@@ -347,6 +362,16 @@ conf_build() {
     done <<<"$NUMERIC_OPTIONS"
     conf_set server-stats-reset-time 604800
     conf_set try-mtu-discovery true
+    conf_set packet-bursts "$PACKET_BURSTS"
+    # The open sessions are kept on the volume, so clients stay signed in when
+    # a new container starts on it. In a cluster ocpanel keeps a directory for
+    # each other server here, with a copy of that server's sessions.
+    if [[ $SAVE_SESSIONS == true ]]; then
+        conf_set session-dir "$CONFIG_DIR/$SESSIONS_DIR"
+        if [[ $FAILOVER_ENABLED == true ]]; then
+            conf_set session-peer-dir "$CONFIG_DIR/panel/peer-sessions"
+        fi
+    fi
 
     conf_set connect-script "$SESSION_HOOK"
     conf_set disconnect-script "$SESSION_HOOK"
@@ -377,7 +402,7 @@ conf_build() {
     if [[ -n ${PROXY_PAC_URL:-} ]]; then
         conf_set proxy-url "\"$PROXY_PAC_URL\""
     fi
-    if [[ -n ${BACKUP_SERVERS:-} ]]; then
+    if wants_profile; then
         conf_set user-profile "$(profile_path)"
     fi
 
@@ -387,7 +412,7 @@ conf_build() {
         for item in "${TUNNEL_ROUTE_LIST[@]}"; do
             conf_add route "$item"
         done
-        # The networks the admin panel's site rules let every client reach
+        # The networks the admin panel's site rules let every client connect to
         # need routes too, or split-tunnel clients send them elsewhere.
         if [[ -f $CONFIG_DIR/panel/site-rules.json ]]; then
             local site_routes known listed
@@ -409,7 +434,9 @@ conf_build() {
     conf_set restrict-user-to-routes "$RESTRICT_ENABLED"
     conf_set client-bypass-protocol false
 
-    if [[ -n ${CAMOUFLAGE_SECRET:-} ]]; then
+    if [[ $CAMOUFLAGE_ENABLED == true ]]; then
+        [[ -n ${CAMOUFLAGE_SECRET:-} ]] ||
+            die "camouflage is on and has no secret: $CONFIG_DIR/$CAMOUFLAGE_FILE is missing"
         conf_set camouflage true
         conf_set camouflage_secret "\"$CAMOUFLAGE_SECRET\""
         if [[ -n ${CAMOUFLAGE_REALM:-} ]]; then
@@ -451,6 +478,13 @@ conf_build() {
     if [[ -d $CONFIG_DIR/config-per-group ]]; then
         conf_set config-per-group "$CONFIG_DIR/config-per-group/"
     fi
+    # The CA whose certificates name VPN users' devices, which the admin
+    # panel's Device check tab stores. With it ocserv asks every client for
+    # a certificate, beside any sign-in method, and passes one from this CA
+    # to the session script.
+    if [[ -f $CONFIG_DIR/certs/device-ca.pem ]]; then
+        conf_set device-ca-cert "$CONFIG_DIR/certs/device-ca.pem"
+    fi
     # The admin panel counts each user's traffic against their data
     # allowances from ocserv's reports, every minute while one is set.
     if [[ -f $CONFIG_DIR/panel/quotas.json ]]; then
@@ -466,10 +500,13 @@ conf_build() {
         conf_apply_file "$EXTRA_CONFIG"
     fi
     conf_apply_env
+    if [[ $FIPS_MODE == true && -v CONF_OVERRIDDEN[tls-priorities] ]]; then
+        die "FIPS_MODE=true sets tls-priorities itself; ${CONF_OVERRIDDEN[tls-priorities]} sets it too"
+    fi
 }
 
 # Writes, for the admin panel's helper, one line per panel setting after
-# conf_build: the variable, when a change reaches ocserv, where the value
+# conf_build: the variable, when a change applies to ocserv, where the value
 # came from and the value the server uses, separated by tabs. The source is
 # the file or OCSERV_CONF_* variable that overrides the ocserv option the
 # setting becomes, "image" for an OIDC setting when check_oidc_build found
@@ -497,7 +534,7 @@ write_settings_state() {
                 source=default
             fi
             if [[ " $SECRET_SETTINGS " == *" $name "* && -n $value ]]; then
-                value=set
+                value='set'
             fi
             printf '%s\t%s\t%s\t%s\n' "$name" "$when" "$source" "$value"
         done <<<"$PANEL_SETTINGS"

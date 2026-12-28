@@ -2,22 +2,29 @@
 # linux/arm/v7 to GitHub Container Registry and Docker Hub, twice: the default
 # image, and the image with single sign-on (OIDC=true) under the -oidc tags.
 # The second differs in ocserv's OIDC module and the OpenSSL libraries it
-# brings, so its smoke test runs the sections that reach them.
+# brings, so its smoke test runs the sections that use them.
 #
 # Each platform is built once and pushed to GHCR by digest only, with an SBOM
 # and provenance attached; the tests then pull that digest, so the bytes tested
 # are the bytes published. amd64 and arm64 run the full smoke test on native
 # runners; arm/v7 runs under QEMU, where tunnels and netfilter are not
-# available, and gets the emulated checks. The release job, the only job that
-# holds the Docker Hub credentials (environment DockerHub), tags the tested
+# available, and gets the emulated checks. The release job tags the tested
 # digests in GHCR and copies them to Docker Hub, and runs only when every
-# platform passed.
+# platform passed; the dockerhub job after it sets the Docker Hub page's
+# description and overview from README.md. Only these two jobs have the Docker
+# Hub credentials (environment DockerHub).
+#
+# Beside the images, ocserv's own tests run on the source it is compiled from,
+# and nothing is published unless they pass too.
 #
 # Publishing happens on a push to main, on a manual run, every week (for Alpine
 # package updates) and on the daily check when ocserv has released a version
-# that has no image yet. Pull requests build and test without pushing. A push
+# that has no image yet, or when the image for the newest ocserv lacks the
+# newest GnuTLS, leancrypto, strongSwan or Suricata. The end of the image's
+# description names its GnuTLS and leancrypto; scripts/has-newest-parts.sh
+# compares the other two. Pull requests build and test without pushing. A push
 # or pull request that changes only README.md, CHANGELOG.md, the wiki or
-# Dependabot's settings, none of which the image holds, builds nothing.
+# Dependabot's settings, none of which the image contains, builds nothing.
 name: Publish image
 
 on:
@@ -53,17 +60,24 @@ jobs:
     outputs:
       version: ${{ steps.plan.outputs.version }}
       minor: ${{ steps.plan.outputs.minor }}
+      gnutls: ${{ steps.plan.outputs.gnutls }}
+      leancrypto: ${{ steps.plan.outputs.leancrypto }}
       publish: ${{ steps.plan.outputs.publish }}
       build: ${{ steps.plan.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Resolve the ocserv release and decide what to do
+      - name: Resolve the ocserv, GnuTLS and leancrypto releases and determine what to do
         id: plan
         env:
           EVENT: ${{ github.event_name }}
           SCHEDULE: ${{ github.event.schedule }}
+          # The published image's description, which ends with the GnuTLS and
+          # leancrypto it was built with.
+          DESCRIPTION: '{{ with index .Image "linux/amd64" }}{{ index .Config.Labels "org.opencontainers.image.description" }}{{ end }}'
         run: |
-          version=$(sh scripts/latest-ocserv-version.sh)
+          version=$(sh scripts/latest-version.sh)
+          gnutls=$(sh scripts/latest-version.sh gnutls)
+          leancrypto=$(sh scripts/latest-version.sh leancrypto)
           publish=true
           build=true
           case $EVENT in
@@ -72,16 +86,21 @@ jobs:
               ;;
             schedule)
               if [[ $SCHEDULE != "$WEEKLY_CRON" ]] \
-                && docker buildx imagetools inspect "$DOCKERHUB_IMAGE:$version" >/dev/null 2>&1; then
+                && description=$(docker buildx imagetools inspect "$DOCKERHUB_IMAGE:$version" \
+                  --format "$DESCRIPTION" 2>/dev/null) \
+                && [[ $description == *"(GnuTLS $gnutls, leancrypto $leancrypto)" ]] \
+                && sh scripts/has-newest-parts.sh "$DOCKERHUB_IMAGE:$version"; then
                 publish=false
                 build=false
               fi
               ;;
           esac
-          echo "ocserv $version: build $build, publish $publish"
+          echo "ocserv $version, GnuTLS $gnutls, leancrypto $leancrypto: build $build, publish $publish"
           {
             echo "version=$version"
             echo "minor=${version%.*}"
+            echo "gnutls=$gnutls"
+            echo "leancrypto=$leancrypto"
             echo "publish=$publish"
             echo "build=$build"
           } >>"$GITHUB_OUTPUT"
@@ -90,14 +109,22 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Finds the scripts by their first line, which also names their shell.
+      # tests/fixtures has the scripts of version 1 as they were. The
+      # entrypoint loads every library in rootfs/usr/local/lib/ocserv-docker,
+      # so its own check, with -a, covers the libraries.
       - name: shellcheck
         run: |
           shellcheck --version
-          shellcheck -x -s bash rootfs/usr/local/bin/docker-entrypoint.sh tests/run.sh \
-            rootfs/usr/local/libexec/ocserv-docker/route-restriction \
-            rootfs/usr/local/libexec/ocserv-docker/client-crl \
-            rootfs/usr/local/libexec/ocserv-docker/render-config
-          shellcheck -s sh rootfs/usr/local/libexec/ocserv-docker/session-hook scripts/latest-ocserv-version.sh
+          scripts=()
+          while IFS= read -r file; do
+            case $(head -n 1 "$file" | tr -d '\0') in
+              '#!'*sh) scripts+=("$file") ;;
+            esac
+          done < <(git ls-files ':!tests/fixtures')
+          printf '%s\n' "${scripts[@]}"
+          shellcheck -x "${scripts[@]}"
+          shellcheck -x -a rootfs/usr/local/bin/docker-entrypoint.sh
       - uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
         with:
           dockerfile: Dockerfile
@@ -107,6 +134,19 @@ jobs:
             rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
       - name: Unit tests
         run: bash tests/run.sh unit
+
+  # ocserv's own tests, on its release with the patches in patches/ applied.
+  ocserv:
+    needs: [plan, lint]
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run ocserv's own tests
+        env:
+          CONTAINER_ENGINE: docker
+          OCSERV_VERSION: ${{ needs.plan.outputs.version }}
+        run: bash tests/run.sh ocserv
 
   test:
     needs: [plan, lint]
@@ -163,6 +203,8 @@ jobs:
           pull: true
           build-args: |
             OCSERV_VERSION=${{ needs.plan.outputs.version }}
+            GNUTLS_VERSION=${{ needs.plan.outputs.gnutls }}
+            LEANCRYPTO_VERSION=${{ needs.plan.outputs.leancrypto }}
             OIDC=${{ matrix.oidc }}
           outputs: type=image,name=${{ env.GHCR_IMAGE }},push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
@@ -178,6 +220,8 @@ jobs:
           pull: true
           build-args: |
             OCSERV_VERSION=${{ needs.plan.outputs.version }}
+            GNUTLS_VERSION=${{ needs.plan.outputs.gnutls }}
+            LEANCRYPTO_VERSION=${{ needs.plan.outputs.leancrypto }}
             OIDC=${{ matrix.oidc }}
           load: true
           tags: openconnect:test
@@ -211,8 +255,8 @@ jobs:
         run: |
           sudo modprobe -a iptable_filter iptable_nat iptable_mangle iptable_raw \
             ip6table_filter ip6table_nat ip6table_mangle ip6table_raw ipt_REJECT ip6t_REJECT \
-            xt_conntrack xt_comment xt_mark xt_MASQUERADE xt_multiport xt_NFLOG xt_set xt_TCPMSS xt_time \
-            nfnetlink_log ip_set_hash_ip ip_set_hash_net
+            xt_conntrack xt_comment xt_mark xt_MASQUERADE xt_multiport xt_NFLOG xt_NFQUEUE xt_set xt_TCPMSS \
+            xt_time nfnetlink_log ip_set_hash_ip ip_set_hash_net
           lsmod | grep -cE '^(ip6?table_|ip6?t_REJECT|xt_|nfnetlink_log|ip_set_hash)'
       - name: Smoke test
         if: matrix.tests == 'smoke'
@@ -259,7 +303,7 @@ jobs:
           retention-days: 1
 
   release:
-    needs: [plan, test]
+    needs: [plan, ocserv, test]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     environment: DockerHub
@@ -331,3 +375,47 @@ jobs:
               docker buildx imagetools inspect "${tags[0]}"
             done
           done
+
+  # README.md's tagline, its first line in bold, becomes the Docker Hub page's
+  # description and README.md its overview, read back once set. Docker Hub
+  # takes at most 100 characters of description and 25,000 of overview.
+  dockerhub:
+    needs: release
+    runs-on: ubuntu-24.04
+    environment: DockerHub
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set the Docker Hub page's description and overview from README.md
+        env:
+          DOCKERHUB_README_TOKEN: ${{ secrets.DOCKERHUB_README_TOKEN }}
+        run: |
+          set -euo pipefail
+          repository=${DOCKERHUB_IMAGE#docker.io/}
+          url="https://hub.docker.com/v2/repositories/$repository/"
+          description=$(awk '/^\*\*.+\*\*$/ { print substr($0, 3, length($0) - 4); exit }' README.md)
+          size=$(wc -c <README.md)
+          if [[ -z $description || ${#description} -gt 100 || $size -gt 25000 ]]; then
+            echo "::error::Docker Hub takes a description of 1 to 100 characters and an overview of at most 25,000: README.md's tagline has ${#description} and README.md $size"
+            exit 1
+          fi
+          if [[ -z $DOCKERHUB_README_TOKEN ]]; then
+            echo "::error::the DockerHub environment has no DOCKERHUB_README_TOKEN secret"
+            exit 1
+          fi
+          # curl gets the token on stdin and the session token in a file,
+          # so neither is on a command line.
+          jq -n --arg username "${repository%%/*}" '{username: $username, password: env.DOCKERHUB_README_TOKEN}' |
+            curl -fsS -H 'Content-Type: application/json' --data-binary @- https://hub.docker.com/v2/users/login |
+            jq -r '"Authorization: JWT " + .token' >"$RUNNER_TEMP/dockerhub-auth"
+          jq -n --arg description "$description" --rawfile overview README.md \
+            '{description: $description, full_description: $overview}' >"$RUNNER_TEMP/dockerhub-page.json"
+          curl -fsS -X PATCH -H @"$RUNNER_TEMP/dockerhub-auth" -H 'Content-Type: application/json' \
+            --data-binary @"$RUNNER_TEMP/dockerhub-page.json" "$url" >/dev/null
+          if ! curl -fsS "$url" | jq -e --slurpfile sent "$RUNNER_TEMP/dockerhub-page.json" \
+            '.description == $sent[0].description and .full_description == $sent[0].full_description' >/dev/null; then
+            echo "::error::Docker Hub's page for $repository does not read back as README.md's tagline and README.md"
+            exit 1
+          fi
+          echo "Docker Hub's description and overview for $repository match README.md"

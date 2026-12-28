@@ -36,6 +36,15 @@ server_key_pin() {
     return 0
 }
 
+# Stops the start when FIPS_MODE is on and the image's GnuTLS is not in FIPS
+# mode, as when its integrity file does not match the library.
+check_fips_mode() {
+    local state
+    [[ $FIPS_MODE == true ]] || return 0
+    state=$(gnutls-cli --fips140-mode 2>&1) ||
+        die "FIPS_MODE=true, and the image's GnuTLS is not in FIPS mode: $state"
+}
+
 log_summary() {
     local conf=$1 ipv6=off isolation="as the firewall policy says" camouflage=off udp="" version="" pin
     [[ $IPV6_ENABLED == true ]] && ipv6="on ($VPN_IPV6_NETWORK)"
@@ -47,6 +56,12 @@ log_summary() {
     [[ $DTLS == true ]] && udp=" and UDP $UDP_PORT"
     read -r version < <(ocserv --version 2>&1)
     info "$version"
+    if [[ $FIPS_MODE == true ]]; then
+        info "FIPS mode: GnuTLS in strict FIPS mode with FIPS-approved TLS algorithms"
+    fi
+    if [[ ${TLS_PRIORITIES:-} == *"$CHACHA20_FIRST" ]]; then
+        info "TLS: the processor has no instructions for AES, so ChaCha20-Poly1305 comes first"
+    fi
     info "configuration: $conf"
     if [[ $POWER_USER == true || $LEGACY_CONFIG == true ]]; then
         info "the configuration file is used as it stands; only the firewall and certificate settings apply"
@@ -67,37 +82,131 @@ PANEL_PID=""
 RELAY_PID=""
 DAILY_TIMER_PID=""
 SURICATA_PID=""
+SURICATA_STARTED=0
+SURICATA_MODE=""
 IDS_RULES_PID=""
 IDS_LOG_PID=""
 IDS_DELAY=1
 STOPPING=false
 
-# Sends TERM to the supervised processes that are still running.
+# Sends TERM to the supervised processes that are still running, except
+# Suricata. It has nothing to save, and checks the packets for as long as
+# ocserv passes any, so it ends with the container.
 stop_children() {
     local pid
-    for pid in "$OCSERV_PID" "$PANEL_PID" "$SURICATA_PID" "$IDS_RULES_PID" "$IDS_LOG_PID"; do
+    for pid in "$OCSERV_PID" "$PANEL_PID" "$IDS_RULES_PID" "$IDS_LOG_PID"; do
         if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
             kill -TERM "$pid"
         fi
     done
 }
 
-# Starts Suricata as its own account, keeping only NET_ADMIN, which NFLOG
-# needs, and records its process ID where `ocpanel ids-rules` reads it to have
-# Suricata load new rules.
+# Waits `$1` seconds, or until the container is asked to stop. bash acts on a
+# signal at once while it waits for a process in the background, and else only
+# after the command that runs.
+pause() {
+    sleep "$1" &
+    wait "$!" || true
+}
+
+# Sets the firewall to what becomes of a packet that no program reads from its
+# queue while ids_mode prints `$1`. start_suricata and follow_ids_mode can do
+# this at the same moment, so one waits for the other.
+set_ids_queues() {
+    local unchecked=$1 lock status=0
+    [[ $unchecked != copies ]] || unchecked=pass
+    exec {lock}>"$IDS_RUNTIME_DIR/queues.lock"
+    flock "$lock"
+    queue_unchecked "$unchecked" || status=$?
+    exec {lock}>&-
+    ((status == 0)) ||
+        warn "ids: the firewall could not be set to $unchecked for packets Suricata cannot check, so it still has $FW_UNCHECKED"
+}
+
+# Prints the word in suricata.started, or nothing while there is no such file.
+ids_started() {
+    local word=""
+    { read -r word <"$IDS_RUNTIME_DIR/suricata.started"; } 2>/dev/null || true
+    printf '%s\n' "$word"
+}
+
+# Runs in the background and follows the file from which ids_mode reads. When
+# an admin changes how packets get to Suricata, ocpanel writes that file and
+# ends Suricata, which can need some seconds for that and reads no packets
+# meanwhile. The firewall gets the change here, in the moment it is written.
+# suricata.started then has the word ends, so that the panel does not show the
+# Suricata that ends as the one with the new choice.
+follow_ids_mode() {
+    local name mode started
+    while IFS=$'\t' read -r _ _ name; do
+        [[ $name == inline ]] || continue
+        mode=$(ids_mode)
+        set_ids_queues "$mode"
+        started=$(ids_started)
+        if [[ $started != ends && $started != "${mode/copies/alert}" ]]; then
+            printf 'ends\n' >"$IDS_RUNTIME_DIR/suricata.started"
+        fi
+    done < <(inotifyd - "$IDS_RUNTIME_DIR:dwy")
+}
+
+# Starts Suricata as its own account, keeping only NET_ADMIN, which it needs
+# to read packets: from the netfilter queues while its rules block anything,
+# with a thread for each queue, else from NFLOG. The firewall first gets what
+# becomes of a packet that no program reads from its queue. suricata.started
+# has the way it is started, as ocpanel names it. Suricata's process
+# ID goes where `ocpanel ids-rules` reads it to have Suricata load new rules,
+# or end when it needs its packets another way. When that changed before the
+# process ID was there to read, Suricata is ended here. suricata_log writes
+# what Suricata prints to the container log, and ends with it.
 start_suricata() {
+    local without_rules=warn
+    [[ -s $IDS_RUNTIME_DIR/rules/emerging-all.rules ]] || without_rules=info
+    SURICATA_MODE=$(ids_mode)
+    set_ids_queues "$SURICATA_MODE"
+    printf '%s\n' "${SURICATA_MODE/copies/alert}" >"$IDS_RUNTIME_DIR/suricata.started"
+    suricata_source "$SURICATA_MODE"
     setpriv --reuid="$IDS_ACCOUNT" --regid="$IDS_ACCOUNT" --clear-groups \
         --inh-caps=+net_admin --ambient-caps=+net_admin \
-        suricata -c "$IDS_RUNTIME_DIR/suricata.yaml" --nflog &
+        suricata -c "$IDS_RUNTIME_DIR/suricata.yaml" "${SURICATA_SOURCE[@]}" \
+        > >(suricata_log "$without_rules") 2>&1 &
     SURICATA_PID=$!
+    SURICATA_STARTED=$SECONDS
     printf '%s\n' "$SURICATA_PID" >"$IDS_RUNTIME_DIR/suricata.pid"
+    [[ $(ids_mode) == "$SURICATA_MODE" ]] || kill -TERM "$SURICATA_PID"
+}
+
+# Starts Suricata again after it ended, unless the container is stopping: at
+# once when ocpanel ended it because it needs its packets another way, also
+# when a second change has taken the first one back meanwhile, else after a
+# wait. suricata.ended in IDS_RUNTIME_DIR then has the time and its exit
+# status, which the panel's helper reads to tell the admins.
+restart_suricata() {
+    local status=0 ended=$IDS_RUNTIME_DIR/suricata.ended
+    wait "$SURICATA_PID" || status=$?
+    rm -f "$IDS_RUNTIME_DIR/suricata.pid"
+    SURICATA_PID=""
+    [[ $STOPPING == false ]] || return 0
+    if [[ $(ids_mode) != "$SURICATA_MODE" || $(ids_started) == ends ]]; then
+        rm -f "$ended"
+        start_suricata
+        return
+    fi
+    printf '%(%s)T %s\n' -1 "$status" >"$ended"
+    # The wait grows for one that keeps ending soon after its start.
+    if ((SECONDS - SURICATA_STARTED >= 600)); then
+        IDS_DELAY=1
+    fi
+    if ids_restart_wait Suricata "$status"; then
+        start_suricata
+    fi
 }
 
 # Starts the IDS's processes when it is on: Suricata; `ocpanel ids-rules`,
 # which downloads ET Open's rules now and every day, or every hour after a
 # failure, and has Suricata load each new set; and, without the admin panel,
 # `ocpanel ids-log`, which writes each of Suricata's alerts to the container
-# log.
+# log. With the panel, follow_ids_mode runs beside them until the container
+# ends, since an admin can change the mode there.
 start_ids() {
     [[ $IDS_ENABLED == true ]] || return 0
     if [[ $PANEL_ENABLED != true ]]; then
@@ -105,6 +214,7 @@ start_ids() {
         IDS_LOG_PID=$!
     fi
     start_suricata
+    [[ $PANEL_ENABLED != true ]] || follow_ids_mode &
     ocpanel ids-rules "$SURICATA_VERSION" &
     IDS_RULES_PID=$!
 }
@@ -117,16 +227,16 @@ ids_restart_wait() {
     local name=$1 status=$2
     [[ $STOPPING == false ]] || return 1
     warn "ids: $name exited with status $status; starting it again in ${IDS_DELAY} s"
-    sleep "$IDS_DELAY"
+    pause "$IDS_DELAY"
     IDS_DELAY=$((IDS_DELAY < 32 ? IDS_DELAY * 2 : 60))
     [[ $STOPPING == false ]]
 }
 
-# Waits for the IDS's processes once stop_children has ended them. TERM ends
-# the ocpanel ones with status 143, which is not reported.
+# Waits for the IDS's ocpanel processes once stop_children has ended them.
+# TERM ends them with status 143, which is not reported.
 wait_ids() {
     local pid status
-    for pid in "$SURICATA_PID" "$IDS_RULES_PID" "$IDS_LOG_PID"; do
+    for pid in "$IDS_RULES_PID" "$IDS_LOG_PID"; do
         [[ -n $pid ]] || continue
         status=0
         wait "$pid" || status=$?
@@ -154,6 +264,29 @@ start_daily_timer() {
     DAILY_TIMER_PID=$!
 }
 
+# Returns ocserv's exit status once it has ended. A signal that comes meanwhile
+# does not cut the wait short.
+wait_ocserv() {
+    while kill -0 "$OCSERV_PID" 2>/dev/null; do
+        wait "$OCSERV_PID" || true
+    done
+    wait "$OCSERV_PID"
+}
+
+# Ends the container with status `$1` after ocserv has ended, once the other
+# processes have ended too.
+finish() {
+    stop_children
+    if [[ -n $PANEL_PID ]]; then
+        wait "$PANEL_PID" || warn "the admin panel's helper stopped with status $?"
+    fi
+    if [[ -n $RELAY_PID ]]; then
+        wait "$RELAY_PID" || warn "ocpanel's log relay stopped with status $?"
+    fi
+    wait_ids
+    exit "$1"
+}
+
 # Acts on each supervised process that ends. ocserv ending ends the container
 # with its status, as it does unsupervised, and so does the panel's log relay
 # ending, since ocserv must not run without its log. The panel's helper
@@ -179,33 +312,27 @@ supervise() {
         wait -n "${pids[@]}" || status=$?
         if ! kill -0 "$OCSERV_PID" 2>/dev/null; then
             status=0
-            wait "$OCSERV_PID" || status=$?
-            stop_children
-            if [[ -n $PANEL_PID ]]; then
-                wait "$PANEL_PID" || warn "the admin panel's helper stopped with status $?"
-            fi
-            if [[ -n $RELAY_PID ]]; then
-                wait "$RELAY_PID" || warn "the admin panel's log relay stopped with status $?"
-            fi
-            wait_ids
-            exit "$status"
+            wait_ocserv || status=$?
+            finish "$status"
         fi
         if [[ -n $RELAY_PID ]] && ! kill -0 "$RELAY_PID" 2>/dev/null; then
-            warn "the admin panel's log relay exited with status $status; stopping ocserv, which must not run without its log"
-            stop_children
-            wait "$OCSERV_PID" || warn "ocserv stopped with status $?"
-            if [[ -n $PANEL_PID ]]; then
-                wait "$PANEL_PID" || warn "the admin panel's helper stopped with status $?"
+            status=0
+            wait "$RELAY_PID" || status=$?
+            RELAY_PID=""
+            # The relay ends with status 0 once ocserv has closed its log, and
+            # ocserv does that a moment before it is gone.
+            if ((status == 0)); then
+                stop_children
+                wait_ocserv || status=$?
+                finish "$status"
             fi
-            wait_ids
-            exit 1
+            warn "ocpanel's log relay exited with status $status; stopping ocserv, which must not run without its log"
+            stop_children
+            wait_ocserv || warn "ocserv stopped with status $?"
+            finish 1
         fi
         if [[ -n $SURICATA_PID ]] && ! kill -0 "$SURICATA_PID" 2>/dev/null; then
-            rm -f "$IDS_RUNTIME_DIR/suricata.pid"
-            SURICATA_PID=""
-            if ids_restart_wait Suricata "$status"; then
-                start_suricata
-            fi
+            restart_suricata
         fi
         if [[ -n $IDS_RULES_PID ]] && ! kill -0 "$IDS_RULES_PID" 2>/dev/null; then
             IDS_RULES_PID=""
@@ -231,10 +358,10 @@ supervise() {
         if [[ -n $PANEL_PID ]] && ! kill -0 "$PANEL_PID" 2>/dev/null; then
             if [[ $STOPPING == false ]]; then
                 warn "the admin panel's helper exited with status $status; starting it again in ${delay} s"
-                sleep "$delay"
+                pause "$delay"
                 delay=$((delay < 32 ? delay * 2 : 60))
             fi
-            # A stop requested during the delay is handled once it ends.
+            # A stop can come during the wait.
             if [[ $STOPPING == true ]]; then
                 PANEL_PID=""
                 continue
@@ -248,12 +375,16 @@ supervise() {
 # Without the admin panel, the entrypoint stays as ocserv's supervisor to
 # write the client CA's revocation list every day, with certificates, to
 # renew the server certificate it issued itself, and to run the IDS, when it
-# is on.
+# is on. ocserv's log passes through ocpanel's relay, which writes each line
+# in the container log's shape.
 run_supervised() {
-    local conf=$1
+    local conf=$1 relay
     shift
-    ocserv --foreground --log-stderr --config "$conf" "$@" &
+    exec {relay}> >(ocpanel log-relay)
+    RELAY_PID=$!
+    ocserv --foreground --log-stderr --config "$conf" "$@" 2>&"$relay" &
     OCSERV_PID=$!
+    exec {relay}>&-
     start_daily_timer
     start_ids
     supervise
@@ -268,7 +399,7 @@ run_supervised() {
 run_with_panel() {
     local conf=$1 relay
     shift
-    ocpanel check-config || die "the admin panel's settings are invalid"
+    logged ocpanel check-config || die "the admin panel's settings are invalid"
     ensure_panel_certificate
     # The helper reads and changes the VPN users' files the entrypoint chose,
     # reads the configuration ocserv runs with, picks up the events the relay
@@ -303,7 +434,7 @@ run_witness_role() {
 # /config, before anything reads it. One that cannot be applied stops the
 # start and stays staged, so the next start tries it again.
 apply_staged_restore() {
-    ocpanel restore-staged ||
+    logged ocpanel restore-staged ||
         die "the restore waiting in ${CONFIG_DIR:-/config}/panel/backup could not be applied"
 }
 
@@ -314,7 +445,53 @@ apply_staged_restore() {
 # they load.
 start_failover() {
     [[ ${FAILOVER_ENABLED:-false} == true && ${PANEL_ENABLED:-false} == true ]] || return 0
-    ocpanel failover-start || die "this server could not join its cluster"
+    logged ocpanel failover-start || die "this server could not join its cluster"
+}
+
+# Whether CONFIG_DIR is empty, as on a new server at its first start.
+config_dir_empty() {
+    local -a entries
+    shopt -s nullglob dotglob
+    entries=("${CONFIG_DIR:-/config}"/*)
+    shopt -u nullglob dotglob
+    ((${#entries[@]} == 0))
+}
+
+# Sets CONFIG_WAS_EMPTY back to false on a replica, which takes camouflage
+# from its primary's shared secret and so never turns it on for itself.
+note_replica() {
+    [[ $CONFIG_WAS_EMPTY == true ]] || return 0
+    [[ ${FAILOVER_ENABLED:-false} == true && ${PANEL_ENABLED:-false} == true ]] || return 0
+    if [[ $(ocpanel role) == replica ]]; then
+        CONFIG_WAS_EMPTY=false
+    fi
+}
+
+# Makes the camouflage secret when camouflage is on and has none: 16 random
+# bytes written as 32 hex digits, kept in CONFIG_DIR, which every server of a
+# cluster shares. A replica never makes one and waits for its primary's.
+make_camouflage_secret() {
+    local file=$CONFIG_DIR/$CAMOUFLAGE_FILE bytes secret
+    [[ $CAMOUFLAGE_ENABLED == true && -z ${CAMOUFLAGE_SECRET:-} ]] || return 0
+    if [[ $FAILOVER_ENABLED == true && $(ocpanel role) == replica ]]; then
+        die "CAMOUFLAGE_ENABLED=true, and this replica has no camouflage secret from its primary: turn camouflage on at the primary, or give every server of the cluster the same CAMOUFLAGE_SECRET"
+    fi
+    bytes=$(od -An -N16 -tx1 /dev/urandom) || die "no random bytes could be read for the camouflage secret"
+    secret=${bytes//[[:space:]]/}
+    [[ $secret =~ ^[0-9a-f]{32}$ ]] || die "the camouflage secret could not be made from /dev/urandom"
+    if ! (umask 077 && printf '%s\n' "$secret" >"$file.new") || ! mv -f -- "$file.new" "$file"; then
+        die "the camouflage secret could not be kept in $file"
+    fi
+    CAMOUFLAGE_SECRET=$secret
+    info "camouflage: made a secret and kept it in $file; VPN clients connect with it in the address, as the onboarding kits give it"
+}
+
+# Starts a new server's country rules unless the environment sets them:
+# ocpanel blocks the countries a new server blocks, unless this server's
+# address is in one of them. A replica takes its primary's rules instead.
+start_country_rules() {
+    [[ $CONFIG_WAS_EMPTY == true && -z ${COUNTRY_RULE:-} && -z ${COUNTRIES:-} ]] || return 0
+    logged ocpanel country-defaults || die "the country rules of a new server could not be written"
 }
 
 main() {
@@ -325,18 +502,28 @@ main() {
     fi
     (($# > 0)) && shift
 
+    CONFIG_WAS_EMPTY=false
+    if config_dir_empty; then
+        CONFIG_WAS_EMPTY=true
+    fi
+    ocpanel banner || warn "the start banner could not be written"
     apply_staged_restore
     run_witness_role
     start_failover
+    note_replica
     load_panel_settings
     load_settings
     check_oidc_build "$(ocserv --version 2>&1)"
+    check_fips_mode
     prepare_dirs
+    make_camouflage_secret
+    start_country_rules
     handle_legacy_files
     detect_ipv6
     select_firewall_backend
     resolve_route_restriction
     ensure_certificates
+    check_fips_certificate
     ensure_client_ca
     ensure_passwd_file
     write_ca_bundle /usr/local/share/ocserv-docker/ca-certificates.crt /run/ocserv/ca-certificates.crt
@@ -381,6 +568,7 @@ main() {
         PANEL_VPN_NETWORKS+=,$pool
     done
 
+    ensure_signals
     ensure_tun_device
     ensure_ip_forwarding
     # The firewall's site-to-site part reads the pools and the per-user and
@@ -400,7 +588,7 @@ main() {
     if [[ $AUTH_MODE != password || $IDS_ENABLED == true || -f $CONFIG_DIR/certs/.generated ]]; then
         run_supervised "$conf" "$@"
     fi
-    exec ocserv --foreground --log-stderr --config "$conf" "$@"
+    exec ocserv --foreground --log-stderr --config "$conf" "$@" 2> >(exec ocpanel log-relay)
 }
 
 main "$@"

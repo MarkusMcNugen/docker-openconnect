@@ -2,11 +2,23 @@
 # Logging and input validation shared by the entrypoint modules. Sourcing this
 # file defines functions only.
 
-log() {
-    local level=$1
-    shift
-    printf '%s [%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$level" "$*"
+# Writes each line of a message from `source` to the container log as
+# [<time>] [<LEVEL>] [<source>] <line>, through the ocpanel program's log
+# command, which colors it as LOG_COLOR, NO_COLOR and a CI service allow; a
+# shell function named ocpanel is never called. Where the program cannot run,
+# the line is written plain, in the same shape, with the time in UTC.
+log_from() {
+    local source=$1 level=$2 line
+    shift 2
+    while IFS= read -r line; do
+        if ! type -P ocpanel >/dev/null || ! command ocpanel log "$level" "$source" "$line"; then
+            printf '[%s] [%-5s] [%s] %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" "${level^^}" "$source" "$line"
+        fi
+    done <<<"$*"
 }
+
+# Writes the entrypoint's own lines.
+log() { log_from entrypoint "$@"; }
 
 info() { log info "$@"; }
 warn() { log warn "$@" >&2; }
@@ -14,6 +26,22 @@ warn() { log warn "$@" >&2; }
 die() {
     log error "$@" >&2
     exit 1
+}
+
+# Runs a command and writes what it printed to the container log, a line
+# each: INFO lines when it succeeds, WARN lines when it fails. Returns the
+# command's status.
+logged() {
+    local output status=0
+    output=$("$@" 2>&1) || status=$?
+    if [[ -n $output ]]; then
+        if ((status == 0)); then
+            info "$output"
+        else
+            warn "$output"
+        fi
+    fi
+    return "$status"
 }
 
 # Normalizes the named variable to "true" or "false", using the default when

@@ -5,11 +5,14 @@ sidebar:
   open: true
 ---
 
-The documentation is organized under the [Diataxis](https://diataxis.fr/) framework: a tutorial for learning, how-to guides for one task each, explanations for understanding, and reference pages for looking something up. Each page names the files in the repository it describes.
+This wiki describes the Docker image itself: how to install it on Unraid, what is in it, and how it is tested.
+
+The [manual of ocpanel](https://docs.ocpanel.app/) describes everything else. It explains how to install the server, add users, connect devices, set up the firewall, and solve problems. The steps for this image are on the tab **Docker** of each page.
 
 {{< cards >}}
-  {{< card link="tutorials/" title="Tutorial" subtitle="Run the server, add a user and connect a client." icon="academic-cap" >}}
-  {{< card link="how-to/" title="How-to" subtitle="Certificates, split tunnels, camouflage, two-factor login, reverse proxies, unRAID, upgrades and troubleshooting." icon="cog" >}}
-  {{< card link="explanation/" title="Explanation" subtitle="The security model, how the configuration is built, and how the image stays current." icon="book-open" >}}
-  {{< card link="reference/" title="Reference" subtitle="Every environment variable, every file under /config, the container requirements, the logs and the tests." icon="document-text" >}}
+  {{< card link="run-on-unraid/" title="Run The Image On Unraid" subtitle="Install the server with the template for Unraid." icon="server" >}}
+  {{< card link="upgrade-from-1x/" title="Upgrade From Version 1" subtitle="Change from version 1 to the current version, and keep your users and certificates." icon="arrow-circle-up" >}}
+  {{< card link="how-the-image-stays-current/" title="How The Image Stays Current" subtitle="Read when new images are published, what they contain, and which tag you should use." icon="refresh" >}}
+  {{< card link="tests/" title="How The Image Is Tested" subtitle="Read what is tested before an image is published, and run the tests yourself." icon="clipboard-check" >}}
+  {{< card link="security-checks/" title="How The Security Is Checked" subtitle="Read which scanners and attacks each release has to pass." icon="shield-check" >}}
 {{< /cards >}}

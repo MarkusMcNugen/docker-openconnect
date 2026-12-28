@@ -6,15 +6,29 @@ services:
     ports:
       - "4443:4443/tcp"
       - "4443:4443/udp"
-      # The admin panel, reachable from this host only:
+      # The admin panel, open to this host only:
       # - "127.0.0.1:8443:8443/tcp"
+      # IPsec tunnels to other gateways, which the panel's Sites page adds:
+      # - "500:500/udp"
+      # - "4500:4500/udp"
     environment:
       SRV_CN: vpn.example.com
       # PANEL_ENABLED: "true"
       # TUNNEL_MODE: split-include
       # TUNNEL_ROUTES: 192.168.1.0/24
       # DNS_SERVERS: 192.168.1.1
+      # A new server makes its own camouflage secret in ./config/camouflage-secret.
+      # Set one here to choose it, or turn camouflage off:
       # CAMOUFLAGE_SECRET: choose-a-long-random-string
+      # CAMOUFLAGE_ENABLED: "false"
+      # A new server blocks Iran and North Korea. These set the country rules
+      # in place of the panel's Bans page:
+      # COUNTRY_RULE: block
+      # COUNTRIES: IR,KP
+      # The admin panel pulls the bans of the crowdsec service below, with the
+      # same key as its BOUNCER_KEY_openconnect:
+      # CROWDSEC_LAPI_URL: http://crowdsec:8080
+      # CROWDSEC_BOUNCER_KEY: choose-a-long-random-key
     volumes:
       - ./config:/config
     devices:
@@ -42,3 +56,15 @@ services:
       net.ipv6.conf.all.forwarding: 1
       net.ipv6.conf.all.disable_ipv6: 0
       net.ipv6.conf.default.disable_ipv6: 0
+
+  # CrowdSec's local API, for the admin panel's CrowdSec bouncer. It registers
+  # the bouncer openconnect with this key when it starts:
+  # crowdsec:
+  #   image: crowdsecurity/crowdsec:latest
+  #   container_name: crowdsec
+  #   restart: unless-stopped
+  #   environment:
+  #     BOUNCER_KEY_openconnect: choose-a-long-random-key
+  #   volumes:
+  #     - ./crowdsec/config:/etc/crowdsec
+  #     - ./crowdsec/data:/var/lib/crowdsec/data

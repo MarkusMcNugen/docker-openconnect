@@ -1,0 +1,3892 @@
+--- a/doc/sample.config
++++ b/doc/sample.config
+@@ -350,6 +350,14 @@
+ # [scope: global]
+ try-mtu-discovery = false
+ 
++# Exchange many packets of a connection with the kernel in one call,
++# which makes a session several times faster and needs less processor
++# time. While a client's line is full, single packets to that client are
++# dropped, so that senders become slower and the others do not wait long.
++# For Linux; a change applies to new sessions.
++# [scope: global]
++#packet-bursts = true
++
+ # To enable load-balancer connection draining, set server-drain-ms to a value
+ # higher than your load-balancer health probe interval.
+ # [scope: global]
+--- a/src/cfg.proto
++++ b/src/cfg.proto
+@@ -168,6 +168,7 @@
+   optional string device_ca          = 190; /* [scope: vhost] file with the CAs of devices */
+   optional string session_dir        = 191; /* [scope: global] directory of saved sessions */
+   optional string session_peer_dir   = 192; /* [scope: global] sessions copied from other servers */
++  optional uint32 packet_bursts      = 193; /* [scope: global] pass many packets with one system call */
+ 
+   /* ------------------------------------------------------------------ */
+   /* String arrays                                                        */
+--- a/src/config.c
++++ b/src/config.c
+@@ -1434,6 +1434,10 @@
+ 		if (error_on_vhost(vhost->name, "isolate-workers"))
+ 			return 0;
+ 		READ_TF_VC(isolate);
++	} else if (strcmp(name, "packet-bursts") == 0) {
++		if (error_on_vhost(vhost->name, "packet-bursts"))
++			return 0;
++		READ_TF_VC(packet_bursts);
+ 	} else if (strcmp(name, "limit-worker-memory") == 0) {
+ 		if (error_on_vhost(vhost->name, "limit-worker-memory"))
+ 			return 0;
+--- a/src/ipc.proto
++++ b/src/ipc.proto
+@@ -86,6 +86,9 @@
+ 	required int64 session_start_time = 12;
+ 	required bytes secmod_addr = 13;
+ 
++	/* the tun device passes bursts of packets */
++	optional bool tun_bursts = 14;
++
+ 	/* additional config */
+ 	optional group_cfg_st config = 20;
+ }
+--- a/src/main-auth.c
++++ b/src/main-auth.c
+@@ -68,6 +68,8 @@
+ 		msg.session_start_time = proc->session_start_time;
+ 
+ 		msg.vname = proc->tun_lease.name;
++		msg.has_tun_bursts = 1;
++		msg.tun_bursts = proc->tun_lease.bursts;
+ 		msg.user_name = proc->username;
+ 		msg.group_name = proc->groupname;
+ 
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -267,6 +267,7 @@
+   'worker.c',
+   'worker-auth.c',
+   'worker-bandwidth.c',
++  'worker-bursts.c',
+   'worker-http.c',
+   'worker-oidc.c',
+   'worker-http-handlers.c',
+--- a/src/tun.c
++++ b/src/tun.c
+@@ -650,12 +650,34 @@
+ 	return fd;
+ }
+ #elif defined(__linux__)
++#ifndef TUN_F_USO4
++#define TUN_F_USO4 0x20
++#define TUN_F_USO6 0x40
++#endif
++
++/* Has the kernel pass several packets of a TCP or UDP flow as one, without
++ * their checksums. Where it refuses that, it passes them one by one. */
++static void set_tun_offload(main_server_st *s, struct proc_st *proc, int tunfd)
++{
++	unsigned long tcp = TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 |
++			    TUN_F_TSO_ECN;
++
++	/* Linux 6.2 and later do so for UDP */
++	if (ioctl(tunfd, TUNSETOFFLOAD, tcp | TUN_F_USO4 | TUN_F_USO6) < 0 &&
++	    ioctl(tunfd, TUNSETOFFLOAD, tcp) < 0) {
++		int e = errno;
++
++		mslog(s, proc, LOG_INFO, "%s: TUNSETOFFLOAD: %s",
++		      proc->tun_lease.name, strerror(e));
++	}
++}
++
+ /* Linux version */
+ static int os_open_tun(main_server_st *s, struct proc_st *proc)
+ {
+ 	int tunfd, ret, e;
+ 	struct ifreq ifr;
+-	unsigned int t;
++	unsigned int t, features = 0;
+ 
+ 	ret = snprintf(proc->tun_lease.name, sizeof(proc->tun_lease.name),
+ 		       "%s%%d", GETRCONFIG(s)->network->name);
+@@ -678,6 +700,17 @@
+ 
+ 	memset(&ifr, 0, sizeof(ifr));
+ 	ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
++	proc->tun_lease.bursts = false;
++	if (GETRCONFIG(s)->packet_bursts) {
++		if (ioctl(tunfd, TUNGETFEATURES, &features) == 0 &&
++		    (features & IFF_VNET_HDR)) {
++			proc->tun_lease.bursts = true;
++			ifr.ifr_flags |= IFF_VNET_HDR;
++		} else {
++			mslog(s, proc, LOG_INFO,
++			      "/dev/net/tun does not support 'packet-bursts'");
++		}
++	}
+ 
+ 	memcpy(ifr.ifr_name, proc->tun_lease.name, IFNAMSIZ);
+ 
+@@ -690,6 +723,8 @@
+ 	memcpy(proc->tun_lease.name, ifr.ifr_name, IFNAMSIZ);
+ 	mslog(s, proc, LOG_DEBUG, "assigning tun device %s",
+ 	      proc->tun_lease.name);
++	if (proc->tun_lease.bursts)
++		set_tun_offload(s, proc, tunfd);
+ 
+ 	/* we no longer use persistent tun */
+ 	if (ioctl(tunfd, TUNSETPERSIST, (void *)0) < 0) {
+--- a/src/tun.h
++++ b/src/tun.h
+@@ -22,6 +22,7 @@
+ #define OC_TUN_H
+ 
+ #include "vpn.h"
++#include <stdbool.h>
+ #include <string.h>
+ #include "ccan/list/list.h"
+ 
+@@ -30,6 +31,9 @@
+ 
+ 	/* this is used temporarily. */
+ 	int fd;
++
++	/* the device passes bursts of packets, see worker-bursts.h */
++	bool bursts;
+ };
+ 
+ #endif
+--- a/src/worker-auth.c
++++ b/src/worker-auth.c
+@@ -1000,6 +1000,7 @@
+ 			ws->sid_set = 1;
+ 			ws->session_start_time =
+ 				(time_t)msg->session_start_time;
++			ws->tun_bursts = msg->tun_bursts;
+ 
+ 			if (msg->secmod_addr.len > sizeof(ws->secmod_addr)) {
+ 				oclog(ws, LOG_ERR,
+--- /dev/null
++++ b/src/worker-bursts.c
+@@ -0,0 +1,1248 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include <config.h>
++
++#include <errno.h>
++#include <poll.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/uio.h>
++#include <unistd.h>
++
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <netinet/udp.h>
++#include <talloc.h>
++
++#include "common/common.h"
++#include "ip-util.h"
++#include "worker-bursts.h"
++
++#ifdef __linux__
++#ifndef UDP_SEGMENT
++#define UDP_SEGMENT 103
++#endif
++#ifndef UDP_GRO
++#define UDP_GRO 104
++#endif
++#endif
++
++/* The largest packet of the TUN device, an IPv6 one with 65535 bytes behind
++ * its header; no socket returns or takes more at once */
++#define BURST_MAX (40 + 65535)
++
++/* The largest IP and TCP or UDP headers of a packet that is split */
++#define HEADERS_MAX 256
++
++/* What the caller writes in front of a packet at most */
++#define RECORD_HEADER 8
++
++/* What waits for the client at most, in bytes and in reads of the TUN device;
++ * further packets wait in the device */
++#define WAITING_SIZE (512 * 1024)
++#define WAITING_MAX 512
++
++/* The queue management of RFC 8289: when all packets of an interval had to
++ * wait longer than the target, single ones are dropped until that is no
++ * longer so, and TCP senders become slower. In microseconds. The RFC
++ * recommends a target of 5 to 10% of the interval; with 10% a single
++ * connection uses all of its line. */
++#define DELAY_TARGET 10000
++#define DELAY_INTERVAL 100000
++
++/* With no more than this behind it a packet does not wait in a queue */
++#define DELAY_MIN_SIZE 1500
++
++/* What the kernel sends as datagrams of one size at most: the data of the
++ * largest datagram over IPv4, and UDP_MAX_SEGMENTS datagrams */
++#define DATAGRAMS_SIZE 65507
++#define DATAGRAMS_MAX 64
++
++/* The records that are collected at most */
++#define RECORDS_SIZE (80 * 1024)
++
++/* Packets that wait for the TUN device at most */
++#define QUEUE_SIZE (128 * 1024)
++#define QUEUE_MAX 128
++
++/* Data of a packet that is joined to others, at least */
++#define JOIN_MIN 256
++
++/* Behind the IP header: the flags of TCP, and where the checksums are */
++#define TCP_FLAGS 13
++#define TCP_FIN 0x01
++#define TCP_PSH 0x08
++#define TCP_ACK 0x10
++#define TCP_CWR 0x80
++#define TCP_CHECKSUM 16
++#define UDP_CHECKSUM 6
++
++/* The TUN device has a struct virtio_net_hdr of the kernel's
++ * <linux/virtio_net.h> in front of each packet. */
++struct burst_header {
++	uint8_t flags;
++	uint8_t type;
++	uint16_t headers; /* size of the IP and TCP or UDP headers */
++	uint16_t segment; /* size of the data in each packet of a burst */
++	uint16_t checksum_start;
++	uint16_t checksum_offset;
++};
++
++/* A flag: the checksum's field has the sum of the pseudo header, and what
++ * begins at checksum_start is still to be added */
++#define PARTIAL_CHECKSUM 1
++
++/* Types, and a flag among them */
++#define ONE_PACKET 0
++#define TCP_IPV4 1
++#define TCP_IPV6 4
++#define UDP_ANY 5
++#define TCP_WITH_ECN 0x80
++
++/* One read of the TUN device */
++struct tun_read {
++	size_t start;
++	size_t size;
++	uint64_t time;
++};
++
++/* The state of the queue management, as in RFC 8289 */
++struct delay_control {
++	bool dropping;
++	uint64_t drop_from; /* when the delay was too high for an interval */
++	uint64_t drop_next;
++	uint32_t count; /* packets dropped since the delay became too high */
++	uint32_t last_count;
++};
++
++/* What was read from the TUN device and waits for the client. The first read
++ * is split into its packets, and removed with the last one. */
++struct tun_input {
++	unsigned int first;
++	unsigned int count;
++	size_t size; /* of the reads that are not split yet */
++	bool more; /* there was no room for all that the device had */
++	struct delay_control delay;
++
++	uint8_t headers[HEADERS_MAX]; /* those of the large packet */
++	size_t headers_size;
++	size_t transport; /* where the TCP or UDP header begins */
++	size_t segment; /* data of each packet; 0 for one that is no burst */
++	bool tcp;
++	uint64_t pseudo; /* sum of the pseudo header without its length */
++	unsigned int packets; /* packets split off */
++	size_t next; /* where the next packet's data begins */
++	size_t left;
++
++	struct tun_read reads[WAITING_MAX];
++	uint8_t data[WAITING_SIZE];
++};
++
++/* A packet that bursts_next_packet() came to. Its headers and the header of
++ * its record are written over the end of the packets before it. */
++struct kept_packet {
++	uint8_t *data;
++	size_t size;
++	bool pushed; /* there is a datagram with it */
++	size_t replaced_size;
++	uint8_t replaced[RECORD_HEADER + HEADERS_MAX];
++};
++
++/* The packets of one collection of datagrams, which are sent in another way
++ * if the socket fails */
++struct kept_packets {
++	bool keep;
++	unsigned int count;
++	unsigned int sent; /* the datagrams with those before it are sent */
++	unsigned int written; /* the headers of those before it are in place */
++	/* the last one is for packets that are not kept */
++	struct kept_packet packets[DATAGRAMS_MAX + 1];
++};
++
++/* Records on their way to the client */
++struct record_output {
++	int fd;
++	bool datagrams;
++	bool ended; /* takes no further datagram */
++	size_t record; /* size of each datagram; the last may be smaller */
++	unsigned int count;
++	size_t size;
++	uint8_t data[RECORDS_SIZE];
++};
++
++/* Records of the client that were read together */
++struct record_input {
++	size_t record; /* size of each datagram; the last may be smaller */
++	size_t next;
++	size_t left;
++	uint8_t data[BURST_MAX];
++};
++
++/* Consecutive bytes of one of the bursts below */
++struct piece {
++	size_t start;
++	size_t size;
++	int next; /* -1 for the last one */
++};
++
++/* What one write passes to the TUN device: a packet, and the data of those
++ * that follow it in its TCP flow */
++struct tun_burst {
++	int first;
++	int last;
++	unsigned int count;
++	size_t size;
++	size_t transport; /* where the TCP header begins; 0 without a flow */
++	size_t headers; /* size of the IP and TCP headers */
++	size_t segment; /* data of the first packet; 0 if it is not joined */
++	uint32_t sequence; /* of the packet that follows */
++	bool ended; /* takes no further packet */
++	bool verified; /* the checksums of the first packet are right */
++};
++
++struct tun_output {
++	bool join;
++	unsigned int refused;
++	int pieces_count;
++	int bursts_count;
++	int joinable; /* no packet is joined to a burst before this one */
++	int written;
++	size_t size;
++	struct piece pieces[QUEUE_MAX];
++	struct tun_burst bursts[QUEUE_MAX];
++	uint8_t data[QUEUE_SIZE];
++};
++
++struct bursts_st {
++	bool segmentation; /* the kernel divides a buffer into datagrams */
++	bool collecting;
++	int family; /* AF_INET or AF_INET6, of the DTLS sockets */
++	int results; /* what bursts_send() is to return, with errno */
++	int error;
++	struct tun_input tun_input;
++	struct kept_packets kept;
++	struct record_output tls;
++	struct record_output dtls;
++	struct record_input input[RECORD_SOURCES];
++	struct tun_output tun_output;
++};
++
++static uint16_t get16(const uint8_t *p)
++{
++	return p[0] << 8 | p[1];
++}
++
++static uint32_t get32(const uint8_t *p)
++{
++	return (uint32_t)get16(p) << 16 | get16(p + 2);
++}
++
++static void put16(uint8_t *p, uint16_t value)
++{
++	p[0] = value >> 8;
++	p[1] = value & 0xff;
++}
++
++static void put32(uint8_t *p, uint32_t value)
++{
++	put16(p, value >> 16);
++	put16(p + 2, value & 0xffff);
++}
++
++/* Adds data to a sum of 16-bit words, in the byte order of the machine as
++ * RFC 1071 permits. An odd size is right for the last data only. */
++static uint64_t add(uint64_t sum, const uint8_t *data, size_t size)
++{
++	uint32_t words[8];
++
++	for (; size >= sizeof(words); size -= sizeof(words)) {
++		memcpy(words, data, sizeof(words));
++		sum += (uint64_t)words[0] + words[1] + words[2] + words[3];
++		sum += (uint64_t)words[4] + words[5] + words[6] + words[7];
++		data += sizeof(words);
++	}
++	for (; size >= sizeof(words[0]); size -= sizeof(words[0])) {
++		memcpy(words, data, sizeof(words[0]));
++		sum += words[0];
++		data += sizeof(words[0]);
++	}
++	if (size != 0) {
++		words[0] = 0;
++		memcpy(words, data, size);
++		sum += words[0];
++	}
++	return sum;
++}
++
++static uint16_t fold(uint64_t sum)
++{
++	while (sum > 0xffff)
++		sum = (sum & 0xffff) + (sum >> 16);
++	return sum;
++}
++
++/* Stores the sum as the checksum of what was added up. */
++static void put_checksum(uint8_t *field, uint64_t sum)
++{
++	uint16_t checksum = ~fold(sum);
++
++	memcpy(field, &checksum, sizeof(checksum));
++}
++
++/* For a UDP datagram 0 would mean that it has no checksum. */
++static void put_datagram_checksum(uint8_t *field, uint64_t sum)
++{
++	uint16_t checksum = ~fold(sum);
++
++	if (checksum == 0)
++		checksum = 0xffff;
++	memcpy(field, &checksum, sizeof(checksum));
++}
++
++static void put_ipv4_checksum(uint8_t *packet, size_t size)
++{
++	put16(packet + 10, 0);
++	put_checksum(packet + 10, add(0, packet, size));
++}
++
++struct bursts_st *bursts_new(void *pool)
++{
++	struct bursts_st *b = talloc(pool, struct bursts_st);
++	int i;
++
++	if (b == NULL)
++		return NULL;
++
++	/* the large buffers stay as they are: no memory page of theirs is used
++	 * before the first burst that needs it */
++	b->segmentation = false;
++	b->collecting = false;
++	b->family = AF_INET;
++	b->results = 0;
++	memset(&b->tun_input, 0, offsetof(struct tun_input, reads));
++	memset(&b->kept, 0, offsetof(struct kept_packets, packets));
++	memset(&b->tls, 0, offsetof(struct record_output, data));
++	memset(&b->dtls, 0, offsetof(struct record_output, data));
++	b->tls.fd = b->dtls.fd = -1;
++	b->dtls.datagrams = true;
++	for (i = 0; i < RECORD_SOURCES; i++)
++		b->input[i].left = 0;
++	memset(&b->tun_output, 0, offsetof(struct tun_output, pieces));
++	b->tun_output.join = true;
++
++	return b;
++}
++
++/* Begins to split what was read from the TUN device. Returns false for what
++ * is no valid packet or burst. */
++static bool begin_split(struct tun_input *in, const struct tun_read *read)
++{
++	uint8_t *packet = in->data + read->start + sizeof(struct burst_header);
++	struct burst_header header;
++	size_t checksum, version, size = read->size;
++	uint16_t partial;
++
++	if (size <= sizeof(header))
++		return false;
++	memcpy(&header, in->data + read->start, sizeof(header));
++	size -= sizeof(header);
++
++	in->packets = 0;
++	in->next = read->start + sizeof(header);
++	in->segment = 0;
++
++	if (!(header.flags & PARTIAL_CHECKSUM)) {
++		/* the checksums of a burst are always partial */
++		if (header.type != ONE_PACKET)
++			return false;
++		in->left = size;
++		return true;
++	}
++
++	checksum = (size_t)header.checksum_start + header.checksum_offset;
++	if (checksum + sizeof(partial) > size)
++		return false;
++
++	if (header.type == ONE_PACKET) {
++		put_datagram_checksum(packet + checksum,
++				      add(0, packet + header.checksum_start,
++					  size - header.checksum_start));
++		in->left = size;
++		return true;
++	}
++
++	version = packet[0] >> 4;
++	in->transport = header.checksum_start;
++	switch (header.type & ~TCP_WITH_ECN) {
++	case TCP_IPV4:
++	case TCP_IPV6:
++		in->tcp = true;
++		if (header.checksum_offset != TCP_CHECKSUM)
++			return false;
++		in->headers_size = in->transport +
++				   (packet[in->transport + 12] >> 4) * 4;
++		if (in->headers_size < in->transport + 20)
++			return false;
++		break;
++	case UDP_ANY:
++		in->tcp = false;
++		if (header.checksum_offset != UDP_CHECKSUM)
++			return false;
++		in->headers_size = in->transport + 8;
++		break;
++	default:
++		return false;
++	}
++
++	if (header.segment == 0 || in->headers_size > HEADERS_MAX ||
++	    in->headers_size >= size)
++		return false;
++	if (version == 4) {
++		if (in->transport < 20 ||
++		    in->transport != (packet[0] & 0x0f) * 4)
++			return false;
++	} else if (version != 6 || in->transport < 40) {
++		return false;
++	}
++
++	memcpy(in->headers, packet, in->headers_size);
++	/* taking the length away is adding its complement */
++	memcpy(&partial, packet + checksum, sizeof(partial));
++	in->pseudo = (uint64_t)partial +
++		     (uint16_t)~htons(size - in->transport);
++	in->segment = header.segment;
++	in->next += in->headers_size;
++	in->left = size - in->headers_size;
++	return true;
++}
++
++/* Where the next read of the TUN device goes: behind the one before it, or to
++ * the beginning again. Returns NULL without room for the largest one. */
++static uint8_t *room_for_read(struct tun_input *in)
++{
++	const size_t needed = sizeof(struct burst_header) + BURST_MAX;
++	const struct tun_read *first, *last;
++	size_t end;
++
++	if (in->count == 0)
++		return in->data;
++	if (in->count == WAITING_MAX)
++		return NULL;
++
++	first = &in->reads[in->first];
++	last = &in->reads[(in->first + in->count - 1) % WAITING_MAX];
++	end = last->start + last->size;
++	if (last->start >= first->start) {
++		if (sizeof(in->data) - end >= needed)
++			return in->data + end;
++		end = 0;
++	}
++	return first->start - end >= needed ? in->data + end : NULL;
++}
++
++int bursts_read_tun(struct bursts_st *b, int tun_fd, uint64_t now)
++{
++	struct tun_input *in = &b->tun_input;
++	struct tun_read *added;
++	uint8_t *data;
++	ssize_t size;
++
++	while ((data = room_for_read(in)) != NULL) {
++		size = read(tun_fd, data,
++			    sizeof(struct burst_header) + BURST_MAX);
++		if (size <= 0) {
++			in->more = false;
++			return size;
++		}
++
++		added = &in->reads[(in->first + in->count) % WAITING_MAX];
++		added->start = data - in->data;
++		added->size = size;
++		added->time = now;
++		in->size += size;
++		in->count++;
++	}
++	in->more = true;
++	return 1;
++}
++
++bool bursts_have_room(struct bursts_st *b)
++{
++	return room_for_read(&b->tun_input) != NULL;
++}
++
++bool bursts_waiting(const struct bursts_st *b)
++{
++	return b->tun_input.count != 0;
++}
++
++/* The headers of each packet are written in front of its data, over the end
++ * of the packet before, which the caller is done with; kept notes what was
++ * there. */
++static uint8_t *split_packet(struct tun_input *in, struct kept_packet *kept,
++			     size_t *size)
++{
++	uint8_t *packet = in->data + in->next, *header;
++	size_t data = in->left;
++	uint64_t sum;
++
++	kept->pushed = false;
++	kept->replaced_size = 0;
++	if (in->segment == 0) {
++		in->left = 0;
++		*size = data;
++		return packet;
++	}
++
++	data = MIN(data, in->segment);
++	in->next += data;
++	in->left -= data;
++
++	packet -= in->headers_size;
++	if (in->packets != 0) {
++		kept->replaced_size = RECORD_HEADER + in->headers_size;
++		memcpy(kept->replaced, packet - RECORD_HEADER,
++		       kept->replaced_size);
++		memcpy(packet, in->headers, in->headers_size);
++	}
++	*size = in->headers_size + data;
++
++	if (packet[0] >> 4 == 4) {
++		put16(packet + 2, *size);
++		put16(packet + 4, get16(in->headers + 4) + in->packets);
++		put_ipv4_checksum(packet, in->transport);
++	} else {
++		put16(packet + 4, *size - 40);
++	}
++
++	header = packet + in->transport;
++	data = *size - in->transport;
++	sum = in->pseudo + htons(data);
++	if (in->tcp) {
++		put32(header + 4, get32(in->headers + in->transport + 4) +
++					  in->packets * (uint32_t)in->segment);
++		if (in->left != 0)
++			header[TCP_FLAGS] &= ~(TCP_FIN | TCP_PSH);
++		if (in->packets != 0)
++			header[TCP_FLAGS] &= ~TCP_CWR;
++		put16(header + TCP_CHECKSUM, 0);
++		put_checksum(header + TCP_CHECKSUM, add(sum, header, data));
++	} else {
++		put16(header + 4, data);
++		put16(header + UDP_CHECKSUM, 0);
++		put_datagram_checksum(header + UDP_CHECKSUM,
++				      add(sum, header, data));
++	}
++
++	in->packets++;
++	return packet;
++}
++
++/* The time until the next drop: the interval divided by the square root of
++ * the number of drops. */
++static uint64_t drop_time(uint32_t count)
++{
++	uint64_t square = (uint64_t)count << 16, root = 0, bit;
++
++	for (bit = 1 << 23; bit != 0; bit >>= 1) {
++		if ((root | bit) * (root | bit) <= square)
++			root |= bit;
++	}
++	return ((uint64_t)DELAY_INTERVAL << 8) / root;
++}
++
++/* Whether the next packet is dropped. delayed is whether it had to wait too
++ * long and others wait behind it. */
++static bool is_dropped(struct delay_control *d, uint64_t now, bool delayed)
++{
++	uint32_t count;
++
++	if (!delayed) {
++		d->drop_from = 0;
++		d->dropping = false;
++		return false;
++	}
++	if (d->drop_from == 0)
++		d->drop_from = now + DELAY_INTERVAL;
++	if (now < d->drop_from)
++		return false;
++
++	if (!d->dropping) {
++		d->dropping = true;
++		/* soon after the last time it goes on at the rate that had
++		 * been enough then */
++		count = d->count - d->last_count;
++		d->count = count > 1 && now < d->drop_next + 16 * DELAY_INTERVAL ?
++				   count :
++				   1;
++		d->last_count = d->count;
++		d->drop_next = now + drop_time(d->count);
++		return true;
++	}
++	if (now < d->drop_next)
++		return false;
++	d->count++;
++	d->drop_next += drop_time(d->count);
++	return true;
++}
++
++uint8_t *bursts_next_packet(struct bursts_st *b, uint64_t now, size_t *size)
++{
++	struct tun_input *in = &b->tun_input;
++	struct kept_packets *kept = &b->kept;
++	struct kept_packet *noted;
++	const struct tun_read *read;
++	uint8_t *packet;
++	bool delayed;
++
++	while (in->count != 0 &&
++	       !(kept->keep && kept->count == DATAGRAMS_MAX)) {
++		read = &in->reads[in->first];
++		packet = NULL;
++		if (in->left == 0) {
++			in->size -= read->size;
++			(void)begin_split(in, read);
++		}
++		if (in->left != 0) {
++			noted = &kept->packets[kept->keep ? kept->count++ :
++							    DATAGRAMS_MAX];
++			packet = split_packet(in, noted, size);
++			noted->data = packet;
++			noted->size = *size;
++		}
++		if (in->left == 0) {
++			in->first = (in->first + 1) % WAITING_MAX;
++			in->count--;
++		}
++		if (packet == NULL)
++			continue;
++
++		delayed = (in->more || now >= read->time + DELAY_TARGET) &&
++			  in->size + in->left > DELAY_MIN_SIZE;
++		if (!is_dropped(&in->delay, now, delayed))
++			return packet;
++	}
++	return NULL;
++}
++
++/* Notes that the next count datagrams are sent. */
++static void note_sent(struct kept_packets *kept, unsigned int count)
++{
++	while (count != 0 && kept->sent < kept->count) {
++		if (kept->packets[kept->sent++].pushed)
++			count--;
++	}
++}
++
++/* Exchanges a packet's headers with what they are written over. */
++static void exchange_headers(struct kept_packet *packet)
++{
++	uint8_t *place = packet->data - RECORD_HEADER;
++	uint8_t bytes[sizeof(packet->replaced)];
++
++	if (packet->replaced_size == 0)
++		return;
++	memcpy(bytes, place, packet->replaced_size);
++	memcpy(place, packet->replaced, packet->replaced_size);
++	memcpy(packet->replaced, bytes, packet->replaced_size);
++}
++
++uint8_t *bursts_lost_packet(struct bursts_st *b, size_t *size)
++{
++	struct kept_packets *kept = &b->kept;
++	struct kept_packet *packet;
++
++	while (kept->sent < kept->count) {
++		/* the packet is whole while its headers are in place and none
++		 * of a later packet */
++		while (kept->written > kept->sent + 1)
++			exchange_headers(&kept->packets[--kept->written]);
++		if (kept->written == kept->sent)
++			exchange_headers(&kept->packets[kept->written++]);
++
++		packet = &kept->packets[kept->sent++];
++		if (packet->pushed) {
++			*size = packet->size;
++			return packet->data;
++		}
++	}
++	return NULL;
++}
++
++/* As sendmsg(), but waits while the socket is full. */
++static ssize_t send_waiting(int fd, const struct msghdr *message)
++{
++	struct pollfd writable = { fd, POLLOUT, 0 };
++	ssize_t sent;
++	int ready;
++
++	for (;;) {
++		sent = sendmsg(fd, message, 0);
++		if (sent >= 0)
++			return sent;
++		if (errno == EINTR)
++			continue;
++		if (errno != EAGAIN)
++			return -1;
++
++		ready = poll(&writable, 1, DEFAULT_SOCKET_TIMEOUT * 1000);
++		if (ready == 0)
++			errno = ETIMEDOUT;
++		if (ready == 0 || (ready < 0 && errno != EINTR))
++			return -1;
++	}
++}
++
++/* Sends the datagrams with one call. */
++static ssize_t send_datagrams(struct record_output *out, size_t size)
++{
++#ifdef UDP_SEGMENT
++	uint16_t record = out->record;
++	struct iovec iov = { out->data, size };
++	union {
++		struct cmsghdr align;
++		uint8_t data[CMSG_SPACE(sizeof(record))];
++	} control;
++	struct msghdr message = { .msg_iov = &iov,
++				  .msg_iovlen = 1,
++				  .msg_control = control.data,
++				  .msg_controllen = sizeof(control.data) };
++	struct cmsghdr *option;
++
++	memset(&control, 0, sizeof(control));
++	option = CMSG_FIRSTHDR(&message);
++	option->cmsg_level = IPPROTO_UDP;
++	option->cmsg_type = UDP_SEGMENT;
++	option->cmsg_len = CMSG_LEN(sizeof(record));
++	memcpy(CMSG_DATA(option), &record, sizeof(record));
++	return send_waiting(out->fd, &message);
++#else
++	errno = EINVAL;
++	return -1;
++#endif
++}
++
++/* Whether the kernel may send the same datagrams one by one: it refuses to
++ * divide a buffer when the network device computes no checksums, or when a
++ * datagram has to be fragmented. */
++static bool is_refusal(int error)
++{
++	return error == EIO || error == EINVAL || error == EMSGSIZE ||
++	       error == EOPNOTSUPP;
++}
++
++/* Sends the records with a call for each datagram, or as much of a stream as
++ * the socket takes. Datagrams that are larger than the path's MTU have their
++ * numbers in the session already, so they are sent in fragments. */
++static int send_parts(struct bursts_st *b, struct record_output *out,
++		      size_t size)
++{
++	struct iovec iov;
++	struct msghdr message = { .msg_iov = &iov, .msg_iovlen = 1 };
++	bool fragments = false;
++	size_t sent = 0;
++	ssize_t ret = 0;
++	int error;
++
++	while (sent < size) {
++		iov.iov_base = out->data + sent;
++		iov.iov_len = size - sent;
++		if (out->datagrams)
++			iov.iov_len = MIN(iov.iov_len, out->record);
++		ret = send_waiting(out->fd, &message);
++		if (ret >= 0) {
++			sent += ret;
++			if (out->datagrams)
++				note_sent(&b->kept, 1);
++			continue;
++		}
++		if (errno != EMSGSIZE || !out->datagrams || fragments)
++			break;
++		set_mtu_disc(out->fd, b->family, 0);
++		fragments = true;
++	}
++
++	if (fragments) {
++		error = errno;
++		set_mtu_disc(out->fd, b->family, 1);
++		errno = error;
++		b->results |= BURSTS_DTLS_TOO_LARGE;
++	}
++	return ret < 0 ? -1 : 0;
++}
++
++static int send_records(struct bursts_st *b, struct record_output *out)
++{
++	size_t size = out->size;
++	int ret;
++
++	out->size = 0;
++	if (!out->datagrams || out->count == 1 || !b->segmentation)
++		return send_parts(b, out, size);
++
++	if (send_datagrams(out, size) >= 0) {
++		note_sent(&b->kept, out->count);
++		return 0;
++	}
++	if (!is_refusal(errno))
++		return -1;
++	ret = send_parts(b, out, size);
++	/* smaller datagrams may be sent together again */
++	if (!(b->results & BURSTS_DTLS_TOO_LARGE))
++		b->segmentation = false;
++	return ret;
++}
++
++static void note_failure(struct bursts_st *b, int result)
++{
++	b->error = errno;
++	b->results |= result;
++}
++
++void bursts_collect(struct bursts_st *b, bool datagrams)
++{
++	b->collecting = true;
++	b->kept.keep = datagrams;
++	b->kept.count = 0;
++	b->kept.sent = 0;
++}
++
++ssize_t bursts_push(struct bursts_st *b, int fd, bool datagram,
++		    const void *data, size_t size)
++{
++	struct record_output *out = datagram ? &b->dtls : &b->tls;
++	size_t most = datagram ? DATAGRAMS_SIZE : RECORDS_SIZE;
++	bool collect = b->collecting && size <= most;
++	bool fits = collect && size + out->size <= most &&
++		    (!datagram || (!out->ended && size <= out->record &&
++				   out->count < DATAGRAMS_MAX));
++
++	if (out->size != 0 && !fits && send_records(b, out) < 0) {
++		if (!datagram || !collect)
++			return -1;
++		note_failure(b, BURSTS_DTLS_FAILED);
++	}
++	if (!collect)
++		return send(fd, data, size, 0);
++
++	if (datagram) {
++		if (b->kept.count != 0)
++			b->kept.packets[b->kept.count - 1].pushed = true;
++		if (b->results & BURSTS_DTLS_FAILED)
++			return size;
++	}
++	if (out->size == 0) {
++		out->fd = fd;
++		out->record = size;
++		out->count = 0;
++	}
++	memcpy(out->data + out->size, data, size);
++	out->size += size;
++	out->count++;
++	out->ended = size < out->record;
++	return size;
++}
++
++/* Sends as much as the stream socket takes without a wait. */
++static int send_some(struct record_output *out)
++{
++	ssize_t sent = send(out->fd, out->data, out->size, MSG_DONTWAIT);
++
++	if (sent < 0) {
++		if (errno == EAGAIN || errno == EINTR)
++			return 0;
++		out->size = 0;
++		return -1;
++	}
++	out->size -= sent;
++	memmove(out->data, out->data + sent, out->size);
++	return 0;
++}
++
++int bursts_send(struct bursts_st *b)
++{
++	int results;
++
++	if (b->dtls.size != 0 && send_records(b, &b->dtls) < 0)
++		note_failure(b, BURSTS_DTLS_FAILED);
++	if (b->tls.size != 0 && send_some(&b->tls) < 0)
++		note_failure(b, BURSTS_TLS_FAILED);
++	b->collecting = false;
++	b->kept.keep = false;
++	b->kept.written = b->kept.count;
++
++	results = b->results;
++	b->results = 0;
++	if (results & (BURSTS_DTLS_FAILED | BURSTS_TLS_FAILED))
++		errno = b->error;
++	return results;
++}
++
++bool bursts_unsent(const struct bursts_st *b)
++{
++	return b->tls.size != 0;
++}
++
++void bursts_forget(struct bursts_st *b, enum record_source source, int fd)
++{
++	if (b->dtls.fd == fd)
++		b->dtls.size = 0;
++	b->input[source].left = 0;
++}
++
++void bursts_prepare_datagrams(struct bursts_st *b, int fd, int family)
++{
++#if defined(UDP_SEGMENT) && defined(UDP_GRO)
++	int value = 0;
++
++	b->family = family;
++	/* a kernel without this option would send one large datagram */
++	b->segmentation = setsockopt(fd, IPPROTO_UDP, UDP_SEGMENT, &value,
++				     sizeof(value)) == 0;
++	value = 1;
++	(void)setsockopt(fd, IPPROTO_UDP, UDP_GRO, &value, sizeof(value));
++#endif
++}
++
++/* Reads one or more datagrams of the same size, of which the last may be
++ * smaller. */
++static ssize_t receive_datagrams(struct record_input *in, int fd)
++{
++	struct iovec iov = { in->data, sizeof(in->data) };
++	union {
++		struct cmsghdr align;
++		uint8_t data[256];
++	} control;
++	struct msghdr message = { .msg_iov = &iov,
++				  .msg_iovlen = 1,
++				  .msg_control = control.data,
++				  .msg_controllen = sizeof(control.data) };
++	ssize_t size = recvmsg(fd, &message, 0);
++#ifdef UDP_GRO
++	struct cmsghdr *option;
++	int record;
++#endif
++
++	if (size <= 0)
++		return size;
++	in->record = size;
++
++#ifdef UDP_GRO
++	for (option = CMSG_FIRSTHDR(&message); option != NULL;
++	     option = CMSG_NXTHDR(&message, option)) {
++		if (option->cmsg_level != IPPROTO_UDP ||
++		    option->cmsg_type != UDP_GRO)
++			continue;
++		memcpy(&record, CMSG_DATA(option), sizeof(record));
++		if (record > 0 && record < size)
++			in->record = record;
++	}
++#endif
++	return size;
++}
++
++ssize_t bursts_pull(struct bursts_st *b, enum record_source source, int fd,
++		    void *data, size_t size)
++{
++	struct record_input *in = &b->input[source];
++	size_t taken;
++	ssize_t ret;
++
++	if (in->left == 0) {
++		ret = source == RECORDS_TLS ?
++			      recv(fd, in->data, sizeof(in->data), 0) :
++			      receive_datagrams(in, fd);
++		if (ret <= 0)
++			return ret;
++		in->next = 0;
++		in->left = ret;
++	}
++
++	size = MIN(size, in->left);
++	taken = size;
++	if (source != RECORDS_TLS) {
++		/* what does not fit of a datagram is lost, as with recv() */
++		taken = MIN(in->record, in->left);
++		size = MIN(size, taken);
++	}
++	memcpy(data, in->data + in->next, size);
++	in->next += taken;
++	in->left -= taken;
++	return size;
++}
++
++size_t bursts_unread(const struct bursts_st *b, enum record_source source)
++{
++	return b->input[source].left;
++}
++
++/* The sum of the pseudo header, for size bytes from the TCP header on. The
++ * addresses are the last fields of both IP headers. */
++static uint64_t pseudo_header(const uint8_t *packet, size_t transport,
++			      size_t size)
++{
++	size_t addresses = transport == 20 ? 12 : 8;
++
++	return add((uint64_t)htons(IPPROTO_TCP) + htons(size),
++		   packet + addresses, transport - addresses);
++}
++
++static bool valid_checksums(const uint8_t *packet, size_t transport,
++			    size_t size)
++{
++	if (transport == 20 && fold(add(0, packet, transport)) != 0xffff)
++		return false;
++	size -= transport;
++	return fold(add(pseudo_header(packet, transport, size),
++			packet + transport, size)) == 0xffff;
++}
++
++/* Fills in what the packet is among the packets of its TCP flow. Returns
++ * false if it may belong to one but does not show that at the usual place:
++ * no packet may then be joined to one before it. */
++static bool describe(const uint8_t *packet, size_t size,
++		     struct tun_burst *burst)
++{
++	const uint8_t *tcp;
++	size_t ip, header;
++	bool whole;
++
++	memset(burst, 0, sizeof(*burst));
++	burst->size = size;
++
++	if (size >= 20 && packet[0] >> 4 == 4) {
++		if (packet[9] != IPPROTO_TCP)
++			return true;
++		ip = 20;
++		/* no options, and no fragment */
++		if ((packet[0] & 0x0f) != 5 ||
++		    (get16(packet + 6) & 0x3fff) != 0)
++			return false;
++		/* the kernel numbers the packets it takes a joined one apart
++		 * into; that number has no meaning only with the flag DF */
++		whole = get16(packet + 2) == size &&
++			get16(packet + 6) == 0x4000;
++	} else if (size >= 40 && packet[0] >> 4 == 6) {
++		if (packet[6] == IPPROTO_UDP || packet[6] == IPPROTO_ICMPV6)
++			return true;
++		if (packet[6] != IPPROTO_TCP)
++			return false;
++		ip = 40;
++		whole = get16(packet + 4) == size - 40;
++	} else {
++		return false;
++	}
++	if (size < ip + 20)
++		return false;
++
++	tcp = packet + ip;
++	header = (tcp[12] >> 4) * 4;
++	burst->transport = ip;
++	burst->headers = ip + header;
++	burst->ended = (tcp[TCP_FLAGS] & TCP_PSH) != 0;
++	if (whole && header >= 20 && ip + header + JOIN_MIN <= size &&
++	    (tcp[12] & 0x0f) == 0 &&
++	    (tcp[TCP_FLAGS] & ~TCP_PSH) == TCP_ACK) {
++		burst->segment = size - burst->headers;
++		burst->sequence = get32(tcp + 4) + burst->segment;
++	}
++	return true;
++}
++
++/* The latest burst of the packet's TCP flow, whose addresses and ports are
++ * next to each other */
++static struct tun_burst *find_flow(struct tun_output *out,
++				   const uint8_t *packet, size_t transport)
++{
++	size_t start = transport == 20 ? 12 : 8;
++	struct tun_burst *burst;
++	int i;
++
++	for (i = out->bursts_count - 1; i >= out->joinable; i--) {
++		burst = &out->bursts[i];
++		if (burst->transport == transport &&
++		    memcmp(out->data + out->pieces[burst->first].start + start,
++			   packet + start, transport + 4 - start) == 0)
++			return burst;
++	}
++	return NULL;
++}
++
++/* Whether the headers of two packets of one flow differ only in what the
++ * kernel sets when it takes a joined packet apart: sizes, checksums, the
++ * sequence number and PSH. */
++static bool same_headers(const uint8_t *a, const uint8_t *b, size_t transport,
++			 size_t headers)
++{
++	/* the type of service and time to live, or their IPv6 fields and the
++	 * flow label */
++	if (transport == 20 ? a[1] != b[1] || a[8] != b[8] :
++			      memcmp(a, b, 4) != 0 || a[7] != b[7])
++		return false;
++	/* the acknowledgement, the window, and all behind the checksum */
++	a += transport;
++	b += transport;
++	return memcmp(a + 8, b + 8, 4) == 0 &&
++	       memcmp(a + 14, b + 14, 2) == 0 &&
++	       memcmp(a + 18, b + 18, headers - transport - 18) == 0;
++}
++
++/* Joins the packet to a burst if it is the one that follows in its flow. */
++static bool join(struct tun_output *out, struct tun_burst *burst,
++		 const uint8_t *packet, const struct tun_burst *added)
++{
++	uint8_t *first = out->data + out->pieces[burst->first].start;
++	struct piece *last = &out->pieces[burst->last];
++
++	if (!out->join || burst->ended || added->segment == 0 ||
++	    added->segment > burst->segment ||
++	    added->headers != burst->headers ||
++	    added->sequence - (uint32_t)added->segment != burst->sequence ||
++	    burst->size + added->segment > 65535 ||
++	    !same_headers(first, packet, burst->transport, burst->headers))
++		return false;
++
++	/* the kernel computes the checksums of a joined packet, which would
++	 * make a wrong one right */
++	if (!burst->verified) {
++		burst->verified = valid_checksums(first, burst->transport,
++						  burst->size);
++		burst->ended = !burst->verified;
++	}
++	if (!burst->verified ||
++	    !valid_checksums(packet, added->transport, added->size))
++		return false;
++
++	if (last->start + last->size != out->size) {
++		if (out->pieces_count == QUEUE_MAX)
++			return false;
++		last->next = burst->last = out->pieces_count++;
++		last = &out->pieces[burst->last];
++		last->start = out->size;
++		last->size = 0;
++		last->next = -1;
++	}
++	memcpy(out->data + out->size, packet + added->headers, added->segment);
++	out->size += added->segment;
++	last->size += added->segment;
++
++	burst->count++;
++	burst->size += added->segment;
++	burst->sequence = added->sequence;
++	burst->ended = added->ended || added->segment < burst->segment;
++	if (added->ended)
++		first[burst->transport + TCP_FLAGS] |= TCP_PSH;
++	return true;
++}
++
++bool bursts_queue(struct bursts_st *b, const uint8_t *packet, size_t size)
++{
++	struct tun_output *out = &b->tun_output;
++	struct tun_burst added, *burst = NULL;
++	struct piece *piece;
++
++	if (out->pieces_count == QUEUE_MAX ||
++	    size + sizeof(struct burst_header) > sizeof(out->data) - out->size)
++		return false;
++
++	if (!describe(packet, size, &added))
++		out->joinable = out->bursts_count;
++	else if (added.transport != 0)
++		burst = find_flow(out, packet, added.transport);
++	if (burst != NULL && join(out, burst, packet, &added))
++		return true;
++
++	piece = &out->pieces[out->pieces_count];
++	piece->start = out->size + sizeof(struct burst_header);
++	piece->size = size;
++	piece->next = -1;
++	memcpy(out->data + piece->start, packet, size);
++	out->size = piece->start + size;
++
++	added.count = 1;
++	added.first = added.last = out->pieces_count++;
++	out->bursts[out->bursts_count++] = added;
++	return true;
++}
++
++/* Completes the headers of a burst. Returns the number of its parts. */
++static int prepare_write(struct tun_output *out, const struct tun_burst *burst,
++			 struct iovec *iov)
++{
++	struct burst_header header = { 0 };
++	int i, count = 0;
++	uint8_t *packet = out->data + out->pieces[burst->first].start;
++	size_t transport = burst->transport;
++	uint16_t partial;
++
++	if (burst->count > 1) {
++		header.flags = PARTIAL_CHECKSUM;
++		header.type = transport == 20 ? TCP_IPV4 : TCP_IPV6;
++		header.headers = burst->headers;
++		header.segment = burst->segment;
++		header.checksum_start = transport;
++		header.checksum_offset = TCP_CHECKSUM;
++
++		if (transport == 20) {
++			put16(packet + 2, burst->size);
++			put_ipv4_checksum(packet, transport);
++		} else {
++			put16(packet + 4, burst->size - 40);
++		}
++		partial = fold(pseudo_header(packet, transport,
++					     burst->size - transport));
++		memcpy(packet + transport + TCP_CHECKSUM, &partial,
++		       sizeof(partial));
++	}
++	memcpy(packet - sizeof(header), &header, sizeof(header));
++
++	for (i = burst->first; i >= 0; i = out->pieces[i].next) {
++		iov[count].iov_base = out->data + out->pieces[i].start;
++		iov[count].iov_len = out->pieces[i].size;
++		count++;
++	}
++	iov[0].iov_base = packet - sizeof(header);
++	iov[0].iov_len += sizeof(header);
++	return count;
++}
++
++int bursts_write_tun(struct bursts_st *b, int tun_fd)
++{
++	struct tun_output *out = &b->tun_output;
++	struct iovec iov[QUEUE_MAX];
++	const struct tun_burst *burst;
++	int count, result = 0;
++	ssize_t ret;
++
++	for (; out->written < out->bursts_count; out->written++) {
++		burst = &out->bursts[out->written];
++		count = prepare_write(out, burst, iov);
++		do {
++			ret = writev(tun_fd, iov, count);
++		} while (ret < 0 && errno == EINTR);
++		if (ret >= 0)
++			continue;
++		if (errno == EAGAIN) {
++			out->joinable = MAX(out->joinable, out->written);
++			return 1;
++		}
++		if (burst->count == 1) {
++			result = -1;
++			break;
++		}
++		out->join = false;
++		out->refused += burst->count;
++	}
++
++	out->pieces_count = out->bursts_count = 0;
++	out->joinable = out->written = 0;
++	out->size = 0;
++	return result;
++}
++
++unsigned int bursts_refused(struct bursts_st *b)
++{
++	unsigned int refused = b->tun_output.refused;
++
++	b->tun_output.refused = 0;
++	return refused;
++}
+--- /dev/null
++++ b/src/worker-bursts.h
+@@ -0,0 +1,106 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * With 'packet-bursts' one call to the kernel passes many packets, where it
++ * otherwise passes one:
++ *
++ *   - a read of the TUN device returns up to 64 KiB of a TCP or UDP flow as
++ *     one large packet, which is split here into the packets it stands for
++ *   - the records for the client are collected and sent together: a DTLS
++ *     socket gets one buffer that the kernel sends as datagrams of one size
++ *   - a DTLS socket returns datagrams that arrived together in one buffer,
++ *     and as much is read from the TLS socket as it has
++ *   - the client's packets that belong together in a TCP flow are written to
++ *     the TUN device as one large packet
++ *
++ * None of this waits for a further packet.
++ */
++#ifndef OC_WORKER_BURSTS_H
++#define OC_WORKER_BURSTS_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <sys/types.h>
++
++struct bursts_st;
++
++/* The sockets a worker reads records from */
++enum record_source { RECORDS_TLS, RECORDS_DTLS0, RECORDS_DTLS1, RECORD_SOURCES };
++
++/* Returns NULL without memory. */
++struct bursts_st *bursts_new(void *pool);
++
++/* Reads all that the TUN device has, as far as there is room, and notes the
++ * time in microseconds with it. Returns what the last read() did, or 1 when
++ * there is no room for more. */
++int bursts_read_tun(struct bursts_st *b, int tun_fd, uint64_t now);
++
++/* Whether there is room for a read, and whether packets wait for
++ * bursts_next_packet() */
++bool bursts_have_room(struct bursts_st *b);
++bool bursts_waiting(const struct bursts_st *b);
++
++/* Returns the next packet that was read, NULL after the last one and after as
++ * many as a collection of datagrams takes. It is valid until the next call or
++ * read; the 8 bytes in front of it are free for the header of its record.
++ * While packets have to wait too long, single ones are dropped here. */
++uint8_t *bursts_next_packet(struct bursts_st *b, uint64_t now, size_t *size);
++
++/* From here on bursts_push() collects the records, until bursts_send(). For
++ * datagrams, the packets are kept as well, each with the next record. */
++void bursts_collect(struct bursts_st *b, bool datagrams);
++
++/* The size of the records of the TLS socket that are collected at most, with
++ * room for one more */
++#define BURSTS_COLLECTED (60 * 1024)
++
++/* Takes a record for a socket as send() does, which has to be told whether it
++ * is a datagram. If the record cannot be collected with those before it, they
++ * are sent first, even if the socket is full. Should the socket of collected
++ * datagrams fail, bursts_send() reports it. */
++ssize_t bursts_push(struct bursts_st *b, int fd, bool datagram,
++		    const void *data, size_t size);
++
++/* Sends the collected records, those of the TLS socket as far as it takes
++ * them at once: bursts_unsent() is whether some are left for the next call.
++ * Returns a set of the following, 0 if none is true; for a socket that failed
++ * errno is set. */
++#define BURSTS_TLS_FAILED 1
++#define BURSTS_DTLS_FAILED 2
++#define BURSTS_DTLS_TOO_LARGE 4 /* datagrams had to be sent in fragments */
++int bursts_send(struct bursts_st *b);
++bool bursts_unsent(const struct bursts_st *b);
++
++/* After BURSTS_DTLS_FAILED, and before anything else is read or collected:
++ * returns the next packet whose datagram was not sent, as
++ * bursts_next_packet() did, and NULL after the last one. */
++uint8_t *bursts_lost_packet(struct bursts_st *b, size_t *size);
++
++/* Drops the records and datagrams of a DTLS socket that is closed or
++ * replaced. */
++void bursts_forget(struct bursts_st *b, enum record_source source, int fd);
++
++/* Prepares a DTLS socket of that address family for bursts, as far as the
++ * kernel supports them. */
++void bursts_prepare_datagrams(struct bursts_st *b, int fd, int family);
++
++/* Reads from a socket as recv() does, and further records along with the
++ * first. bursts_unread() is the size of those not yet returned. */
++ssize_t bursts_pull(struct bursts_st *b, enum record_source source, int fd,
++		    void *data, size_t size);
++size_t bursts_unread(const struct bursts_st *b, enum record_source source);
++
++/* Adds a packet of the client to those for the TUN device. Returns false if
++ * there is no room before the next bursts_write_tun(). */
++bool bursts_queue(struct bursts_st *b, const uint8_t *packet, size_t size);
++
++/* Writes the queued packets to the TUN device. Returns 0 when all are
++ * written, 1 when the device's queue is full, and -1 on an error, which
++ * empties the queue. */
++int bursts_write_tun(struct bursts_st *b, int tun_fd);
++
++/* The number of packets lost since the last call because the kernel refused
++ * joined packets; it gets none from then on. */
++unsigned int bursts_refused(struct bursts_st *b);
++
++#endif
+--- a/src/worker-privs.c
++++ b/src/worker-privs.c
+@@ -229,6 +229,9 @@
+ 	 * the TUN device */
+ 	ADD_SYSCALL(ioctl, 1, SCMP_A1(SCMP_CMP_EQ, (int)SIOCGIFMTU));
+ 
++	/* what the client has not acknowledged yet, with 'packet-bursts' */
++	ADD_SYSCALL(ioctl, 1, SCMP_A1(SCMP_CMP_EQ, (int)TIOCOUTQ));
++
+ 	// Add calls to support libev
+ 	ADD_SYSCALL(epoll_wait, 0);
+ 	ADD_SYSCALL(epoll_pwait, 0);
+--- a/src/worker-vpn.c
++++ b/src/worker-vpn.c
+@@ -52,6 +52,7 @@
+ #include <assert.h>
+ #include <limits.h>
+ #include <netinet/in.h>
++#include <sys/ioctl.h>
+ #include <sys/socket.h>
+ #include <netinet/tcp.h>
+ #include <arpa/inet.h>
+@@ -66,6 +67,7 @@
+ #include <poll.h>
+ #include <math.h>
+ #include <ev.h>
++#include "worker-bursts.h"
+ #include "worker-tun.h"
+ 
+ #if defined(__linux__) && !defined(IPV6_PATHMTU)
+@@ -119,6 +121,23 @@
+  * added to the other paths (REQ-WORKER-NET-004). */
+ #define READ_BURST_MAX 8
+ 
++/* With 'packet-bursts', the records that one wakeup reads from a socket. What
++ * the last read of the socket returned besides them is processed as well. */
++#define RECORD_BURST_MAX 64
++
++/* With 'packet-bursts', the rounds in which one wakeup sends packets to the
++ * client. A round over the TLS channel is this small as long as the socket is
++ * full now and then, and becomes larger otherwise. */
++#define SEND_ROUNDS 4
++#define SEND_ROUND_MIN (16 * 1024)
++
++/* What is reckoned for the header and the encryption of a record */
++#define RECORD_OVERHEAD 128
++
++/* With 'packet-bursts', the TLS socket is full once the kernel has this much
++ * that it has not sent: further packets wait where their delay is known. */
++#define TLS_UNSENT_MAX (16 * 1024)
++
+ struct worker_st *global_ws;
+ 
+ static int terminate;
+@@ -129,6 +148,11 @@
+ ev_io tls_watcher;
+ ev_io tun_watcher;
+ ev_io tun_write_watcher;
++ev_io send_watcher;
++ev_idle more_watcher;
++/* runs while packets wait for the TLS socket and there is no room for more */
++ev_timer stuck_watcher;
++static int stuck_bytes; /* what the socket had when it was started */
+ ev_timer period_check_watcher;
+ ev_signal term_sig_watcher;
+ ev_signal int_sig_watcher;
+@@ -159,6 +183,8 @@
+ 
+ static int test_for_tcp_health_probe(struct worker_st *ws);
+ 
++static int tun_write_queued(struct worker_st *ws);
++
+ static void dtls_watcher_cb(EV_P_ ev_io *w, int revents);
+ 
+ static void handle_alarm(int signo)
+@@ -176,6 +202,21 @@
+ 	alarm(2); /* force exit by SIGALRM */
+ }
+ 
++/* The size of what was read from a socket with 'packet-bursts' and GnuTLS has
++ * not yet taken; no event announces it. */
++static size_t unread(enum record_source source)
++{
++	return global_ws->bursts == NULL ?
++		       0 :
++		       bursts_unread(global_ws->bursts, source);
++}
++
++static enum record_source dtls_source(const dtls_transport_ptr *p)
++{
++	return p == &global_ws->dtls[0].dtls_tptr ? RECORDS_DTLS0 :
++						    RECORDS_DTLS1;
++}
++
+ /* we override that function to force gnutls use poll()
+  */
+ static int tls_pull_timeout(gnutls_transport_ptr_t ptr, unsigned int ms)
+@@ -184,6 +225,9 @@
+ 	int fd = (long)ptr;
+ 	struct pollfd pfd;
+ 
++	if (unread(RECORDS_TLS) != 0)
++		return 1;
++
+ 	pfd.fd = fd;
+ 	pfd.events = POLLIN;
+ 	pfd.revents = 0;
+@@ -199,7 +243,7 @@
+ {
+ 	dtls_transport_ptr *p = ptr;
+ 
+-	if (p->msg)
++	if (p->msg || unread(dtls_source(p)) != 0)
+ 		return 1;
+ 	return 0;
+ }
+@@ -221,6 +265,9 @@
+ 		p->msg = NULL;
+ 		return need;
+ 	}
++	if (global_ws->bursts != NULL)
++		return bursts_pull(global_ws->bursts, dtls_source(p), p->fd,
++				   data, size);
+ 	return recv(p->fd, data, size, 0);
+ }
+ #endif
+@@ -252,6 +299,8 @@
+ {
+ 	dtls_transport_ptr *p = ptr;
+ 
++	if (global_ws->bursts != NULL)
++		return bursts_push(global_ws->bursts, p->fd, true, data, size);
+ 	return send(p->fd, data, size, 0);
+ }
+ 
+@@ -392,6 +441,16 @@
+ 	return 0;
+ }
+ 
++static void dtls_prepare_bursts(struct dtls_st *dtls)
++{
++/* the latency statistics need the time at which each datagram arrived */
++#if !defined(CAPTURE_LATENCY_SUPPORT)
++	if (global_ws->bursts != NULL)
++		bursts_prepare_datagrams(global_ws->bursts, dtls->dtls_tptr.fd,
++					 global_ws->proto);
++#endif
++}
++
+ static int setup_dtls_connection(struct worker_st *ws, struct dtls_st *dtls)
+ {
+ 	int ret;
+@@ -468,6 +527,7 @@
+ 	}
+ 	set_net_priority(ws, dtls->dtls_tptr.fd, ws->user_config->net_priority);
+ 	set_socket_timeout(ws, dtls->dtls_tptr.fd);
++	dtls_prepare_bursts(dtls);
+ 
+ 	/* reset MTU */
+ 	link_mtu_set(ws, dtls, ws->adv_link_mtu);
+@@ -958,9 +1018,18 @@
+ {
+ 	int fd = (long)ptr;
+ 
++	if (global_ws->bursts != NULL)
++		return bursts_pull(global_ws->bursts, RECORDS_TLS, fd, data,
++				   size);
+ 	return recv(fd, data, size, 0);
+ }
+ 
++static ssize_t tls_push(gnutls_transport_ptr_t ptr, const void *data,
++			size_t size)
++{
++	return bursts_push(global_ws->bursts, (long)ptr, false, data, size);
++}
++
+ /* vpn_server:
+  * @ws: an initialized worker structure
+  *
+@@ -1746,10 +1815,20 @@
+ 			goto send_error; \
+ 	}
+ 
++/* Drops what is collected and what is unread of a session's socket, before it
++ * is closed */
++static void dtls_forget_bursts(struct dtls_st *dtls)
++{
++	if (global_ws->bursts != NULL)
++		bursts_forget(global_ws->bursts, dtls_source(&dtls->dtls_tptr),
++			      dtls->dtls_tptr.fd);
++}
++
+ static void dtls_stop(struct dtls_st *dtls)
+ {
+ 	dtls->udp_state = UP_DISABLED;
+ 	ev_io_stop(worker_loop, &dtls->io);
++	dtls_forget_bursts(dtls);
+ 
+ 	if (dtls->dtls_session != NULL) {
+ 		gnutls_deinit(dtls->dtls_session);
+@@ -1778,6 +1857,7 @@
+ 
+ 	if (watching)
+ 		ev_io_stop(worker_loop, &dtls->io);
++	dtls_forget_bursts(dtls);
+ 	if (dtls->dtls_tptr.fd != -1)
+ 		close(dtls->dtls_tptr.fd);
+ 	if (dtls->dtls_tptr.msg != NULL)
+@@ -1785,6 +1865,7 @@
+ 
+ 	dtls->dtls_tptr.msg = msg;
+ 	dtls->dtls_tptr.fd = fd;
++	dtls_prepare_bursts(dtls);
+ 
+ 	ev_io_set(&dtls->io, fd, EV_READ);
+ 	if (watching)
+@@ -1969,7 +2050,10 @@
+ 		goto cleanup;
+ 	}
+ 
+-	CSTP_FATAL_ERR_CMD(ws, ret, exit_worker_reason(ws, REASON_ERROR));
++	CSTP_FATAL_ERR_CMD(ws, ret, {
++		tun_write_queued(ws);
++		exit_worker_reason(ws, REASON_ERROR);
++	});
+ 
+ 	if (ret == 0) { /* disconnect */
+ 		oclog(ws, LOG_DEBUG, "client disconnected");
+@@ -2040,38 +2124,23 @@
+ 	return 1;
+ }
+ 
+-static int tun_mainloop(struct worker_st *ws, struct timespec *tnow)
++/* Sends a packet of the TUN device to the client. The 8 bytes in front of the
++ * packet are used for the header of its record. Returns 1 if it was sent, 0
++ * if the session's rate did not permit it. */
++static int tun_send_packet(struct worker_st *ws, uint8_t *packet, int l,
++			   struct timespec *tnow)
+ {
+-	int ret, l, e;
++	int ret;
+ 	unsigned int tls_retry;
+ 	int dtls_type = AC_PKT_DATA;
+ 	int cstp_type = AC_PKT_DATA;
+ 	gnutls_datum_t dtls_to_send;
+ 	gnutls_datum_t cstp_to_send;
+ 
+-	l = tun_read(ws->tun_fd, ws->buffer + 8, DATA_MTU(ws, ws->link_mtu));
+-	if (l < 0) {
+-		e = errno;
+-
+-		if (e != EAGAIN && e != EINTR) {
+-			oclog(ws, LOG_ERR,
+-			      "received corrupt data from tun (%d): %s", l,
+-			      strerror(e));
+-			return -1;
+-		}
+-
+-		return 0;
+-	}
+-
+-	if (l == 0) {
+-		oclog(ws, LOG_INFO, "TUN device returned zero");
+-		return 0;
+-	}
+-
+-	dtls_to_send.data = ws->buffer;
++	dtls_to_send.data = packet - 8;
+ 	dtls_to_send.size = l;
+ 
+-	cstp_to_send.data = ws->buffer;
++	cstp_to_send.data = packet - 8;
+ 	cstp_to_send.size = l;
+ 
+ 	if (WSRCONFIG(ws)->switch_to_tcp_timeout &&
+@@ -2091,7 +2160,7 @@
+ 		/* otherwise don't compress */
+ 		ret = ws->dtls_selected_comp->compress(ws->decomp + 8,
+ 						       sizeof(ws->decomp) - 8,
+-						       ws->buffer + 8, l);
++						       packet, l);
+ 		oclog(ws, LOG_TRANSFER_DEBUG, "compressed %d to %d", (int)l,
+ 		      ret);
+ 		if (ret > 0 && ret < l) {
+@@ -2113,7 +2182,7 @@
+ 		/* otherwise don't compress */
+ 		ret = ws->cstp_selected_comp->compress(ws->decomp + 8,
+ 						       sizeof(ws->decomp) - 8,
+-						       ws->buffer + 8, l);
++						       packet, l);
+ 		oclog(ws, LOG_TRANSFER_DEBUG, "compressed %d to %d", (int)l,
+ 		      ret);
+ 		if (ret > 0 && ret < l) {
+@@ -2126,11 +2195,12 @@
+ 
+ 	/* only transmit if allowed */
+ 	if (bandwidth_update(&ws->b_tx, dtls_to_send.size, tnow) != 0) {
+-		tls_retry = 0;
++		/* one that was read before the MTU became smaller */
++		tls_retry = dtls_to_send.size > DATA_MTU(ws, ws->link_mtu);
+ 
+ 		oclog(ws, LOG_TRANSFER_DEBUG, "sending %d byte(s)", l);
+ 
+-		if (DTLS_ACTIVE(ws)->udp_state == UP_ACTIVE) {
++		if (DTLS_ACTIVE(ws)->udp_state == UP_ACTIVE && tls_retry == 0) {
+ 			ws->tun_bytes_out += dtls_to_send.size;
+ 
+ 			dtls_to_send.data[7] = dtls_type;
+@@ -2144,7 +2214,12 @@
+ 				tls_retry = 1;
+ 			} else if (ret >= 1 + DATA_MTU(ws, ws->link_mtu) &&
+ 				   WSRCONFIG(ws)->try_mtu != 0) {
+-				mtu_ok(ws, DTLS_ACTIVE(ws));
++				/* send_collected() learns whether collected
++				 * records are sent */
++				if (ws->bursts != NULL)
++					ws->mtu_collected = true;
++				else
++					mtu_ok(ws, DTLS_ACTIVE(ws));
+ 			} else {
+ 				/* a failed session is no longer UP_ACTIVE, so
+ 				 * the packet is sent over CSTP below */
+@@ -2170,7 +2245,7 @@
+ 				ws, ret, exit_worker_reason(ws, REASON_ERROR));
+ 		}
+ 
+-		if (is_data(ws->buffer + 8, l)) /* do not account ICMP */
++		if (is_data(packet, l)) /* do not account ICMP */
+ 			ws->last_nc_msg = tnow->tv_sec;
+ 
+ 		return 1;
+@@ -2179,6 +2254,34 @@
+ 	return 0;
+ }
+ 
++/* Returns 1 if a packet was sent, 0 if none was, and a negative value on
++ * error. */
++static int tun_mainloop(struct worker_st *ws, struct timespec *tnow)
++{
++	int l, e;
++
++	l = tun_read(ws->tun_fd, ws->buffer + 8, DATA_MTU(ws, ws->link_mtu));
++	if (l < 0) {
++		e = errno;
++
++		if (e != EAGAIN && e != EINTR) {
++			oclog(ws, LOG_ERR,
++			      "received corrupt data from tun (%d): %s", l,
++			      strerror(e));
++			return -1;
++		}
++
++		return 0;
++	}
++
++	if (l == 0) {
++		oclog(ws, LOG_INFO, "TUN device returned zero");
++		return 0;
++	}
++
++	return tun_send_packet(ws, ws->buffer + 8, l, tnow);
++}
++
+ static char *replace_vals(worker_st *ws, const char *txt)
+ {
+ 	str_st str;
+@@ -2935,11 +3038,84 @@
+ 	return -1;
+ }
+ 
++/* Pauses the input watchers until tun_write_watcher_cb() has written what
++ * waits for the TUN device. */
++static void pause_input(struct worker_st *ws)
++{
++	ws->input_paused = true;
++	ev_io_stop(worker_loop, &tls_watcher);
++	if (ev_is_active(&DTLS_ACTIVE(ws)->io))
++		ev_io_stop(worker_loop, &DTLS_ACTIVE(ws)->io);
++	ev_io_start(worker_loop, &tun_write_watcher);
++}
++
++/* Starts the input watchers again. Records that were read before the pause
++ * bring no event of their own. */
++static void resume_input(struct worker_st *ws)
++{
++	struct dtls_st *dtls = DTLS_ACTIVE(ws);
++
++	ws->input_paused = false;
++	ev_io_stop(worker_loop, &tun_write_watcher);
++
++	ev_io_start(worker_loop, &tls_watcher);
++	if (unread(RECORDS_TLS) != 0)
++		ev_feed_event(worker_loop, &tls_watcher, EV_READ);
++	if (dtls->udp_state > UP_WAIT_FD) {
++		ev_io_start(worker_loop, &dtls->io);
++		if (unread(dtls_source(&dtls->dtls_tptr)) != 0)
++			ev_feed_event(worker_loop, &dtls->io, EV_READ);
++	}
++}
++
++/* Writes the packets that a watcher has queued with 'packet-bursts'. Returns 0
++ * when all are written, 1 when the rest waits for the TUN device with the
++ * input paused, and -1 on error. */
++static int tun_write_queued(struct worker_st *ws)
++{
++	unsigned int refused;
++	int ret, e;
++
++	if (ws->bursts == NULL)
++		return 0;
++
++	ret = bursts_write_tun(ws->bursts, ws->tun_fd);
++	e = errno;
++
++	refused = bursts_refused(ws->bursts);
++	if (refused != 0)
++		oclog(ws, LOG_INFO,
++		      "the TUN device refused %u joined packets; further ones are written one by one",
++		      refused);
++
++	if (ret < 0)
++		oclog(ws, LOG_ERR, "tun write error: %s", strerror(e));
++	else if (ret > 0 && !ws->input_paused)
++		pause_input(ws);
++	return ret;
++}
++
++static int tun_queue_packet(struct worker_st *ws, const uint8_t *data,
++			    size_t len)
++{
++	if (bursts_queue(ws->bursts, data, len))
++		return 0;
++	if (tun_write_queued(ws) < 0)
++		return -1;
++	if (!bursts_queue(ws->bursts, data, len))
++		oclog(ws, LOG_DEBUG, "tun queue is full, dropping %zu byte(s)",
++		      len);
++	return 0;
++}
++
+ static int tun_enqueue_write(struct worker_st *ws, const uint8_t *data,
+ 			     size_t len)
+ {
+ 	int ret;
+ 
++	if (ws->bursts != NULL)
++		return tun_queue_packet(ws, data, len);
++
+ 	if (ws->tun_pending != NULL) {
+ 		/* invariant violation: readers should be paused when a packet
+ 		 * is pending; this path should never be reached */
+@@ -2966,12 +3142,7 @@
+ 		return 0;
+ 	}
+ 	ws->tun_pending_len = len;
+-
+-	/* pause input watchers until tun_write_watcher_cb drains the slot */
+-	ev_io_stop(worker_loop, &tls_watcher);
+-	if (ev_is_active(&DTLS_ACTIVE(ws)->io))
+-		ev_io_stop(worker_loop, &DTLS_ACTIVE(ws)->io);
+-	ev_io_start(worker_loop, &tun_write_watcher);
++	pause_input(ws);
+ 
+ 	return 0;
+ }
+@@ -3053,6 +3224,7 @@
+ 		break;
+ 	case AC_PKT_DISCONN:
+ 		oclog(ws, LOG_INFO, "received BYE packet; exiting");
++		tun_write_queued(ws);
+ 		/* In openconnect the BYE packet indicates an explicit
+ 		 * user disconnect. In anyconnect clients it may indicate
+ 		 * an intention to reconnect (e.g., because network was
+@@ -3229,8 +3401,44 @@
+ 	exit_worker_reason(ws, terminate_reason);
+ }
+ 
++/* Sends the records that were collected with 'packet-bursts'. */
++static void send_collected(struct worker_st *ws)
++{
++	struct timespec tnow;
++	uint8_t *packet;
++	int results, e;
++	size_t size;
++
++	if (ws->bursts == NULL)
++		return;
++
++	results = bursts_send(ws->bursts);
++	e = errno;
++	if (results & BURSTS_TLS_FAILED) {
++		oclog(ws, LOG_WARNING, "error sending TLS records: %s",
++		      strerror(e));
++		exit_worker_reason(ws, REASON_ERROR);
++	}
++	if (results & BURSTS_DTLS_FAILED) {
++		/* the packets it did not send go over the TLS channel */
++		dtls_fail(ws, DTLS_ACTIVE(ws), "send", GNUTLS_E_PUSH_ERROR);
++		gettime(&tnow);
++		while ((packet = bursts_lost_packet(ws->bursts, &size)) != NULL)
++			tun_send_packet(ws, packet, size, &tnow);
++	} else if (results & BURSTS_DTLS_TOO_LARGE) {
++		mtu_not_ok(ws, DTLS_ACTIVE(ws));
++	} else if (ws->mtu_collected) {
++		mtu_ok(ws, DTLS_ACTIVE(ws));
++	}
++	ws->mtu_collected = false;
++}
++
+ static void cstp_send_terminate(struct worker_st *ws)
+ {
++	/* what is collected or queued belongs to the session that ends */
++	tun_write_queued(ws);
++	send_collected(ws);
++
+ 	ws->buffer[0] = 'S';
+ 	ws->buffer[1] = 'T';
+ 	ws->buffer[2] = 'F';
+@@ -3285,11 +3493,39 @@
+ 	}
+ }
+ 
++/* Whether a watcher goes on after its count-th step, which has received a
++ * record or not. The records that were read from the socket with that one are
++ * processed until none is left or no step takes from them; before is their
++ * size before the step. */
++static bool read_on(struct worker_st *ws, enum record_source source,
++		    int count, int received, size_t before)
++{
++	size_t left = unread(source);
++
++	if (ws->input_paused)
++		return false;
++	if (left != 0)
++		return received != 0 || left != before;
++	return received != 0 &&
++	       count < (ws->bursts != NULL ? RECORD_BURST_MAX : READ_BURST_MAX);
++}
++
++/* Ends a watcher's burst of records. */
++static void end_read(struct worker_st *ws)
++{
++	if (tun_write_queued(ws) < 0) {
++		terminate_reason = REASON_ERROR;
++		cstp_send_terminate(ws);
++		/* unreachable */
++	}
++}
++
+ static void tls_watcher_cb(EV_P_ ev_io *w, int revents)
+ {
+ 	struct timespec tnow;
+ 	struct worker_st *ws = ev_userdata(loop);
+-	int ret, i;
++	size_t before;
++	int ret, i = 0;
+ 
+ 	gettime(&tnow);
+ 
+@@ -3298,25 +3534,174 @@
+ 	 * (REQ-WORKER-NET-004). Stop once tun_enqueue_write() has paused this
+ 	 * watcher: a further packet would find the TUN write slot busy and be
+ 	 * dropped. */
+-	for (i = 0; i < READ_BURST_MAX; i++) {
++	do {
++		before = unread(RECORDS_TLS);
+ 		ret = tls_mainloop(ws, &tnow);
+ 		if (ret < 0) {
+ 			oclog(ws, LOG_DEBUG, "tls_mainloop failed %d", ret);
+ 			terminate_reason = REASON_ERROR;
+ 			cstp_send_terminate(ws);
+ 			/* unreachable */
+-		} else if (ret == 0 || ws->tun_pending != NULL) {
++		}
++	} while (read_on(ws, RECORDS_TLS, ++i, ret, before));
++	end_read(ws);
++}
++
++/* Whether the TLS socket takes records without a wait */
++static bool tls_writable(struct worker_st *ws)
++{
++	struct pollfd writable = { ws->conn_fd, POLLOUT, 0 };
++
++	return poll(&writable, 1, 0) > 0;
++}
++
++/* Reads what the TUN device has, as far as there is room. Returns the time in
++ * microseconds. */
++static uint64_t tun_read_waiting(struct worker_st *ws)
++{
++	struct timespec time;
++	uint64_t now;
++	int ret;
++
++	clock_gettime(CLOCK_MONOTONIC, &time);
++	now = time.tv_sec * 1000000ULL + time.tv_nsec / 1000;
++
++	ret = bursts_read_tun(ws->bursts, ws->tun_fd, now);
++	if (ret < 0 && errno != EAGAIN && errno != EINTR) {
++		oclog(ws, LOG_ERR, "received corrupt data from tun (%d): %s",
++		      ret, strerror(errno));
++		terminate_reason = REASON_ERROR;
++		cstp_send_terminate(ws);
++		/* unreachable */
++	}
++	return now;
++}
++
++/* The bytes in the TLS socket that the client has not acknowledged, or -1 */
++static int unacknowledged(struct worker_st *ws)
++{
++	int bytes;
++
++	return ioctl(ws->conn_fd, TIOCOUTQ, &bytes) == 0 ? bytes : -1;
++}
++
++/* Sends the packets that wait for the client with 'packet-bursts'. What is
++ * left goes on when the TLS socket takes it, or after the other watchers. */
++static void tun_send_waiting(struct worker_st *ws)
++{
++	static size_t tls_round = SEND_ROUND_MIN;
++	size_t round, sent, size;
++	struct timespec tnow;
++	bool dtls, full = false;
++	uint8_t *packet;
++	uint64_t now;
++	int i;
++
++	gettime(&tnow);
++	for (i = 0; i < SEND_ROUNDS; i++) {
++		now = tun_read_waiting(ws);
++		if (!bursts_waiting(ws->bursts))
+ 			break;
++
++		round = BURSTS_COLLECTED;
++		dtls = DTLS_ACTIVE(ws)->udp_state == UP_ACTIVE;
++		if (!dtls) {
++			if (bursts_unsent(ws->bursts))
++				break;
++			full = !tls_writable(ws);
++			if (full) {
++				tls_round = SEND_ROUND_MIN;
++				break;
++			}
++			round = tls_round;
++			tls_round = MIN(tls_round * 2, BURSTS_COLLECTED);
++		}
++
++		bursts_collect(ws->bursts, dtls);
++		for (sent = 0; sent < round; sent += size + RECORD_OVERHEAD) {
++			packet = bursts_next_packet(ws->bursts, now, &size);
++			if (packet == NULL)
++				break;
++			tun_send_packet(ws, packet, size, &tnow);
++		}
++		send_collected(ws);
++	}
++
++	/* packets for DTLS do not wait for the TLS socket */
++	full = DTLS_ACTIVE(ws)->udp_state != UP_ACTIVE &&
++	       (full || bursts_unsent(ws->bursts));
++	if (full || bursts_unsent(ws->bursts))
++		ev_io_start(worker_loop, &send_watcher);
++	else
++		ev_io_stop(worker_loop, &send_watcher);
++	if (!full && bursts_waiting(ws->bursts))
++		ev_idle_start(worker_loop, &more_watcher);
++	else
++		ev_idle_stop(worker_loop, &more_watcher);
++
++	if (bursts_have_room(ws->bursts)) {
++		ev_io_start(worker_loop, &tun_watcher);
++		ev_timer_stop(worker_loop, &stuck_watcher);
++	} else {
++		ev_io_stop(worker_loop, &tun_watcher);
++		if (!full) {
++			ev_timer_stop(worker_loop, &stuck_watcher);
++		} else if (!ev_is_active(&stuck_watcher)) {
++			stuck_bytes = unacknowledged(ws);
++			ev_timer_again(worker_loop, &stuck_watcher);
+ 		}
+ 	}
+ }
+ 
++static void send_watcher_cb(EV_P_ ev_io *w, int revents)
++{
++	struct worker_st *ws = ev_userdata(loop);
++
++	if (revents & EV_ERROR) {
++		terminate_reason = REASON_ERROR;
++		cstp_send_terminate(ws);
++		/* unreachable */
++	}
++
++	ev_timer_stop(loop, &stuck_watcher);
++	send_collected(ws);
++	tun_send_waiting(ws);
++}
++
++/* A client that takes nothing for as long as cstp_send() waits is gone. One
++ * whose line is only that slow acknowledges something in the meantime. */
++static void stuck_watcher_cb(EV_P_ ev_timer *w, int revents)
++{
++	struct worker_st *ws = ev_userdata(loop);
++	int before = stuck_bytes;
++
++	stuck_bytes = unacknowledged(ws);
++	if (stuck_bytes != before)
++		return;
++
++	oclog(ws, LOG_INFO, "the client took no data for %d seconds",
++	      DEFAULT_SOCKET_TIMEOUT);
++	exit_worker_reason(ws, REASON_ERROR);
++}
++
++static void more_watcher_cb(EV_P_ ev_idle *w, int revents)
++{
++	tun_send_waiting(ev_userdata(loop));
++}
++
+ static void tun_watcher_cb(EV_P_ ev_io *w, int revents)
+ {
+ 	struct timespec tnow;
+ 	struct worker_st *ws = ev_userdata(loop);
+ 	int ret, i;
+ 
++	if (ws->bursts != NULL) {
++		/* more_watcher does the same in each iteration of the loop */
++		if (!ev_is_active(&more_watcher))
++			tun_send_waiting(ws);
++		return;
++	}
++
+ 	gettime(&tnow);
+ 
+ 	for (i = 0; i < READ_BURST_MAX; i++) {
+@@ -3337,13 +3722,16 @@
+ 	struct timespec tnow;
+ 	struct worker_st *ws = ev_userdata(loop);
+ 	struct dtls_st *dtls = (struct dtls_st *)w;
+-	int ret, i;
++	enum record_source source = dtls_source(&dtls->dtls_tptr);
++	size_t before;
++	int ret, i = 0;
+ 
+ 	gettime(&tnow);
+ 
+ 	/* A burst of datagrams, as tls_watcher_cb() reads records
+ 	 * (REQ-WORKER-NET-004). */
+-	for (i = 0; i < READ_BURST_MAX; i++) {
++	do {
++		before = unread(source);
+ 		ret = dtls_mainloop(ws, dtls, &tnow);
+ 		if (ret < 0) {
+ 			oclog(ws, LOG_DEBUG, "dtls_mainloop failed %d", ret);
+@@ -3359,10 +3747,13 @@
+ 			dtls->dtls_tptr.rx_time.tv_nsec = 0;
+ 		}
+ #endif
++	} while (read_on(ws, source, ++i, ret, before));
++	end_read(ws);
+ 
+-		if (ret == 0 || ws->tun_pending != NULL)
+-			break;
+-	}
++	/* packets that waited for the TLS socket can go now */
++	if (ws->bursts != NULL && DTLS_ACTIVE(ws)->udp_state == UP_ACTIVE &&
++	    bursts_waiting(ws->bursts))
++		ev_idle_start(loop, &more_watcher);
+ }
+ 
+ static void tun_write_watcher_cb(EV_P_ ev_io *w, int revents)
+@@ -3376,6 +3767,18 @@
+ 		/* unreachable */
+ 	}
+ 
++	if (ws->bursts != NULL) {
++		ret = tun_write_queued(ws);
++		if (ret < 0) {
++			terminate_reason = REASON_ERROR;
++			cstp_send_terminate(ws);
++			/* unreachable */
++		}
++		if (ret == 0)
++			resume_input(ws);
++		return;
++	}
++
+ 	do {
+ 		ret = tun_write(ws->tun_fd, ws->tun_pending,
+ 				ws->tun_pending_len);
+@@ -3393,11 +3796,7 @@
+ 	talloc_free(ws->tun_pending);
+ 	ws->tun_pending = NULL;
+ 	ws->tun_pending_len = 0;
+-
+-	ev_io_start(EV_A_ & tls_watcher);
+-	if (DTLS_ACTIVE(ws)->udp_state > UP_WAIT_FD)
+-		ev_io_start(EV_A_ & DTLS_ACTIVE(ws)->io);
+-	ev_io_stop(EV_A_ w);
++	resume_input(ws);
+ }
+ 
+ static void term_sig_watcher_cb(struct ev_loop *loop, ev_signal *w, int revents)
+@@ -3524,6 +3923,18 @@
+ 	ev_io_set(&tun_watcher, ws->tun_fd, EV_READ);
+ 	ev_io_start(worker_loop, &tun_watcher);
+ 
++	ev_init(&send_watcher, send_watcher_cb);
++	ev_io_set(&send_watcher, ws->conn_fd, EV_WRITE);
++
++	/* with a higher priority than all others it runs once per iteration of
++	 * the loop, which does not wait for events as long as it is active */
++	ev_idle_init(&more_watcher, more_watcher_cb);
++	ev_set_priority(&more_watcher, EV_MAXPRI);
++
++	/* ev_timer_again() starts it with the full time */
++	ev_timer_init(&stuck_watcher, stuck_watcher_cb, 0.,
++		      DEFAULT_SOCKET_TIMEOUT);
++
+ 	ev_init(&period_check_watcher, periodic_check_watcher_cb);
+ 	/* generate a random offset to prevent all worker processes from
+ 	 * acting at exactly the same time (e.g., after a server restart
+@@ -3539,6 +3950,26 @@
+ 		     WORKER_MAINTENANCE_TIME);
+ 	ev_timer_start(worker_loop, &period_check_watcher);
+ 
++	/* the packets of such a TUN device have a header that only the
++	 * functions for bursts know */
++	if (ws->tun_bursts) {
++#ifdef TCP_NOTSENT_LOWAT
++		int unsent = TLS_UNSENT_MAX;
++
++		if (setsockopt(ws->conn_fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT,
++			       &unsent, sizeof(unsent)) == -1)
++			oclog(ws, LOG_DEBUG,
++			      "setsockopt(TCP_NOTSENT_LOWAT) failed: %s",
++			      strerror(errno));
++#endif
++		ws->bursts = bursts_new(ws);
++		if (ws->bursts == NULL) {
++			oclog(ws, LOG_ERR, "no memory for packet bursts");
++			goto exit;
++		}
++		gnutls_transport_set_push_function(ws->session, tls_push);
++	}
++
+ 	/* start dead peer detection */
+ 	gettime(&tnow);
+ 	ws->last_msg_tcp = ws->last_msg_udp = ws->last_nc_msg = tnow.tv_sec;
+--- a/src/worker.h
++++ b/src/worker.h
+@@ -364,6 +364,17 @@
+ 	uint8_t *tun_pending;
+ 	size_t tun_pending_len;
+ 
++	/* the tun device passes bursts of packets; the event loop sets bursts,
++	 * which is NULL otherwise */
++	bool tun_bursts;
++	struct bursts_st *bursts;
++
++	/* a DTLS record of the size of the MTU is among those collected */
++	bool mtu_collected;
++
++	/* the client's records wait until the tun device takes packets */
++	bool input_paused;
++
+ 	/* information on the tun device addresses and network */
+ 	struct vpn_st vinfo;
+ 
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -50,6 +50,7 @@
+   'proxyproto-v2':  {'src': ['proxyproto-v2.c'], 'args': [], 'timeout': 30},
+   'route-sanity-check': {'src': ['route-sanity-check.c'], 'args': ['-DUNDER_TEST'], 'timeout': 30},
+   'sec-mod-instance': {'src': ['sec-mod-instance.c'], 'args': [], 'timeout': 30},
++  'packet-bursts':  {'src': ['packet-bursts.c'], 'args': [], 'timeout': 300},
+ }
+ 
+ foreach name, cfg : unit_tests
+--- /dev/null
++++ b/tests/packet-bursts.c
+@@ -0,0 +1,1481 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Splits and joins random packets as the worker does with 'packet-bursts',
++ * and compares the results with those of a second implementation, which is
++ * slow and simple.
++ */
++#include <config.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/wait.h>
++
++static int sends_left = -1;
++static int refusals_left;
++
++/* Refuses some calls after so many others, as with a firewall that blocks the
++ * port for a time; -1 is for no refusal. */
++static ssize_t limited_sendmsg(int fd, const struct msghdr *message, int flags)
++{
++	if (sends_left == 0 && refusals_left-- > 0) {
++		errno = EPERM;
++		return -1;
++	}
++	if (sends_left > 0)
++		sends_left--;
++	return sendmsg(fd, message, flags);
++}
++
++#define sendmsg limited_sendmsg
++#include "../src/worker-bursts.c"
++#undef sendmsg
++
++static int mtu_discovery = 1;
++static int mtu_changes;
++
++/* Stands in for the function of ip-util.c, whose effect needs a network path:
++ * here a larger buffer lets the socket take what it refused as too large. */
++void set_mtu_disc(int fd, int family, int val)
++{
++	int size = val ? 2500 : 200000;
++
++	setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
++	mtu_discovery = val;
++	mtu_changes++;
++	errno = 0;
++}
++
++#define CHECK(condition)                                                  \
++	do {                                                              \
++		if (!(condition)) {                                       \
++			fprintf(stderr, "%s:%d: round %d: not true: %s\n", \
++				__FILE__, __LINE__, round_number,         \
++				#condition);                              \
++			exit(1);                                          \
++		}                                                         \
++	} while (0)
++
++#define PACKET_MAX 2048
++#define STREAM_MAX 120
++
++struct packet {
++	uint8_t data[PACKET_MAX];
++	size_t size;
++	int flow; /* -1 without a TCP flow, -2 if it may hide one */
++};
++
++static int round_number;
++static uint64_t random_state = 0x9e3779b97f4a7c15;
++
++static uint32_t any(uint32_t below)
++{
++	random_state ^= random_state << 13;
++	random_state ^= random_state >> 7;
++	random_state ^= random_state << 17;
++	return (random_state >> 16) % below;
++}
++
++static void fill(uint8_t *data, size_t size)
++{
++	while (size-- > 0)
++		*data++ = any(256);
++}
++
++/* The sum of 16-bit words in the byte order of the network */
++static uint16_t slow_sum(uint32_t sum, const uint8_t *data, size_t size)
++{
++	size_t i;
++
++	for (i = 0; i < size; i++) {
++		sum += i % 2 == 0 ? data[i] << 8 : data[i];
++		sum = (sum & 0xffff) + (sum >> 16);
++	}
++	return (sum & 0xffff) + (sum >> 16);
++}
++
++static uint16_t slow_pseudo_header(const uint8_t *packet, int protocol,
++				   size_t size)
++{
++	uint32_t sum = protocol + (size >> 16) + (size & 0xffff);
++
++	return packet[0] >> 4 == 4 ? slow_sum(sum, packet + 12, 8) :
++				     slow_sum(sum, packet + 8, 32);
++}
++
++static void slow_checksums(uint8_t *packet, size_t size, size_t transport,
++			   int protocol)
++{
++	size_t field = transport + (protocol == IPPROTO_TCP ? 16 : 6);
++	uint16_t sum;
++
++	if (packet[0] >> 4 == 4) {
++		put16(packet + 10, 0);
++		put16(packet + 10, ~slow_sum(0, packet, transport));
++	}
++	put16(packet + field, 0);
++	sum = ~slow_sum(slow_pseudo_header(packet, protocol, size - transport),
++			packet + transport, size - transport);
++	put16(packet + field,
++	      sum == 0 && protocol == IPPROTO_UDP ? 0xffff : sum);
++}
++
++/* Writes the IP header of a packet to one of several hosts. Returns its
++ * size. */
++static size_t ip_header(uint8_t *packet, int version, int host, int protocol,
++			size_t behind, size_t options)
++{
++	if (version == 4) {
++		size_t header = 20 + options;
++
++		memset(packet, 0, header);
++		packet[0] = 0x40 | header / 4;
++		put16(packet + 2, header + behind);
++		put16(packet + 4, any(65536));
++		put16(packet + 6, 0x4000);
++		packet[8] = 64;
++		packet[9] = protocol;
++		put32(packet + 12, 0x0a0a0002);
++		put32(packet + 16, 0x0a590000 + host);
++		return header;
++	}
++
++	memset(packet, 0, 40 + options);
++	packet[0] = 0x60;
++	put16(packet + 4, options + behind);
++	packet[6] = options != 0 ? 0 : protocol;
++	packet[7] = 64;
++	packet[8] = 0xfd;
++	packet[23] = 2;
++	packet[24] = 0xfd;
++	packet[39] = host;
++	if (options != 0) {
++		/* a header with padding */
++		packet[40] = protocol;
++		packet[41] = options / 8 - 1;
++		packet[42] = 1;
++		packet[43] = options - 4;
++	}
++	return 40 + options;
++}
++
++/* The two sides of a connection that keeps packets apart */
++static void packet_pair(int fds[2])
++{
++	int size = 4 * 1024 * 1024, i;
++
++	CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fds) == 0);
++	for (i = 0; i < 2; i++) {
++		setsockopt(fds[i], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
++		CHECK(fcntl(fds[i], F_SETFL, O_NONBLOCK) == 0);
++	}
++}
++
++/* Reads all that was written to the other side. */
++static void read_all(struct bursts_st *b, int fd, uint64_t now)
++{
++	CHECK(bursts_read_tun(b, fd, now) < 0 && errno == EAGAIN);
++}
++
++/* The worker is done with a packet before it takes the next, and writes the
++ * header of its record in front of it. */
++static void use_up(struct bursts_st *b, uint8_t *packet, size_t size,
++		   size_t was_read)
++{
++	CHECK(packet - 8 >= b->tun_input.data);
++	CHECK(packet + size <= b->tun_input.data + was_read);
++	fill(packet - 8, size + 8);
++}
++
++/* A burst of the kernel is split into the packets it stands for. */
++static void test_split(struct bursts_st *b)
++{
++	static uint8_t sent[sizeof(struct burst_header) + BURST_MAX];
++	static uint8_t expected[BURST_MAX];
++	uint8_t *packet = sent + sizeof(struct burst_header), *got;
++	int version = any(2) ? 4 : 6;
++	int protocol = any(4) ? IPPROTO_TCP : IPPROTO_UDP;
++	bool tcp = protocol == IPPROTO_TCP;
++	size_t options = any(4) ? 0 : version == 4 ? 4 * any(11) : 8 * any(5);
++	size_t header = tcp ? 20 + (any(2) ? 12 : 4 * any(11)) : 8;
++	size_t segment = any(3) ? 1000 + any(500) : 1 + any(300);
++	size_t limit = 65535 - 40 - options - header;
++	size_t count = 1 + any(limit / segment);
++	size_t data = segment * (count - 1) + 1 + any(segment);
++	size_t transport, size, i, part, taken = 0;
++	uint8_t flags = any(3) ? 0x10 : any(256);
++	struct burst_header burst = { 0 };
++	int fds[2];
++
++	transport = ip_header(packet, version, 1, protocol, header + data,
++			      options);
++	size = transport + header + data;
++	fill(packet + transport, header + data);
++	if (tcp) {
++		packet[transport + 12] = header / 4 << 4;
++		packet[transport + 13] = flags;
++	} else {
++		put16(packet + transport + 4, header + data);
++	}
++	memcpy(expected, packet, size);
++
++	burst.flags = PARTIAL_CHECKSUM;
++	burst.type = !tcp ? UDP_ANY : version == 4 ? TCP_IPV4 : TCP_IPV6;
++	if (tcp && (flags & 0x80))
++		burst.type |= TCP_WITH_ECN;
++	burst.headers = any(2) ? transport + header : any(65536);
++	burst.segment = segment;
++	burst.checksum_start = transport;
++	burst.checksum_offset = tcp ? 16 : 6;
++	memcpy(sent, &burst, sizeof(burst));
++	put16(packet + transport + burst.checksum_offset,
++	      slow_pseudo_header(packet, protocol, size - transport));
++
++	packet_pair(fds);
++	CHECK(write(fds[0], sent, sizeof(burst) + size) ==
++	      (ssize_t)(sizeof(burst) + size));
++	read_all(b, fds[1], 0);
++
++	for (i = 0; (got = bursts_next_packet(b, 0, &part)) != NULL; i++) {
++		static uint8_t want[BURST_MAX];
++		size_t piece = MIN(segment, data - taken);
++		bool last = taken + piece == data;
++
++		CHECK(part == transport + header + piece);
++		memcpy(want, expected, transport + header);
++		memcpy(want + transport + header,
++		       expected + transport + header + taken, piece);
++		if (version == 4) {
++			put16(want + 2, part);
++			put16(want + 4, get16(expected + 4) + i);
++		} else {
++			put16(want + 4, part - 40);
++		}
++		if (tcp) {
++			put32(want + transport + 4,
++			      get32(expected + transport + 4) + taken);
++			if (!last)
++				want[transport + 13] &= ~0x09;
++			if (i != 0)
++				want[transport + 13] &= ~0x80;
++		} else {
++			put16(want + transport + 4, 8 + piece);
++		}
++		slow_checksums(want, part, transport, protocol);
++		CHECK(memcmp(got, want, part) == 0);
++		use_up(b, got, part, sizeof(burst) + size);
++		taken += piece;
++	}
++	CHECK(taken == data);
++	CHECK(i == (data + segment - 1) / segment);
++	close(fds[0]);
++	close(fds[1]);
++}
++
++/* A packet that is no burst arrives as it is, with its checksum completed,
++ * and invalid bursts are dropped. */
++static void test_single(struct bursts_st *b)
++{
++	static uint8_t sent[sizeof(struct burst_header) + PACKET_MAX];
++	uint8_t want[PACKET_MAX], *packet = sent + sizeof(struct burst_header);
++	struct burst_header burst = { 0 };
++	int protocol = any(2) ? IPPROTO_TCP : IPPROTO_UDP;
++	size_t transport, size, data = 20 + any(1400), part = 0;
++	uint8_t *got;
++	int fds[2];
++
++	transport = ip_header(packet, any(2) ? 4 : 6, 1, protocol, data, 0);
++	size = transport + data;
++	fill(packet + transport, data);
++	if (protocol == IPPROTO_UDP)
++		put16(packet + transport + 4, data);
++	if (any(4) == 0) {
++		/* a packet whose checksum is 0 */
++		uint8_t *word = packet + transport + 18;
++
++		put16(word, 0);
++		memcpy(want, packet, size);
++		slow_checksums(want, size, transport, protocol);
++		put16(word, get16(want + transport +
++				  (protocol == IPPROTO_TCP ? 16 : 6)));
++	}
++	memcpy(want, packet, size);
++	slow_checksums(want, size, transport, protocol);
++
++	packet_pair(fds);
++	if (any(2)) {
++		memcpy(packet, want, size);
++		if (any(2))
++			burst.flags = 2; /* the checksum is known to be right */
++	} else {
++		burst.flags = PARTIAL_CHECKSUM;
++		burst.checksum_start = transport;
++		burst.checksum_offset = protocol == IPPROTO_TCP ? 16 : 6;
++		put16(packet + transport + burst.checksum_offset,
++		      slow_pseudo_header(packet, protocol, data));
++		if (packet[0] >> 4 == 4)
++			memcpy(packet + 10, want + 10, 2);
++	}
++	memcpy(sent, &burst, sizeof(burst));
++	CHECK(write(fds[0], sent, sizeof(burst) + size) > 0);
++	read_all(b, fds[1], 0);
++	got = bursts_next_packet(b, 0, &part);
++	CHECK(got != NULL && part == size);
++	/* a TCP checksum of 0 may also be written as its complement */
++	if (protocol == IPPROTO_TCP && get16(want + transport + 16) == 0 &&
++	    get16(got + transport + 16) == 0xffff)
++		put16(want + transport + 16, 0xffff);
++	CHECK(memcmp(got, want, size) == 0);
++	CHECK(bursts_next_packet(b, 0, &part) == NULL);
++
++	/* anything else has to stay within what was read */
++	fill(sent, sizeof(sent));
++	if (any(2)) {
++		sent[0] = PARTIAL_CHECKSUM;
++		sent[1] = any(2) ? any(6) : any(256);
++	}
++	if (any(2)) {
++		burst.checksum_start = any(100);
++		burst.checksum_offset = any(2) ? 16 : 6;
++		burst.segment = any(1500);
++		burst.flags = sent[0];
++		burst.type = sent[1];
++		memcpy(sent, &burst, sizeof(burst));
++	}
++	if (any(2))
++		packet[0] = any(2) ? 0x45 : 0x60;
++	size = 1 + any(sizeof(sent));
++	CHECK(write(fds[0], sent, size) == (ssize_t)size);
++	read_all(b, fds[1], 0);
++	while ((got = bursts_next_packet(b, 0, &part)) != NULL)
++		use_up(b, got, part, size);
++	CHECK(!bursts_waiting(b));
++
++	close(fds[0]);
++	close(fds[1]);
++}
++
++/* Fills a packet with bytes that depend on a number alone. */
++static void pattern(uint8_t *data, size_t size, uint32_t number)
++{
++	size_t i;
++
++	for (i = 0; i < size; i++) {
++		number = number * 1103515245 + 12345;
++		data[i] = number >> 16;
++	}
++}
++
++#define EXPECTED_MAX 40000
++
++/* What waits stays as it was read and in its order, and there is no room for
++ * more only when much waits. */
++static void test_waiting(struct bursts_st *b)
++{
++	static uint8_t data[sizeof(struct burst_header) + BURST_MAX];
++	static uint8_t want[BURST_MAX];
++	static struct {
++		size_t size;
++		size_t headers;
++		uint32_t number;
++	} expected[EXPECTED_MAX];
++	const size_t largest = sizeof(data);
++	uint8_t *packet = data + sizeof(struct burst_header), *got;
++	struct burst_header burst;
++	size_t made = 0, taken = 0, size, count, i;
++	int fds[2], ret, step;
++
++	packet_pair(fds);
++	for (step = 0; step < 60 || taken < made; step++) {
++		for (count = step < 60 ? any(60) : 0; count > 0; count--) {
++			memset(&burst, 0, sizeof(burst));
++			memset(packet, 0, 40);
++			if (any(10) == 0) {
++				/* no packet at all */
++				(void)!write(fds[0], data, 1 + any(sizeof(burst)));
++				continue;
++			}
++			if (any(2)) {
++				size = any(5) ? 1 + any(1500) : 1 + any(BURST_MAX);
++				i = 1;
++				pattern(packet, size, made);
++			} else {
++				i = 2 + any(40);
++				size = 40 + i * 1000;
++				packet[0] = 0x45;
++				packet[32] = 0x50;
++				burst = (struct burst_header){ PARTIAL_CHECKSUM,
++							       TCP_IPV4, 40,
++							       1000, 20, 16 };
++			}
++			if (burst.type != ONE_PACKET) {
++				size_t k;
++
++				for (k = 0; k < i; k++)
++					pattern(packet + 40 + k * 1000, 1000,
++						made + k);
++			}
++			memcpy(data, &burst, sizeof(burst));
++			if (write(fds[0], data, sizeof(burst) + size) < 0) {
++				CHECK(errno == EAGAIN);
++				break;
++			}
++			for (; i > 0; i--) {
++				expected[made].size =
++					burst.type == ONE_PACKET ? size : 1040;
++				expected[made].headers =
++					burst.type == ONE_PACKET ? 0 : 40;
++				expected[made].number = made;
++				made++;
++				CHECK(made < EXPECTED_MAX);
++			}
++		}
++
++		ret = bursts_read_tun(b, fds[1], 0);
++		CHECK(ret == 1 || (ret < 0 && errno == EAGAIN));
++		CHECK(bursts_have_room(b) == (ret < 0) || ret < 0);
++		CHECK(bursts_have_room(b) || b->tun_input.count == WAITING_MAX ||
++		      b->tun_input.size + b->tun_input.left + 3 * largest >=
++			      WAITING_SIZE);
++
++		for (count = any(any(2) ? 20 : 400); count > 0; count--) {
++			got = bursts_next_packet(b, 0, &size);
++			if (got == NULL) {
++				CHECK(!bursts_waiting(b));
++				break;
++			}
++			CHECK(taken < made && size == expected[taken].size);
++			CHECK(got + size <= b->tun_input.data + WAITING_SIZE);
++			i = expected[taken].headers;
++			pattern(want, size - i, expected[taken].number);
++			CHECK(memcmp(got + i, want, size - i) == 0);
++			fill(got - 8, size + 8);
++			taken++;
++		}
++	}
++	CHECK(bursts_next_packet(b, 0, &size) == NULL);
++	close(fds[0]);
++	close(fds[1]);
++}
++
++/* The square root without the mathematics library */
++static double slow_root(double value)
++{
++	double root = value;
++	int i;
++
++	for (i = 0; i < 60; i++)
++		root = (root + value / root) / 2;
++	return root;
++}
++
++/* The queue management as RFC 8289 describes it, for one packet at a time */
++struct slow_control {
++	bool dropping;
++	double first_above;
++	double drop_next;
++	unsigned int count;
++	unsigned int last_count;
++};
++
++static bool slow_drop(struct slow_control *c, double now, bool above)
++{
++	bool ok_to_drop = false;
++	unsigned int delta;
++
++	if (!above)
++		c->first_above = 0;
++	else if (c->first_above == 0)
++		c->first_above = now + 100000;
++	else if (now >= c->first_above)
++		ok_to_drop = true;
++
++	if (!ok_to_drop) {
++		c->dropping = false;
++		return false;
++	}
++	if (c->dropping) {
++		if (now < c->drop_next)
++			return false;
++		c->count++;
++		c->drop_next += 100000 / slow_root(c->count);
++		return true;
++	}
++	delta = c->count - c->last_count;
++	c->dropping = true;
++	c->count = 1;
++	if (delta > 1 && now - c->drop_next < 1600000)
++		c->count = delta;
++	c->drop_next = now + 100000 / slow_root(c->count);
++	c->last_count = c->count;
++	return true;
++}
++
++/* Packets are dropped when and as often as the RFC says. */
++static void test_drops(void)
++{
++	struct delay_control control = { 0 };
++	struct slow_control slow = { 0 };
++	uint64_t now = 1 + any(1000000), since = 0;
++	unsigned int drops = 0, slow_drops = 0, difference;
++	unsigned int pause = any(2) ? 100 : 2000;
++	static unsigned int total;
++	bool above = false, dropped;
++	int i;
++
++	for (i = 0; i < 20000; i++) {
++		if (any(above ? 1500 : pause) == 0)
++			above = !above;
++		if (!above) {
++			/* a drop more or less changes the rate that the next
++			 * delay begins with, so both begin it alike */
++			slow.count = control.count;
++			slow.last_count = control.last_count;
++			slow.drop_next = control.drop_next;
++			drops = slow_drops = 0;
++			since = 0;
++		} else if (since == 0) {
++			since = now;
++		}
++
++		dropped = is_dropped(&control, now, above);
++		CHECK(!dropped || (above && now - since >= DELAY_INTERVAL));
++		drops += dropped;
++		total += dropped;
++		slow_drops += slow_drop(&slow, now, above);
++		difference = drops > slow_drops ? drops - slow_drops :
++						  slow_drops - drops;
++		CHECK(difference <= 1 + slow_drops / 50);
++		now += 1 + any(3000);
++	}
++	/* a round may have none */
++	CHECK(round_number < 100 || total > 0);
++}
++
++/* Which packets had to wait too long */
++static void test_delay(struct bursts_st *b)
++{
++	uint8_t data[1010] = { 0 };
++	struct delay_control *control = &b->tun_input.delay;
++	const uint64_t start = 1000000, late = start + DELAY_TARGET;
++	size_t size;
++	int fds[2], i;
++
++	packet_pair(fds);
++	memset(control, 0, sizeof(*control));
++	for (i = 0; i < 4; i++)
++		CHECK(write(fds[0], data, sizeof(data)) == sizeof(data));
++	read_all(b, fds[1], start);
++	/* others behind it, but no delay yet */
++	CHECK(bursts_next_packet(b, late - 1, &size) != NULL);
++	CHECK(control->drop_from == 0);
++	CHECK(bursts_next_packet(b, late, &size) != NULL);
++	CHECK(control->drop_from == late + DELAY_INTERVAL);
++	/* one packet behind it, or none */
++	CHECK(bursts_next_packet(b, late + DELAY_INTERVAL, &size) != NULL);
++	CHECK(control->drop_from == 0);
++	CHECK(bursts_next_packet(b, late + 9000000, &size) != NULL);
++	CHECK(control->drop_from == 0 && !bursts_waiting(b));
++
++	/* a queue that has no room stands for a delay */
++	for (i = 0; i < WAITING_MAX; i++) {
++		CHECK(write(fds[0], data, 100) == 100);
++		CHECK(bursts_read_tun(b, fds[1], start) ==
++		      (i == WAITING_MAX - 1 ? 1 : -1));
++	}
++	CHECK(bursts_next_packet(b, start, &size) != NULL);
++	CHECK(control->drop_from == start + DELAY_INTERVAL);
++	i = b->tun_input.count;
++	CHECK(bursts_next_packet(b, start + DELAY_INTERVAL, &size) != NULL);
++	CHECK((int)b->tun_input.count == i - 2);
++	while (bursts_next_packet(b, start + DELAY_INTERVAL, &size) != NULL)
++		;
++	memset(control, 0, sizeof(*control));
++	read_all(b, fds[1], 0);
++	close(fds[0]);
++	close(fds[1]);
++}
++
++struct arrivals {
++	struct packet packets[STREAM_MAX];
++	size_t count;
++	size_t writes;
++	size_t joined;
++};
++
++static void arrive(struct arrivals *arrived, const uint8_t *packet,
++		   size_t size)
++{
++	CHECK(arrived->count < STREAM_MAX && size <= PACKET_MAX);
++	memcpy(arrived->packets[arrived->count].data, packet, size);
++	arrived->packets[arrived->count++].size = size;
++}
++
++/* What the kernel makes of a write to its TUN device */
++static void take_apart(struct arrivals *arrived, uint8_t *data, size_t size)
++{
++	uint8_t part[PACKET_MAX], *packet = data + sizeof(struct burst_header);
++	size_t headers, transport, taken, piece;
++	struct burst_header burst;
++	uint32_t sequence;
++	uint8_t flags;
++	int i;
++
++	CHECK(size > sizeof(burst));
++	memcpy(&burst, data, sizeof(burst));
++	size -= sizeof(burst);
++	arrived->writes++;
++
++	if (burst.type == ONE_PACKET) {
++		CHECK(burst.flags == 0 && burst.segment == 0);
++		arrive(arrived, packet, size);
++		return;
++	}
++
++	transport = burst.checksum_start;
++	headers = burst.headers;
++	CHECK(burst.flags == PARTIAL_CHECKSUM);
++	CHECK(burst.checksum_offset == 16);
++	CHECK(headers == transport + (packet[transport + 12] >> 4) * 4);
++	CHECK(burst.segment > 0 && size > headers + burst.segment);
++	if (burst.type == TCP_IPV4) {
++		CHECK(packet[0] == 0x45 && transport == 20);
++		CHECK(packet[9] == IPPROTO_TCP);
++		CHECK(get16(packet + 2) == size);
++		CHECK(slow_sum(0, packet, 20) == 0xffff);
++	} else {
++		CHECK(burst.type == TCP_IPV6);
++		CHECK(packet[0] >> 4 == 6 && transport == 40);
++		CHECK(packet[6] == IPPROTO_TCP);
++		CHECK(get16(packet + 4) == size - 40);
++	}
++	CHECK(get16(packet + transport + 16) ==
++	      slow_pseudo_header(packet, IPPROTO_TCP, size - transport));
++
++	sequence = get32(packet + transport + 4);
++	flags = packet[transport + 13];
++	CHECK((flags & ~TCP_PSH) == TCP_ACK);
++	for (i = 0, taken = headers; taken < size; i++, taken += piece) {
++		piece = MIN(burst.segment, size - taken);
++		CHECK(piece >= JOIN_MIN);
++		memcpy(part, packet, headers);
++		memcpy(part + headers, packet + taken, piece);
++		if (transport == 20) {
++			put16(part + 2, headers + piece);
++			put16(part + 4, get16(packet + 4) + i);
++		} else {
++			put16(part + 4, headers + piece - 40);
++		}
++		put32(part + transport + 4, sequence);
++		sequence += piece;
++		if (taken + piece < size)
++			part[transport + 13] &= ~TCP_PSH;
++		slow_checksums(part, headers + piece, transport, IPPROTO_TCP);
++		arrive(arrived, part, headers + piece);
++	}
++	arrived->joined += i;
++}
++
++/* Reads what was written to the TUN device, up to the empty connection. */
++static void read_tun(struct arrivals *arrived, int fd)
++{
++	static uint8_t data[2 * BURST_MAX];
++	ssize_t size;
++
++	while ((size = recv(fd, data, sizeof(data), MSG_DONTWAIT)) > 0)
++		take_apart(arrived, data, size);
++	CHECK(size < 0 && errno == EAGAIN);
++}
++
++/* Whether a packet arrived as it was sent. The kernel may number a packet
++ * that is not to be fragmented as it likes. */
++static bool same_packet(const struct packet *sent, const struct packet *got)
++{
++	uint8_t a[PACKET_MAX], b[PACKET_MAX];
++
++	if (sent->size != got->size)
++		return false;
++	memcpy(a, sent->data, sent->size);
++	memcpy(b, got->data, got->size);
++	if (sent->size >= 20 && a[0] >> 4 == 4 && get16(a + 6) == 0x4000 &&
++	    a[9] == IPPROTO_TCP) {
++		if ((slow_sum(0, a, 20) == 0xffff) !=
++		    (slow_sum(0, b, 20) == 0xffff))
++			return false;
++		put16(a + 4, 0);
++		put16(b + 4, 0);
++		put16(a + 10, 0);
++		put16(b + 10, 0);
++	}
++	return memcmp(a, b, sent->size) == 0;
++}
++
++/* Every packet arrives once, those of a flow in their order, and none of a
++ * flow passes one that may belong to it. */
++static void compare(const struct packet *sent, size_t count,
++		    const struct arrivals *arrived)
++{
++	size_t place[STREAM_MAX], i, j;
++	bool taken[STREAM_MAX] = { false };
++
++	CHECK(arrived->count == count);
++	for (i = 0; i < count; i++) {
++		for (j = 0; j < count; j++) {
++			if (!taken[j] &&
++			    same_packet(&sent[i], &arrived->packets[j]))
++				break;
++		}
++		CHECK(j < count);
++		taken[j] = true;
++		place[i] = j;
++	}
++	for (i = 0; i < count; i++) {
++		for (j = i + 1; j < count; j++) {
++			bool tcp = sent[i].flow != -1 && sent[j].flow != -1;
++			bool hidden = sent[i].flow == -2 ||
++				      sent[j].flow == -2;
++
++			if (sent[i].flow == sent[j].flow || (tcp && hidden))
++				CHECK(place[i] < place[j]);
++		}
++	}
++}
++
++struct flow {
++	int version;
++	uint32_t sequence;
++	uint32_t acknowledged;
++	size_t segment;
++	uint16_t window;
++	uint8_t options[40];
++	size_t options_size;
++	uint8_t time_to_live;
++	uint8_t service;
++};
++
++/* Makes the next packet of a flow, which now and then is not what a joined
++ * packet may have. */
++static void next_packet(struct packet *p, struct flow *f, int number,
++			unsigned int oddness)
++{
++	uint8_t flags = any(20) ? 0x10 : 0x18;
++	size_t data = f->segment, header = 20 + f->options_size;
++	size_t options = 0, transport, extra = 0;
++	bool wrong = false, count = true;
++	unsigned int odd = any(100) < oddness ? 1 + any(25) : 0;
++	uint8_t *tcp;
++
++	p->flow = number;
++	switch (odd) {
++	case 1: /* only an acknowledgement */
++		data = 0;
++		break;
++	case 2: /* a shorter packet */
++		data = 1 + any(f->segment);
++		break;
++	case 3: /* a longer packet */
++		data = f->segment + 1 + any(100);
++		break;
++	case 4: /* any flags */
++		flags = any(256);
++		break;
++	case 5: /* a gap */
++		f->sequence += any(3000);
++		break;
++	case 6: /* once more */
++		count = false;
++		break;
++	case 7:
++		f->window = any(65536);
++		break;
++	case 8:
++		f->acknowledged += any(3000);
++		break;
++	case 9:
++		fill(f->options, sizeof(f->options));
++		break;
++	case 10:
++		f->options_size = 4 * any(11);
++		header = 20 + f->options_size;
++		break;
++	case 11:
++		f->time_to_live = any(256);
++		break;
++	case 12:
++		f->service = any(256);
++		break;
++	case 13: /* a header with options */
++		options = f->version == 4 ? 4 * (1 + any(10)) :
++					    8 * (1 + any(4));
++		p->flow = -2;
++		break;
++	default:
++		break;
++	}
++
++	/* two flows each go to the same host */
++	transport = ip_header(p->data, f->version, number / 2, IPPROTO_TCP,
++			      header + data, options);
++	if (f->version == 4) {
++		p->data[1] = f->service;
++		p->data[8] = f->time_to_live;
++	} else {
++		p->data[0] |= f->service >> 4;
++		p->data[3] = f->service;
++		p->data[7] = f->time_to_live;
++	}
++	tcp = p->data + transport;
++	put16(tcp, 50000);
++	put16(tcp + 2, 443 + number);
++	put32(tcp + 4, f->sequence);
++	put32(tcp + 8, f->acknowledged);
++	tcp[12] = header / 4 << 4;
++	tcp[13] = flags;
++	put16(tcp + 14, f->window);
++	put16(tcp + 18, 0);
++	memcpy(tcp + 20, f->options, f->options_size);
++	fill(tcp + header, data);
++	p->size = transport + header + data;
++	if (count)
++		f->sequence += data;
++
++	switch (odd) {
++	case 14: /* a pointer to urgent data */
++		put16(tcp + 18, any(65536));
++		break;
++	case 15: /* reserved bits */
++		tcp[12] |= 1 + any(15);
++		break;
++	case 16: /* an impossible header size */
++		tcp[12] = any(16) << 4;
++		break;
++	case 17: /* bytes behind the packet */
++		extra = 1 + any(20);
++		break;
++	case 18: /* a size in the header that is not that of the packet */
++		wrong = true;
++		break;
++	case 19: /* a fragment, or a packet that may become some */
++		if (f->version == 4) {
++			put16(p->data + 6, any(2) ? 0 : any(65536));
++			if ((get16(p->data + 6) & 0x3fff) != 0)
++				p->flow = -2;
++		}
++		break;
++	default:
++		break;
++	}
++
++	slow_checksums(p->data, p->size, transport, IPPROTO_TCP);
++	if (wrong && f->version == 6) {
++		put16(p->data + 4, any(65536));
++	} else if (wrong) {
++		put16(p->data + 2, any(65536));
++		put16(p->data + 10, 0);
++		put16(p->data + 10, ~slow_sum(0, p->data, transport));
++	}
++	if (extra != 0) {
++		fill(p->data + p->size, extra);
++		p->size += extra;
++	}
++	if (odd == 20) /* a wrong checksum */
++		tcp[16 + any(2)] ^= 1 + any(255);
++	if (odd == 25 && f->version == 4) /* or one of the IP header */
++		p->data[10 + any(2)] ^= 1 + any(255);
++	if (odd == 21) /* damaged data */
++		p->data[any(p->size)] ^= 1 + any(255);
++	if (odd == 22) /* only the beginning */
++		p->size = 1 + any(p->size);
++	if (odd == 23) { /* anything */
++		p->size = 1 + any(200);
++		fill(p->data, p->size);
++	}
++	if (odd >= 21 && odd <= 23)
++		p->flow = -3; /* to be found below */
++	if (odd == 24) { /* a packet of another protocol */
++		p->data[f->version == 4 ? 9 : 6] =
++			any(2) ? IPPROTO_UDP :
++				 f->version == 4 ? IPPROTO_ICMP :
++						   IPPROTO_ICMPV6;
++		p->flow = -1;
++	}
++}
++
++/* The flow of a damaged packet, from its bytes */
++static int flow_of(const struct packet *p, const struct packet *others,
++		   size_t count)
++{
++	const uint8_t *d = p->data;
++	size_t transport, start, i;
++
++	if (p->size >= 20 && d[0] >> 4 == 4) {
++		if (d[9] != IPPROTO_TCP)
++			return -1;
++		if (d[0] != 0x45 || (get16(d + 6) & 0x3fff) != 0)
++			return -2;
++		transport = 20;
++		start = 12;
++	} else if (p->size >= 40 && d[0] >> 4 == 6) {
++		if (d[6] == IPPROTO_UDP || d[6] == IPPROTO_ICMPV6)
++			return -1;
++		if (d[6] != IPPROTO_TCP)
++			return -2;
++		transport = 40;
++		start = 8;
++	} else {
++		return -2;
++	}
++	if (p->size < transport + 20)
++		return -2;
++	for (i = 0; i < count; i++) {
++		if (others[i].flow >= 0 && others[i].size > transport + 4 &&
++		    others[i].data[0] >> 4 == d[0] >> 4 &&
++		    memcmp(others[i].data + start, d + start,
++			   transport + 4 - start) == 0)
++			return others[i].flow;
++	}
++	return 1000 + any(1000000);
++}
++
++static void test_join(struct bursts_st *b, bool blocked)
++{
++	static struct packet sent[STREAM_MAX];
++	static struct arrivals arrived;
++	unsigned int oddness = any(3) ? any(40) : 0;
++	struct flow flows[6];
++	size_t flows_count = 1 + any(6), count = 1 + any(STREAM_MAX), i, k;
++	/* room for the largest burst, but not for many */
++	int fds[2], ret, size = 35000;
++
++	arrived.count = arrived.writes = arrived.joined = 0;
++	for (i = 0; i < flows_count; i++) {
++		flows[i].version = any(2) ? 4 : 6;
++		flows[i].sequence = any(2) ? any(1u << 31) : 0xffffffff - any(9000);
++		flows[i].acknowledged = any(1u << 31);
++		flows[i].segment = any(4) ? 1200 + any(200) : 1 + any(1400);
++		flows[i].window = any(65536);
++		flows[i].options_size = any(2) ? 12 : 4 * any(11);
++		fill(flows[i].options, sizeof(flows[i].options));
++		flows[i].time_to_live = 1 + any(255);
++		flows[i].service = any(256);
++		/* a client may have two that differ only in the port */
++		if (i % 2 == 1 && any(2))
++			flows[i] = flows[i - 1];
++	}
++	for (i = 0; i < count; i++) {
++		k = any(flows_count);
++		next_packet(&sent[i], &flows[k], k, oddness);
++	}
++	for (i = 0; i < count; i++) {
++		if (sent[i].flow == -3)
++			sent[i].flow = flow_of(&sent[i], sent, count);
++	}
++
++	packet_pair(fds);
++	if (blocked)
++		setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
++
++	for (i = 0; i < count; i++) {
++		while (!bursts_queue(b, sent[i].data, sent[i].size)) {
++			ret = bursts_write_tun(b, fds[0]);
++			CHECK(ret == 0 || (ret == 1 && blocked));
++			if (ret == 1)
++				read_tun(&arrived, fds[1]);
++		}
++		CHECK(b->tun_output.size <= QUEUE_SIZE);
++		CHECK(b->tun_output.pieces_count <= QUEUE_MAX);
++		if (any(blocked ? 10 : 200) == 0) {
++			ret = bursts_write_tun(b, fds[0]);
++			CHECK(ret == 0 || (ret == 1 && blocked));
++			if (any(2))
++				read_tun(&arrived, fds[1]);
++		}
++	}
++	while ((ret = bursts_write_tun(b, fds[0])) != 0) {
++		CHECK(ret == 1);
++		read_tun(&arrived, fds[1]);
++	}
++	read_tun(&arrived, fds[1]);
++	CHECK(bursts_refused(b) == 0);
++	compare(sent, count, &arrived);
++	if (oddness == 0 && flows_count == 1 && count > 60 && !blocked &&
++	    flows[0].segment >= JOIN_MIN)
++		CHECK(arrived.joined > count / 2);
++
++	close(fds[0]);
++	close(fds[1]);
++}
++
++/* Full packets of one flow are written with as few calls as possible. */
++static void test_joined_sizes(struct bursts_st *b)
++{
++	static struct packet sent[STREAM_MAX];
++	static struct arrivals arrived;
++	struct flow flow = { .version = any(2) ? 4 : 6,
++			     .segment = 1348,
++			     .options_size = 12,
++			     .time_to_live = 64 };
++	size_t i;
++	int fds[2];
++
++	arrived.count = arrived.writes = arrived.joined = 0;
++	packet_pair(fds);
++	for (i = 0; i < 90; i++) {
++		next_packet(&sent[i], &flow, 0, 0);
++		/* without PSH, which ends a burst */
++		sent[i].data[flow.version == 4 ? 33 : 53] = 0x10;
++		slow_checksums(sent[i].data, sent[i].size,
++			       flow.version == 4 ? 20 : 40, IPPROTO_TCP);
++		CHECK(bursts_queue(b, sent[i].data, sent[i].size));
++	}
++	CHECK(bursts_write_tun(b, fds[0]) == 0);
++	read_tun(&arrived, fds[1]);
++	compare(sent, 90, &arrived);
++	CHECK(arrived.writes == 2 && arrived.joined == 90);
++	close(fds[0]);
++	close(fds[1]);
++}
++
++/* A device that refuses joined packets gets single ones from then on, and
++ * one that refuses these is an error. */
++static void test_refusal(struct bursts_st *b)
++{
++	static struct arrivals arrived;
++	struct flow flow = { .version = 4,
++			     .segment = 1000,
++			     .options_size = 0,
++			     .time_to_live = 64 };
++	struct packet p;
++	int fds[2], size = 4000, i, k;
++
++	arrived.count = arrived.writes = arrived.joined = 0;
++	packet_pair(fds);
++	setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
++	for (k = 0; k < 2; k++) {
++		for (i = 0; i < 20; i++) {
++			next_packet(&p, &flow, 0, 0);
++			p.data[33] = 0x10;
++			slow_checksums(p.data, p.size, 20, IPPROTO_TCP);
++			CHECK(bursts_queue(b, p.data, p.size));
++			if (k == 1) {
++				CHECK(bursts_write_tun(b, fds[0]) == 0);
++				read_tun(&arrived, fds[1]);
++			}
++		}
++		CHECK(bursts_write_tun(b, fds[0]) == 0);
++		read_tun(&arrived, fds[1]);
++		CHECK(bursts_refused(b) == (k == 0 ? 20 : 0));
++		CHECK(arrived.count == (k == 0 ? 0 : 20));
++	}
++	close(fds[1]);
++	CHECK(bursts_queue(b, p.data, p.size));
++	CHECK(bursts_write_tun(b, fds[0]) == -1);
++	CHECK(bursts_write_tun(b, fds[0]) == 0);
++	close(fds[0]);
++	b->tun_output.join = true;
++}
++
++/* Two UDP sockets that are connected with each other. Returns false where
++ * there is no network. */
++static bool datagram_pair(int fds[2])
++{
++	struct sockaddr_in address[2] = { { 0 }, { 0 } };
++	socklen_t size = sizeof(address[0]);
++	struct timeval limit = { 5, 0 };
++	int i;
++
++	for (i = 0; i < 2; i++) {
++		fds[i] = socket(AF_INET, SOCK_DGRAM, 0);
++		address[i].sin_family = AF_INET;
++		address[i].sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++		if (fds[i] < 0 ||
++		    bind(fds[i], (struct sockaddr *)&address[i], size) != 0 ||
++		    getsockname(fds[i], (struct sockaddr *)&address[i],
++				&size) != 0)
++			return false;
++		setsockopt(fds[i], SOL_SOCKET, SO_RCVTIMEO, &limit,
++			   sizeof(limit));
++	}
++	return connect(fds[0], (struct sockaddr *)&address[1], size) == 0 &&
++	       connect(fds[1], (struct sockaddr *)&address[0], size) == 0;
++}
++
++/* Records arrive as they were pushed, whether as datagrams or in a stream. */
++static void test_records(struct bursts_st *b, bool datagrams)
++{
++	static uint8_t sent[128 * 1024], got[128 * 1024];
++	bool collect = any(10) != 0, regular = any(2);
++	/* nothing is read before all is sent, so it has to fit into what the
++	 * sockets hold */
++	size_t sizes[200], limit = datagrams ? 60000 : 120000;
++	size_t count = 1 + any(!collect ? 40 : datagrams ? 160 : 200);
++	size_t record = 1 + any(1500), total = 0, i, taken;
++	enum record_source source = datagrams ? RECORDS_DTLS1 : RECORDS_TLS;
++	static bool together;
++	int fds[2];
++	ssize_t ret;
++
++	if (datagrams) {
++		if (!datagram_pair(fds)) {
++			puts("no network: datagrams are not tested");
++			return;
++		}
++		bursts_prepare_datagrams(b, fds[0], AF_INET);
++		bursts_prepare_datagrams(b, fds[1], AF_INET);
++	} else {
++		CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
++	}
++
++	if (collect)
++		bursts_collect(b, datagrams);
++	for (i = 0; i < count; i++) {
++		sizes[i] = regular || any(8) ? record : 1 + any(1500);
++		if (total + sizes[i] > limit)
++			break;
++		fill(sent + total, sizes[i]);
++		CHECK(bursts_push(b, fds[0], datagrams, sent + total,
++				  sizes[i]) == (ssize_t)sizes[i]);
++		CHECK(b->dtls.count <= DATAGRAMS_MAX &&
++		      b->dtls.size <= DATAGRAMS_SIZE);
++		CHECK(b->tls.size <= RECORDS_SIZE);
++		total += sizes[i];
++	}
++	count = i;
++	CHECK(bursts_send(b) == 0 && !bursts_unsent(b));
++
++	for (i = 0, taken = 0; taken < total; i++) {
++		size_t room = datagrams ? 16384 : 1 + any(3000);
++
++		ret = bursts_pull(b, source, fds[1], got + taken, room);
++		CHECK(ret > 0);
++		if (datagrams)
++			CHECK(i < count && ret == (ssize_t)sizes[i]);
++		taken += ret;
++		if (datagrams && bursts_unread(b, source) != 0)
++			together = true;
++	}
++	CHECK(taken == total && memcmp(sent, got, total) == 0);
++	CHECK(bursts_unread(b, source) == 0);
++	close(fds[0]);
++	close(fds[1]);
++	if (datagrams && round_number == 0)
++		printf("datagrams sent and received together: %s\n",
++		       b->segmentation && together ? "yes" : "no");
++}
++
++/* Datagrams that are larger than the MTU arrive all the same, the caller
++ * learns of it once, and MTU discovery stays on. */
++static void test_too_large(struct bursts_st *b)
++{
++	static uint8_t sent[10 * 6000], got[6000];
++	size_t size = any(2) ? 6000 : 1000, last = 1 + any(size);
++	/* the smaller ones have to fit into the small buffer together, whose
++	 * limit is a little below 5000 bytes */
++	int fds[2], count = 1 + any(size == 6000 ? 10 : 3), i;
++	bool large = count > 1 ? size == 6000 : last > 5000;
++
++	last = large || last < 4000 ? last : 4000;
++	fill(sent, sizeof(sent));
++	CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, fds) == 0);
++	set_mtu_disc(fds[0], AF_INET, 1);
++	mtu_changes = 0;
++	/* the socket refuses a buffer for several datagrams for its size */
++	b->segmentation = size == 6000 && any(2);
++
++	bursts_collect(b, true);
++	for (i = 0; i < count; i++)
++		CHECK(bursts_push(b, fds[0], true, sent + i * size,
++				  i == count - 1 ? last : size) > 0);
++	CHECK(bursts_send(b) == (large ? BURSTS_DTLS_TOO_LARGE : 0));
++	CHECK(mtu_changes == (large ? 2 : 0));
++	CHECK(mtu_discovery == 1);
++	CHECK(bursts_send(b) == 0);
++
++	for (i = 0; i < count; i++) {
++		ssize_t ret = recv(fds[1], got, sizeof(got), MSG_DONTWAIT);
++
++		CHECK(ret == (ssize_t)(i == count - 1 ? last : size));
++		CHECK(memcmp(got, sent + i * size, ret) == 0);
++	}
++	CHECK(recv(fds[1], got, sizeof(got), MSG_DONTWAIT) < 0);
++	close(fds[0]);
++	close(fds[1]);
++}
++
++/* Writes what the TUN device returns for a burst of a TCP flow or for a single
++ * packet. Returns its size; data becomes the size of what is behind the
++ * headers. */
++static size_t tcp_read(uint8_t *read, size_t segment, size_t *data)
++{
++	uint8_t *packet = read + sizeof(struct burst_header);
++	size_t header = 20 + 4 * any(11), transport;
++	struct burst_header burst = { 0 };
++	bool single = any(4) == 0;
++
++	*data = 1 + any(single ? 1400 : segment * 20);
++	transport = ip_header(packet, any(2) ? 4 : 6, 1, IPPROTO_TCP,
++			      header + *data, 0);
++	fill(packet + transport, header + *data);
++	packet[transport + 12] = header / 4 << 4;
++
++	burst.flags = PARTIAL_CHECKSUM;
++	burst.type = single		 ? ONE_PACKET :
++		     packet[0] >> 4 == 4 ? TCP_IPV4 :
++					   TCP_IPV6;
++	burst.segment = segment;
++	burst.checksum_start = transport;
++	burst.checksum_offset = TCP_CHECKSUM;
++	memcpy(read, &burst, sizeof(burst));
++	return sizeof(burst) + transport + header + *data;
++}
++
++/* When the DTLS socket fails, the packets of the datagrams that it did not
++ * send are returned once more, as they were and in their order. */
++static void test_lost(struct bursts_st *b)
++{
++	static uint8_t read[sizeof(struct burst_header) + BURST_MAX];
++	static struct packet given[DATAGRAMS_MAX], again[DATAGRAMS_MAX];
++	int tun[2], fds[2], i, count, pushes, lost, arrived, results;
++	uint8_t got[PACKET_MAX], *packet;
++	const struct packet *expected;
++	size_t size, data, left = 0, ip;
++	bool pushed[DATAGRAMS_MAX];
++	ssize_t ret;
++
++	packet_pair(tun);
++	for (i = any(6); i >= 0; i--) {
++		size = tcp_read(read, any(2) ? 1 + any(80) : 1000 + any(500),
++				&data);
++		CHECK(write(tun[0], read, size) == (ssize_t)size);
++		left += data;
++	}
++	read_all(b, tun[1], 0);
++	if (any(2) && datagram_pair(fds)) {
++		bursts_prepare_datagrams(b, fds[0], AF_INET);
++	} else {
++		packet_pair(fds);
++		b->segmentation = false;
++	}
++
++	do {
++		sends_left = any(3) ? (int)any(30) : -1;
++		refusals_left = any(2) ? 1 : 1000;
++		bursts_collect(b, true);
++		for (count = pushes = 0;
++		     (packet = bursts_next_packet(b, 0, &size)) != NULL;
++		     count++) {
++			CHECK(count < DATAGRAMS_MAX && size <= PACKET_MAX);
++			memcpy(given[count].data, packet, size);
++			given[count].size = size;
++			ip = packet[0] >> 4 == 4 ? 20 : 40;
++			left -= size - ip - (packet[ip + 12] >> 4) * 4;
++
++			/* the header of its record; some packets go over the
++			 * TLS channel, in no datagram */
++			fill(packet - 8, 8);
++			pushed[count] = any(10) != 0;
++			if (!pushed[count])
++				continue;
++			CHECK(bursts_push(b, fds[0], true, packet, size) ==
++			      (ssize_t)size);
++			pushes++;
++		}
++		results = bursts_send(b);
++		sends_left = -1;
++
++		for (lost = 0; (packet = bursts_lost_packet(b, &size)) != NULL;
++		     lost++) {
++			CHECK(lost < pushes);
++			memcpy(again[lost].data, packet, size);
++			again[lost].size = size;
++			fill(packet - 8, 8);
++		}
++		CHECK(results == (lost != 0 ? BURSTS_DTLS_FAILED : 0));
++
++		for (i = 0, arrived = 0; i < count; i++) {
++			expected = &given[i];
++			if (!pushed[i])
++				continue;
++			if (arrived < pushes - lost) {
++				ret = recv(fds[1], got, sizeof(got), 0);
++				CHECK(ret == (ssize_t)expected->size);
++				CHECK(memcmp(got, expected->data, ret) == 0);
++			} else {
++				packet = again[arrived - (pushes - lost)].data;
++				size = again[arrived - (pushes - lost)].size;
++				CHECK(size == expected->size);
++				CHECK(memcmp(packet, expected->data, size) == 0);
++			}
++			arrived++;
++		}
++		CHECK(recv(fds[1], got, sizeof(got), MSG_DONTWAIT) < 0);
++	} while (bursts_waiting(b));
++	CHECK(left == 0);
++
++	for (i = 0; i < 2; i++) {
++		close(tun[i]);
++		close(fds[i]);
++	}
++}
++
++/* What the TLS socket does not take at once is sent later, in its order, and
++ * no datagram waits for it. */
++static void test_unsent(struct bursts_st *b)
++{
++	static uint8_t sent[RECORDS_SIZE], got[RECORDS_SIZE];
++	size_t total = 0, taken = 0, record;
++	int fds[2], other[2], size = 4000, status;
++	bool in_order;
++	ssize_t ret;
++	pid_t child;
++
++	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
++	CHECK(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
++	setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
++
++	fill(sent, sizeof(sent));
++	bursts_collect(b, false);
++	while (total < BURSTS_COLLECTED) {
++		record = 1 + any(16000);
++		CHECK(bursts_push(b, fds[0], false, sent + total, record) ==
++		      (ssize_t)record);
++		total += record;
++	}
++	CHECK(bursts_send(b) == 0 && bursts_unsent(b));
++	CHECK(bursts_send(b) == 0 && bursts_unsent(b));
++
++	packet_pair(other);
++	b->segmentation = false;
++	bursts_collect(b, true);
++	CHECK(bursts_push(b, other[0], true, sent, 1000) == 1000);
++	CHECK(bursts_push(b, other[0], true, sent, 500) == 500);
++	CHECK(bursts_send(b) == 0 && bursts_unsent(b));
++	CHECK(recv(other[1], got, 1500, MSG_DONTWAIT) == 1000);
++	CHECK(recv(other[1], got, 1500, MSG_DONTWAIT) == 500);
++	close(other[0]);
++	close(other[1]);
++	while (taken < 20000) {
++		ret = recv(fds[1], got + taken, 1 + any(5000), MSG_DONTWAIT);
++		if (ret > 0)
++			taken += ret;
++		CHECK(bursts_send(b) == 0);
++	}
++	CHECK(bursts_unsent(b));
++
++	/* a record that is not collected waits until those before it are sent */
++	child = fork();
++	CHECK(child >= 0);
++	if (child == 0) {
++		close(fds[0]);
++		usleep(1000 * any(5));
++		while ((ret = recv(fds[1], got + taken, sizeof(got) - taken,
++				   0)) > 0)
++			taken += ret;
++		in_order = taken == total + 100 &&
++			   memcmp(got, sent, total) == 0 &&
++			   memcmp(got + total, sent, 100) == 0;
++		_exit(in_order ? 0 : 1);
++	}
++	close(fds[1]);
++	CHECK(total + 100 <= sizeof(got));
++	taken = 0;
++	while (taken < 100) {
++		ret = bursts_push(b, fds[0], false, sent + taken, 100 - taken);
++		CHECK(ret > 0 || errno == EAGAIN);
++		if (ret > 0)
++			taken += ret;
++	}
++	CHECK(!bursts_unsent(b));
++	close(fds[0]);
++	CHECK(waitpid(child, &status, 0) == child && status == 0);
++}
++
++/* What a socket refuses is reported for that socket alone. */
++static void test_failures(struct bursts_st *b)
++{
++	uint8_t record[1000] = { 0 };
++	int fds[2], other[2], i;
++
++	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
++	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, other) == 0);
++	close(fds[1]);
++
++	bursts_collect(b, false);
++	for (i = 0; i < 10; i++)
++		CHECK(bursts_push(b, fds[0], false, record, 1000) == 1000);
++	CHECK(bursts_push(b, other[0], true, record, 1000) == 1000);
++	CHECK(bursts_send(b) == BURSTS_TLS_FAILED && errno == EPIPE);
++	CHECK(bursts_send(b) == 0);
++
++	bursts_collect(b, true);
++	CHECK(bursts_push(b, fds[0], true, record, 1000) == 1000);
++	bursts_forget(b, RECORDS_DTLS0, fds[0]);
++	CHECK(bursts_send(b) == 0);
++
++	bursts_collect(b, true);
++	CHECK(bursts_push(b, other[0], false, record, 1000) == 1000);
++	CHECK(bursts_push(b, fds[0], true, record, 1000) == 1000);
++	CHECK(bursts_send(b) == BURSTS_DTLS_FAILED && errno == EPIPE);
++	CHECK(bursts_send(b) == 0);
++
++	bursts_collect(b, true);
++	CHECK(bursts_push(b, fds[0], false, record, 1000) == 1000);
++	CHECK(bursts_push(b, fds[0], true, record, 1000) == 1000);
++	CHECK(bursts_send(b) == (BURSTS_TLS_FAILED | BURSTS_DTLS_FAILED));
++
++	/* a record that is not collected reports it at once */
++	CHECK(bursts_push(b, fds[0], false, record, 1000) == -1);
++	CHECK(bursts_push(b, fds[0], true, record, 1000) == -1);
++	CHECK(bursts_send(b) == 0);
++
++	/* so does one that those before it left no room for */
++	bursts_collect(b, false);
++	for (i = 0; i < RECORDS_SIZE / 1000; i++)
++		CHECK(bursts_push(b, fds[0], false, record, 1000) == 1000);
++	CHECK(bursts_push(b, fds[0], false, record, 1000) == -1);
++	CHECK(errno == EPIPE);
++	CHECK(bursts_send(b) == 0);
++	close(fds[0]);
++	close(other[0]);
++	close(other[1]);
++}
++
++int main(int argc, char **argv)
++{
++	int rounds = argc > 1 ? atoi(argv[1]) : 2000;
++	struct bursts_st *b;
++
++	if (argc > 2)
++		random_state ^= strtoull(argv[2], NULL, 0);
++	signal(SIGPIPE, SIG_IGN);
++	b = bursts_new(NULL);
++	CHECK(b != NULL);
++
++	test_records(b, true);
++	for (; round_number < rounds; round_number++) {
++		test_split(b);
++		test_single(b);
++		test_join(b, false);
++		test_join(b, true);
++		test_joined_sizes(b);
++		test_records(b, false);
++		test_lost(b);
++		if (round_number % 10 == 0) {
++			test_waiting(b);
++			test_drops();
++			test_delay(b);
++			test_records(b, true);
++			test_unsent(b);
++			test_too_large(b);
++			test_refusal(b);
++			test_failures(b);
++		}
++	}
++	printf("%d rounds\n", rounds);
++	talloc_free(b);
++	return 0;
++}

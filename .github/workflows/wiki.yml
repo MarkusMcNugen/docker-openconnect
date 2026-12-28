@@ -1,7 +1,7 @@
 # Publishes the redirect pages in wiki/redirects to GitHub Pages on every
 # push to main. The wiki is published at
 # https://wiki.variablyconstant.com/docker-openconnect/ from wiki/content.
-# Each page in wiki/redirects sits at an address this Pages site served and
+# Each page in wiki/redirects is at an address this Pages site served and
 # sends the reader to the same page there, keeping the address's anchor;
 # 404.html sends any other address to the wiki's front page. The Variably
 # Constant website's build writes the pages. There is no paths filter, so

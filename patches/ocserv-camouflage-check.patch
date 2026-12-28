@@ -1,0 +1,324 @@
+--- a/src/common/hmac.c
++++ b/src/common/hmac.c
+@@ -29,6 +29,7 @@
+ #include <nettle/version.h>
+ #include "common/common.h"
+ #include "common/hmac.h"
++#include "vpn.h"
+ #include <stdbool.h>
+ 
+ bool hmac_init_key(size_t key_length, uint8_t *key)
+@@ -60,3 +61,30 @@
+ 
+ 	safe_memset(&ctx, 0, sizeof(ctx));
+ }
++
++static void sid_mac(const uint8_t *sid, const char *secret,
++		    uint8_t digest[HMAC_DIGEST_SIZE])
++{
++	const hmac_component_st component = { SID_SIZE - SID_MAC_SIZE,
++					      (void *)sid };
++
++	generate_hmac(strlen(secret), (const uint8_t *)secret, 1, &component,
++		      digest);
++}
++
++void sid_sign(uint8_t *sid, const char *secret)
++{
++	uint8_t digest[HMAC_DIGEST_SIZE];
++
++	sid_mac(sid, secret, digest);
++	memcpy(sid + SID_SIZE - SID_MAC_SIZE, digest, SID_MAC_SIZE);
++}
++
++bool sid_is_signed(const uint8_t *sid, const char *secret)
++{
++	uint8_t digest[HMAC_DIGEST_SIZE];
++
++	sid_mac(sid, secret, digest);
++	return gnutls_memcmp(sid + SID_SIZE - SID_MAC_SIZE, digest,
++			     SID_MAC_SIZE) == 0;
++}
+--- a/src/common/hmac.h
++++ b/src/common/hmac.h
+@@ -36,4 +36,12 @@
+ 		   size_t component_count, const hmac_component_st *components,
+ 		   uint8_t digest[HMAC_DIGEST_SIZE]);
+ 
++/* With a camouflage secret, the last SID_MAC_SIZE bytes of a session ID are a
++ * MAC of the bytes before them under that secret. It tells a cookie the server
++ * has issued, also before a restart, from one that somebody has made up. */
++#define SID_MAC_SIZE 8
++
++void sid_sign(uint8_t *sid, const char *secret);
++bool sid_is_signed(const uint8_t *sid, const char *secret);
++
+ #endif
+--- a/src/sec-mod-db.c
++++ b/src/sec-mod-db.c
+@@ -132,6 +132,8 @@
+ 		}
+ 
+ 		sec_mod_instance_index_put(e->sid, sec->sec_mod_instance_index);
++		if (vhost->config->camouflage_secret != NULL)
++			sid_sign(e->sid, vhost->config->camouflage_secret);
+ 		seclog(sec, LOG_INFO, "sec-mod instance %u issue cookie",
+ 		       sec->sec_mod_instance_index);
+ 
+--- a/src/worker-auth.c
++++ b/src/worker-auth.c
+@@ -82,7 +82,7 @@
+ 
+ #define OC_LOGIN_FORM_START       \
+ 	"<message>%s</message>\n" \
+-	"<form method=\"post\" action=\"/auth\">\n"
++	"<form method=\"post\" action=\"%s\">\n"
+ 
+ #define OC_LOGIN_END "</form></auth>\n</config-auth>"
+ 
+@@ -272,10 +272,9 @@
+ 	return 1;
+ }
+ 
+-#ifdef SUPPORT_OIDC_AUTH
+ /*
+- * Escape the characters which cannot appear in XML character data. Only
+- * ampersand and the angle brackets matter for a URL.
++ * Escape the characters which cannot appear in XML character data or in a
++ * quoted attribute.
+  */
+ static char *xml_escape(void *pool, const char *str)
+ {
+@@ -294,6 +293,9 @@
+ 		case '>':
+ 			len += sizeof("&gt;") - 1;
+ 			break;
++		case '"':
++			len += sizeof("&quot;") - 1;
++			break;
+ 		default:
+ 			len++;
+ 		}
+@@ -318,6 +320,10 @@
+ 			memcpy(out + len, "&gt;", sizeof("&gt;") - 1);
+ 			len += sizeof("&gt;") - 1;
+ 			break;
++		case '"':
++			memcpy(out + len, "&quot;", sizeof("&quot;") - 1);
++			len += sizeof("&quot;") - 1;
++			break;
+ 		default:
+ 			out[len++] = *p;
+ 		}
+@@ -326,7 +332,48 @@
+ 
+ 	return out;
+ }
+-#endif
++
++/*
++ * The address in a login form that is to be posted to url. With camouflage it
++ * has the secret as its first parameter: a client may post the form on a new
++ * connection, as OpenConnect does when it has a certificate, and each
++ * connection has to show the secret.
++ */
++static char *form_action(worker_st *ws, const char *url)
++{
++	const char *secret = WSRCONFIG(ws)->camouflage_secret;
++	const char *params = strchr(url, '?');
++	char *action, *escaped;
++
++	if (!WSRCONFIG(ws)->camouflage || secret == NULL)
++		return xml_escape(ws, url);
++
++	if (params == NULL)
++		action = talloc_asprintf(ws, "%s?%s", url, secret);
++	else
++		action = talloc_asprintf(ws, "%.*s?%s&%s", (int)(params - url),
++					 url, secret, params + 1);
++	if (action == NULL)
++		return NULL;
++
++	escaped = xml_escape(ws, action);
++	talloc_free(action);
++	return escaped;
++}
++
++static int append_form_start(worker_st *ws, str_st *str, const char *msg)
++{
++	char *action = form_action(ws, "/auth");
++	int ret;
++
++	if (action == NULL)
++		return -1;
++
++	ret = str_append_printf(str, OC_LOGIN_FORM_START, msg, action);
++	talloc_free(action);
++
++	return ret;
++}
+ 
+ #ifdef SUPPORT_OIDC_AUTH
+ /*
+@@ -557,7 +604,7 @@
+ 			goto cleanup;
+ 		}
+ 
+-		ret = str_append_printf(&str, OC_LOGIN_FORM_START, pmsg);
++		ret = append_form_start(ws, &str, pmsg);
+ 		if (ret < 0) {
+ 			ret = -1;
+ 			goto cleanup;
+@@ -602,7 +649,7 @@
+ 			}
+ 		}
+ 
+-		ret = str_append_printf(&str, OC_LOGIN_FORM_START, pmsg);
++		ret = append_form_start(ws, &str, pmsg);
+ 		if (ret < 0) {
+ 			ret = -1;
+ 			goto cleanup;
+--- a/src/worker-vpn.c
++++ b/src/worker-vpn.c
+@@ -830,11 +830,6 @@
+ 	if (secret == NULL)
+ 		return;
+ 
+-	if (ws->auth_state >= S_AUTH_COOKIE) {
+-		ws->camouflage_check_passed = 1;
+-		return;
+-	}
+-
+ 	url_camouflage_part = strchr(ws->req.url, '?');
+ 	if (url_camouflage_part == NULL)
+ 		return;
+@@ -865,6 +860,88 @@
+ 	ws->camouflage_check_passed = 1;
+ }
+ 
++/* A client that has signed in sends its cookie, not the secret. A cookie the
++ * server has issued passes also when its session is over: the client ends at
++ * the 401 it then gets, and tries again for minutes after any other reply. */
++static void check_camouflage_cookie(struct worker_st *ws)
++{
++	const char *secret = WSRCONFIG(ws)->camouflage_secret;
++
++	if (secret != NULL && ws->cookie_set != 0 &&
++	    sid_is_signed(ws->cookie, secret))
++		ws->camouflage_check_passed = 1;
++}
++
++/* Whether the client has yet to show that it knows of the VPN: that takes the
++ * secret in a URL, or a cookie the server has issued. */
++static bool is_camouflaged(struct worker_st *ws)
++{
++	return WSRCONFIG(ws)->camouflage && ws->camouflage_check_passed == 0;
++}
++
++/* The page nginx returns with an error under 'server_tokens off' */
++#define CAMOUFLAGE_PAGE                      \
++	"<html>\r\n"                         \
++	"<head><title>%s</title></head>\r\n" \
++	"<body>\r\n"                         \
++	"<center><h1>%s</h1></center>\r\n"   \
++	"<hr><center>nginx</center>\r\n"     \
++	"</body>\r\n"                        \
++	"</html>\r\n"
++
++/* Declines a request with the reply of an nginx 1.28 that has no site, or
++ * that wants a password for it when 'camouflage_realm' is set. nginx refuses
++ * a request it cannot parse, a proxy's CONNECT, and TRACE and CONNECT for a
++ * path, before it looks for a site. */
++static void camouflage_decline(struct worker_st *ws, unsigned int method)
++{
++	const char *realm = WSRCONFIG(ws)->camouflage_realm;
++	const char *status, *title;
++	char page[256], date[32];
++	time_t now = time(NULL);
++	struct tm tm;
++	int size;
++
++	if (ws->req.headers_complete == 0 ||
++	    (method == HTTP_CONNECT && ws->req.url[0] != '/')) {
++		status = title = "400 Bad Request";
++		realm = NULL;
++	} else if (method == HTTP_CONNECT || method == HTTP_TRACE) {
++		status = title = "405 Not Allowed";
++		realm = NULL;
++	} else if (realm != NULL) {
++		status = "401 Unauthorized";
++		title = "401 Authorization Required";
++	} else {
++		status = title = "404 Not Found";
++	}
++
++	size = snprintf(page, sizeof(page), CAMOUFLAGE_PAGE, title, title);
++
++	if (gmtime_r(&now, &tm) == NULL ||
++	    strftime(date, sizeof(date), "%a, %d %b %Y %H:%M:%S GMT", &tm) == 0)
++		return;
++
++	/* one TLS record, as nginx sends it; an error needs no uncorking, since
++	 * the connection is closed next */
++	cstp_cork(ws);
++	if (cstp_printf(ws,
++			"HTTP/1.1 %s\r\n"
++			"Server: nginx\r\n"
++			"Date: %s\r\n"
++			"Content-Type: text/html\r\n"
++			"Content-Length: %d\r\n"
++			"Connection: close\r\n",
++			status, date, size) < 0 ||
++	    (realm != NULL &&
++	     cstp_printf(ws, "WWW-Authenticate: Basic realm=\"%s\"\r\n",
++			 realm) < 0) ||
++	    cstp_puts(ws, "\r\n") < 0 ||
++	    (method != HTTP_HEAD && cstp_send(ws, page, size) < 0) ||
++	    cstp_uncork(ws) < 0)
++		oclog(ws, LOG_DEBUG, "could not send the reply of a web server");
++}
++
+ /* Reads as GnuTLS's default pull function does, so that GnuTLS keeps the
+  * session in user space: it does not hand a session that has its own pull
+  * function to the kernel (kTLS, lib/handshake.c:2881-2889 in GnuTLS 3.8.13),
+@@ -1050,6 +1127,11 @@
+ 		    parser.method == HTTP_CONNECT) {
+ 			llhttp_resume_after_upgrade(&parser);
+ 			break;
++		} else if (lerr != HPE_OK && is_camouflaged(ws)) {
++			oclog(ws, LOG_INFO, "declining an HTTP request: %s",
++			      llhttp_errno_name(lerr));
++			camouflage_decline(ws, parser.method);
++			goto finish;
+ 		} else if (lerr == HPE_PAUSED) {
+ 			oclog(ws, LOG_INFO,
+ 			      "closing connection: unexpected pipelined data");
+@@ -1061,19 +1143,16 @@
+ 		}
+ 	} while (ws->req.headers_complete == 0);
+ 
+-	if ((parser.method == HTTP_GET || parser.method == HTTP_POST) &&
+-	    (WSRCONFIG(ws)->camouflage && ws->camouflage_check_passed == 0)) {
++	/* also takes the secret out of the URL of a later request */
++	if (WSRCONFIG(ws)->camouflage) {
+ 		check_camouflage_url(ws);
+-		if (ws->camouflage_check_passed == 0) {
+-			oclog(ws, LOG_INFO,
+-			      "Secret not found in URL, declining...");
+-			if (WSRCONFIG(ws)->camouflage_realm)
+-				response_401(ws, parser.http_minor,
+-					     WSRCONFIG(ws)->camouflage_realm);
+-			else
+-				response_404(ws, parser.http_minor);
+-			goto finish;
+-		}
++		check_camouflage_cookie(ws);
++	}
++
++	if (is_camouflaged(ws)) {
++		oclog(ws, LOG_INFO, "Secret not found in URL, declining...");
++		camouflage_decline(ws, parser.method);
++		goto finish;
+ 	}
+ 
+ 	if (parser.method == HTTP_GET) {

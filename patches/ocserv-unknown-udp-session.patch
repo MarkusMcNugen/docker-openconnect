@@ -1,0 +1,197 @@
+--- a/src/icmp-ping.c
++++ b/src/icmp-ping.c
+@@ -346,3 +346,75 @@
+ 		return 0;
+ 	}
+ }
++
++void icmp_port_unreachable(main_server_st *s,
++			   const struct sockaddr_storage *cli_addr,
++			   const struct sockaddr_storage *our_addr,
++			   socklen_t addr_size, size_t size)
++{
++	/* the ICMP header, and the IP and UDP headers of the packet */
++	uint16_t msg[(8 + 40 + 8) / 2] = { 0 };
++	uint16_t *ip = &msg[4];
++	uint16_t *udp;
++	struct sockaddr_storage from = *our_addr;
++	struct sockaddr_storage to = *cli_addr;
++	size_t msg_size;
++	int fd, e, protocol;
++	char buf1[64];
++
++	if (addr_size == sizeof(struct sockaddr_in)) {
++		protocol = IPPROTO_ICMP;
++		msg[0] = htons(ICMP_DEST_UNREACH << 8 | 3 /* port */);
++
++		ip[0] = htons(0x4500); /* version 4, a header of 20 bytes */
++		ip[1] = htons(20 + 8 + size);
++		ip[4] = htons(64 << 8 | IPPROTO_UDP);
++		memcpy(&ip[6], SA_IN_P(&to), 4);
++		memcpy(&ip[8], SA_IN_P(&from), 4);
++		ip[5] = in_cksum(ip, 20);
++
++		udp = &ip[10];
++		udp[0] = SA_IN_PORT(&to);
++		udp[1] = SA_IN_PORT(&from);
++		SA_IN_PORT(&to) = 0;
++		SA_IN_PORT(&from) = 0;
++	} else {
++		protocol = IPPROTO_ICMPV6;
++		msg[0] = htons(ICMP6_DST_UNREACH << 8 | ICMP6_DST_UNREACH_NOPORT);
++
++		ip[0] = htons(0x6000); /* version 6 */
++		ip[2] = htons(8 + size);
++		ip[3] = htons(IPPROTO_UDP << 8 | 64);
++		memcpy(&ip[4], SA_IN6_P(&to), 16);
++		memcpy(&ip[12], SA_IN6_P(&from), 16);
++
++		udp = &ip[20];
++		udp[0] = SA_IN6_PORT(&to);
++		udp[1] = SA_IN6_PORT(&from);
++		SA_IN6_PORT(&to) = 0;
++		SA_IN6_PORT(&from) = 0;
++	}
++	udp[2] = htons(8 + size);
++	msg_size = (char *)&udp[4] - (char *)msg;
++	/* the kernel fills in the checksum of ICMPv6 */
++	if (protocol == IPPROTO_ICMP)
++		msg[1] = in_cksum(msg, msg_size);
++
++	fd = socket_netns(&s->netns, to.ss_family, SOCK_RAW, protocol);
++	if (fd == -1 || bind(fd, (struct sockaddr *)&from, addr_size) == -1 ||
++	    sendto(fd, msg, msg_size, MSG_DONTWAIT, (struct sockaddr *)&to,
++		   addr_size) == -1) {
++		e = errno;
++		mslog(s, NULL, LOG_DEBUG,
++		      "could not tell %s that its session is gone: %s",
++		      human_addr((void *)cli_addr, addr_size, buf1,
++				 sizeof(buf1)),
++		      strerror(e));
++	} else {
++		mslog(s, NULL, LOG_DEBUG, "told %s that its session is gone",
++		      human_addr((void *)cli_addr, addr_size, buf1,
++				 sizeof(buf1)));
++	}
++	if (fd != -1)
++		close(fd);
++}
+--- a/src/icmp-ping.h
++++ b/src/icmp-ping.h
+@@ -28,4 +28,12 @@
+ int icmp_ping4(main_server_st *s, struct sockaddr_in *addr1);
+ int icmp_ping6(main_server_st *s, struct sockaddr_in6 *addr1);
+ 
++/* tells the sender of a UDP packet that its port is unreachable, as the
++ * kernel does for a closed port; the packet had @size bytes of payload and
++ * went from @cli_addr to @our_addr, which are of the size @addr_size */
++void icmp_port_unreachable(main_server_st *s,
++			   const struct sockaddr_storage *cli_addr,
++			   const struct sockaddr_storage *our_addr,
++			   socklen_t addr_size, size_t size);
++
+ #endif
+--- a/src/main.c
++++ b/src/main.c
+@@ -66,6 +66,7 @@
+ #include "main-limits.h"
+ #include "common/sockdiag.h"
+ #include "namespace.h"
++#include "icmp-ping.h"
+ #include "session-store.h"
+ 
+ #ifdef HAVE_GSSAPI
+@@ -708,13 +709,32 @@
+  */
+ #define UDP_FD_RESEND_TIME 3
+ 
++/* The most packets of unknown sessions that get an answer in a second. The
++ * limit keeps packets with a forged address from making the server flood that
++ * address.
++ */
++#define MAX_UNREACHABLE_PER_SEC 10000
++
++static int may_send_unreachable(time_t now)
++{
++	static time_t second;
++	static unsigned int sent;
++
++	if (now != second) {
++		second = now;
++		sent = 0;
++	}
++	return sent++ < MAX_UNREACHABLE_PER_SEC;
++}
++
+ static int forward_udp_to_owner(main_server_st *s, struct listener_st *listener)
+ {
+ 	int ret, e;
+ 	struct sockaddr_storage cli_addr;
+-	struct sockaddr_storage our_addr;
++	struct sockaddr_storage our_addr = { 0 };
+ 	struct proc_st *proc_to_send;
+ 	socklen_t cli_addr_size, our_addr_size;
++	in_port_t cli_port;
+ 	char tbuf[64];
+ 	uint8_t *session_id;
+ 	int session_id_size = 0;
+@@ -816,6 +836,8 @@
+ 
+ 	/* search for the IP and the session ID in all procs */
+ 	now = time(NULL);
++	cli_port = cli_addr.ss_family == AF_INET ? SA_IN_PORT(&cli_addr) :
++						   SA_IN6_PORT(&cli_addr);
+ 
+ 	if (match_ip_only == 0) {
+ 		proc_to_send =
+@@ -854,6 +876,13 @@
+ 			goto fail;
+ 		}
+ 
++		if (match_ip_only != 0 &&
++		    proc_to_send->udp_fd_port == cli_port) {
++			/* the process has closed the socket for this port, since
++			 * the packets are not of its session */
++			goto unreachable;
++		}
++
+ 		sfd = socket_netns(&s->netns, listener->family, SOCK_DGRAM,
+ 				   listener->protocol);
+ 		if (sfd < 0) {
+@@ -916,6 +945,9 @@
+ 		      human_addr((struct sockaddr *)&cli_addr, cli_addr_size,
+ 				 tbuf, sizeof(tbuf)));
+ 		proc_to_send->udp_fd_receive_time = now;
++		proc_to_send->udp_fd_port = match_ip_only != 0 ? cli_port : 0;
++	} else if (match_ip_only != 0) {
++		goto unreachable;
+ 	}
+ 
+ fail:
+@@ -923,6 +955,16 @@
+ 		close(sfd);
+ 
+ 	return 0;
++
++unreachable:
++	/* The client has a session that this server does not have, for example
++	 * after the server restarted or its address moved to another one. The
++	 * answer makes the client connect again right away. A client hello gets
++	 * none, since its process may not be ready yet. */
++	if (our_addr_size == cli_addr_size && may_send_unreachable(now))
++		icmp_port_unreachable(s, &cli_addr, &our_addr, cli_addr_size,
++				      buffer_size);
++	return 0;
+ }
+ 
+ #ifdef HAVE_LIBWRAP
+--- a/src/main.h
++++ b/src/main.h
+@@ -106,6 +106,7 @@
+ 	unsigned int pid_killed; /* if explicitly disconnected */
+ 
+ 	time_t udp_fd_receive_time; /* when the corresponding process has received a UDP fd */
++	in_port_t udp_fd_port; /* the peer port of that fd, if only its IP matched the process; else 0 */
+ 
+ 	time_t conn_time; /* the time the user connected */
+ 

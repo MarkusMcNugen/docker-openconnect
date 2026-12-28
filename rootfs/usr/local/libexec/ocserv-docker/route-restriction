@@ -2,12 +2,12 @@
 # ocserv's firewall script on the legacy iptables firewall, which
 # OCSERV_FW_SCRIPT names in place of ocserv's own, built for nftables. It
 # follows ocserv-fw-nftables' contract: at connect it narrows what the
-# client on DEVICE may reach, by the OCSERV_* variables ocserv sets
+# client on DEVICE may connect to, by the OCSERV_* variables ocserv sets
 # (OCSERV_RESTRICT_TO_ROUTES, OCSERV_ROUTES4/6, OCSERV_NO_ROUTES4/6,
 # OCSERV_DNS4/6, OCSERV_DENY_PORTS, OCSERV_ALLOW_PORTS); at disconnect it
 # takes the client's rules out; --removeall takes out every client's. Its
 # rules only narrow: what they let through RETURNs to FORWARD, where the
-# firewall policy still decides, and the rest is rejected. FORWARD jumps to
+# firewall policy still applies, and the rest is rejected. FORWARD jumps to
 # VPN_ROUTES before the policy, and VPN_ROUTES to each client's chain.
 # OCSERV_NEXT_SCRIPT, ocserv's connect or disconnect script, runs after it.
 set -u

@@ -8,16 +8,17 @@ OpenConnect VPN Server
 {{< /hextra/hero-headline >}}
 
 {{< hextra/hero-subtitle >}}
-ocserv in Docker, built from the newest signed release, with a hardened default configuration and no traffic leaking around the tunnel.
+A Docker image with the VPN server ocserv, an admin panel in the browser, and protection against attacks.
 {{< /hextra/hero-subtitle >}}
 
-{{< hextra/hero-button text="Get started" link="docs/tutorials/getting-started/" >}}
+{{< hextra/hero-button text="Read the manual" link="https://docs.ocpanel.app/" >}}
+{{< hextra/hero-button text="About this image" link="docs/" >}}
 
 {{< hextra/feature-grid >}}
-  {{< hextra/feature-card title="Always current" subtitle="Every image is compiled from the newest ocserv release, checked against its maintainer's signing key. A new release is published within a day." >}}
-  {{< hextra/feature-card title="No leaks" subtitle="Full-tunnel clients get an IPv6 address and route as well as IPv4, so native IPv6 cannot bypass the VPN, and DNS goes through the tunnel." >}}
-  {{< hextra/feature-card title="Hardened" subtitle="TLS 1.3 and 1.2 with forward secrecy only, a default-drop firewall, isolated clients, sandboxed workers and a read-only container." >}}
-  {{< hextra/feature-card title="Configured by environment" subtitle="Every ocserv option can be set from a Docker environment variable, with safe defaults for each." >}}
-  {{< hextra/feature-card title="OpenConnect and Cisco clients" subtitle="Works with the OpenConnect clients and with Cisco Secure Client (AnyConnect) on every platform." >}}
-  {{< hextra/feature-card title="Upgrades in place" subtitle="Existing installs keep their users, certificates and hand-edited settings." >}}
+  {{< hextra/feature-card title="New versions within a day" subtitle="If a program in the image has a new version, GitHub builds, tests and publishes a new image within a day." >}}
+  {{< hextra/feature-card title="All traffic goes through the VPN" subtitle="By default, the devices of your users send all their IPv4 and IPv6 traffic and all their DNS queries through the VPN." >}}
+  {{< hextra/feature-card title="Safe default settings" subtitle="The server uses only modern encryption. Its firewall blocks every connection that is not allowed. The container has only the rights that it needs." >}}
+  {{< hextra/feature-card title="An admin panel in the browser" subtitle="Manage your users, the firewall, certificates and settings on web pages." >}}
+  {{< hextra/feature-card title="VPN clients for every system" subtitle="Connect with OpenConnect or Cisco Secure Client on Windows, macOS, Linux, Android, iPhone and iPad." >}}
+  {{< hextra/feature-card title="Protection against attacks" subtitle="The server recognizes password attacks and harmful traffic. It sends you alerts and can block the attacker." >}}
 {{< /hextra/feature-grid >}}
